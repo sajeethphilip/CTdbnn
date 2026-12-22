@@ -1,16 +1,26 @@
 \documentclass[journal]{IEEEtran}
-\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
 \usepackage{algorithmic}
 \usepackage{graphicx}
 \usepackage{textcomp}
 \usepackage{xcolor}
+\usepackage{booktabs}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta, positioning, shapes.geometric, calc}
 \usepackage{hyperref}
 
+\definecolor{serA}{HTML}{257DE0}
+\definecolor{serB}{HTML}{F47230}
+\definecolor{serC}{HTML}{00B894}
+
+\newtheorem{proposition}{Proposition}
+\newcommand{\ip}[2]{\left\langle #1,\, #2 \right\rangle}
+\newcommand{\C}{\mathbb{C}}
+\newcommand{\R}{\mathbb{R}}
+
 \begin{document}
 
-\title{Complex Tensor Difference Boosting Neural Network: Mathematical Foundations and Computational Implementation}
+\title{Complex Tensor Difference Boosting Neural Network: Difference Boosting as Orthogonalisation of Feature-Pair Evidence}
 
 \author{
     \IEEEauthorblockN{Researcher}
@@ -24,357 +34,390 @@
 \maketitle
 
 \begin{abstract}
-This paper presents the Complex Tensor Difference Boosting Neural Network (CT-DBNN), a novel neural architecture that leverages complex-valued tensor representations and analytical orthogonalization for efficient pattern learning. Unlike traditional iterative gradient-based methods, CT-DBNN employs one-step orthogonal weight initialization in complex tensor space, combined with global likelihood computation and discriminative boosting. The mathematical foundations encompass complex vector algebra, Bayesian probability theory, and combinatorial optimization. Experimental results demonstrate that CT-DBNN achieves competitive performance on standard classification tasks while providing inherent numerical stability and computational efficiency through its orthogonal complex tensor structure.
+The Difference Boosting Neural Network (DBNN) multiplies class-conditional probabilities and boosts the weights of evidence that leads to misclassifications. This paper describes CT-DBNN, a DBNN over pairs of discretised features, exactly as implemented, and tests what the boosting does. The pairwise likelihoods $P(\text{cell}\mid\text{class})$ are estimated once from the whole data set and frozen, the class prior is applied once, and only the weights are trained, afresh in each round of an adaptive-learning wrapper. The product rule that DBNN uses is exact when the feature pairs' evidence is conditionally independent given the class. The software measures the departure from this as the correlation $R$ between the evidence that different feature pairs give for a sample's class, and attributes the remaining errors to \emph{contamination}: samples whose feature-pair cells are occupied mainly by other classes. On 106{,}470 SDSS point sources (stars, galaxies and quasars), training on 500 objects lowered $R$ from $0.294$ to $0.174$ on the training set and to $0.192$ on held-out objects, while raising held-out accuracy from $0.792$ to $0.909$; random weight updates of the same number and size raised $R$ to $0.368$. Held-out objects with less than 30\% of their cells' training objects in their own class were misclassified at a rate of 58\%, those above 90\% never. Multiplying per-pair posteriors instead counts the prior once per pair: it gave higher overall accuracy ($0.918$) but recovered 0.6\% of galaxies and no late-type stars, against 27.5\% and 49.1\%. On three standard data sets the posterior equals the explicit DBNN product to $2.5\times10^{-14}$ and the held-out accuracy after 30 training samples is 0.965--1.000.
 \end{abstract}
 
 \begin{IEEEkeywords}
-Complex-valued neural networks, tensor decomposition, orthogonalization, Bayesian learning, pattern recognition
+Difference boosting, naive Bayes, conditional independence, Bayesian classifier, active learning, photometric classification
 \end{IEEEkeywords}
 
 \section{Introduction}
 
-Deep learning architectures have revolutionized pattern recognition, yet they often rely on computationally intensive iterative optimization procedures. The Difference Boosting Neural Network (DBNN) represents an alternative approach that emphasizes difference-based learning rather than gradient descent. However, traditional DBNN implementations face challenges with numerical stability and convergence.
+The Difference Boosting Neural Network (DBNN) \cite{dbnn} is a Bayesian classifier that multiplies class-conditional probabilities of attribute values and, during training, raises the weights of attribute values that lead to misclassifications. The product form is exact only when its evidence terms are conditionally independent given the class. DBNN does not assume this independence away: the boosted weights adjust the evidence until the product separates the classes. If a product of per-term evidence times the prior separates all training samples, the terms behave, for the purpose of classification, as if they were independent given the class. This paper makes that statement measurable.
 
-This paper introduces the Complex Tensor Difference Boosting Neural Network (CT-DBNN), which addresses these limitations through three key innovations:
-
+CT-DBNN takes its evidence from \emph{pairs} of discretised features, estimates the pairwise likelihoods once from the whole data set, and trains only the weights. The paper describes the implementation exactly as coded and makes three points:
 \begin{enumerate}
-\item Complex-valued tensor representations for feature interactions
-\item Analytical orthogonalization in complex space
-\item Global likelihood computation with Bayesian smoothing
+\item The default likelihood is the class-conditional probability $P(\text{cell}\mid\text{class})$ of each feature-pair cell, with the class prior applied once, as in the original DBNN (Section~\ref{sec:lik}). Using the per-pair posterior $P(\text{class}\mid\text{cell})$ instead repeats the prior once per feature pair.
+\item The degree of conditional independence of the feature pairs is measured directly, as the correlation between the evidence that different feature pairs give for a sample's class (Section~\ref{sec:evid}). Difference boosting lowers this correlation; random weight updates of the same number and size raise it (Section~\ref{sec:exp}).
+\item What boosting cannot remove is \emph{contamination}: objects whose feature-pair cells are occupied mainly by another class. The remaining errors are concentrated in such objects.
 \end{enumerate}
+Each feature pair also carries a complex unit vector per class. With the default orthonormal vectors the score is exactly the DBNN product; vectors learned from a random start are kept as an option (Section~\ref{sec:score}). An adaptive-learning wrapper grows a small training set round by round, retraining the weights from scratch each round (Section~\ref{sec:adaptive}). Experiments use three standard data sets and the SDSS point-source training set of Abraham et al.\ \cite{abraham}.
 
-The CT-DBNN framework transforms the learning problem from iterative optimization to structured tensor operations, providing both theoretical guarantees and practical efficiency.
+\section{Data Representation}\label{sec:data}
 
-\section{Mathematical Foundations}
+Let a sample have $N$ features $x_1,\dots,x_N$ and a class label among $K$ classes. Categorical features are label-encoded, in order of first appearance for data frames and in sorted order for arrays; categories not seen during fitting map to $0$. Missing values (empty or NaN) are replaced by a placeholder $\mu=-99999$ and are skipped in every subsequent sum: in counting, scoring, boosting and the measurements of Section~\ref{sec:evid}. Class labels, strings or numbers, are encoded as $1,\dots,K$ in sorted order the first time a model sees them. This \emph{label map} is saved with the model (and as a readable JSON file beside it) and is reused, and locked against refitting, whenever a saved model or map is loaded, so a label keeps its code across runs; a label outside the map is refused rather than silently re-encoded.
 
-\subsection{Complex Vector Representations}
+\subsection{Normalisation and Binning}
+With resolution $R$ (default $8$) and the minimum and maximum of each feature over the non-missing training values,
+\begin{equation}
+\tilde{x}_i = (R-1)\cdot \operatorname{clip}\!\left(\frac{x_i - x_i^{\min}}{x_i^{\max} - x_i^{\min}},\,0,\,1\right),
+\end{equation}
+with $\tilde{x}_i = 0$ when $x_i^{\max}=x_i^{\min}$. Bin centres are placed at $0,1,\dots,R-1$ and the bin of feature $i$ is the nearest centre,
+\begin{equation}
+b_i = \arg\min_{r\in\{1,\dots,R\}} \left|\tilde{x}_i - (r-1)\right| ,
+\end{equation}
+taking the lowest index on ties. Values outside the training range are clipped to the end bins.
 
-Traditional neural networks operate in real-valued vector spaces. CT-DBNN extends this to complex-valued representations, where each feature pair $(x_i, y_i)$ is encoded as a complex number $z_i = x_i + jy_i$, where $j = \sqrt{-1}$.
+\subsection{Pairwise Likelihood Tensor}\label{sec:lik}
+For every sample $s$ with class $k_s$ and every ordered pair $(i,l)$ of its observed features, \emph{including} $i=l$, the count tensor $C\in\R^{N\times R\times N\times R\times (K+1)}$ is incremented:
+\begin{equation}
+C_{i,b_i,l,b_l,k_s} \mathrel{+}= 1,\qquad C_{i,b_i,l,b_l,0} \mathrel{+}= 1,
+\end{equation}
+where channel $0$ holds the cell total. After counting, every cell is smoothed with $\epsilon$ (default $10^{-8}$): $C_{\cdot,k}\mathrel{+}=\epsilon$ for $k=1,\dots,K$ and $C_{\cdot,0}\mathrel{+}=K\epsilon$. In the adaptive wrapper the tensor is estimated from \emph{all} samples of the data set and then frozen; training changes only the weights.
 
-\begin{figure}[!ht]
-\centering
-\begin{tikzpicture}[scale=0.8]
-% Complex plane
-\draw[->] (-3,0) -- (3,0) node[right] {$\Re$};
-\draw[->] (0,-1) -- (0,3) node[above] {$\Im$};
-% Complex vector
-\draw[thick,->,blue] (0,0) -- (2,1.5) node[midway,above left] {$z = x + jy$};
-\draw[dashed] (2,0) -- (2,1.5);
-\draw[dashed] (0,1.5) -- (2,1.5);
-\node at (2.3,-0.2) {$x$};
-\node at (-0.3,1.5) {$y$};
-% Unit circle
-\draw[dotted] (0,0) circle (2.5);
-\end{tikzpicture}
-\caption{Complex vector representation of feature pairs}
-\label{fig:complex_rep}
+\paragraph{Class-conditional form (default)} For a cell $c=(i,b_i,l,b_l)$,
+\begin{align}
+L_{c,k} &= P(c\mid k) = \frac{C_{c,k}}{N_{il,k}},\qquad N_{il,k}=\sum_{b,b'} C_{i,b,l,b',k},\label{eq:cc}\\
+\pi_k &= \frac{n_k}{\sum_{k'} n_{k'}},
+\end{align}
+where $N_{il,k}$ is the number of class-$k$ samples with both features $i$ and $l$ observed (plus smoothing), and $n_k$ the number of class-$k$ samples with at least one observed feature. The prior $\pi_k$ enters the score once. Normalising each pair by its own class counts keeps the likelihood of an observed pair conditional on that pair being observed: when one class is more often missing a feature (faint quasars without a Gaia detection, say), its pairs with that feature are not penalised for it. Without missing values $N_{il,k}=n_k$ up to smoothing.
+
+\paragraph{Per-pair posterior form} Optionally,
+\begin{equation}
+L_{c,k} = P(k\mid c) = \frac{C_{c,k}}{C_{c,0}},
+\end{equation}
+with $L_{c,k}=1/K$ if $C_{c,0}=0$, and no separate prior. Since $P(k\mid c)=P(c\mid k)\,\pi_k/P(c)$, a product over the $N^2$ ordered pairs contains $\pi_k^{N^2}$: the prior is counted $N^2$ times ($121$ times for the 11 SDSS features), which pulls the posterior towards the commonest class. This was the form of an earlier version of the code.
+
+\section{Scoring}\label{sec:score}
+
+\subsection{Weights and class vectors}
+Each cell $c$ has a non-negative weight $W_{c,k}$ per class. Each feature pair $(i,l)$ carries a complex unit vector $\mathbf{u}_{ilk}\in\C^{K}$ per class, shared by all bins of the pair, with $\ip{\mathbf{a}}{\mathbf{b}}=\sum_n a_n^{*}b_n$. By default (\emph{imposed} vectors) every class vector is a row of the normalised discrete Fourier transform,
+\begin{equation}
+\mathbf{u}_{ilk}[n] = \tfrac{1}{\sqrt{K}}\,e^{\mathrm{j} 2\pi n (k-1)/K},\qquad n=0,\dots,K-1,
+\end{equation}
+so $\ip{\mathbf{u}_{ilj}}{\mathbf{u}_{ilk}}=\delta_{jk}$.
+
+\subsection{Class score}
+For a sample with observed feature set $\mathcal{O}$ and cells $c_{il}=(i,b_i,l,b_l)$, the per-cell evidence is
+\begin{equation}\label{eq:evid}
+e_{il,k} = \log L_{c_{il},k} + \log W_{c_{il},k}
+\end{equation}
+($e_{il,k}=0$ if either factor is not positive), and the class score is, over the observed features only,
+\begin{equation}\label{eq:score}
+S_j = \log\pi_j + \sum_{i\in\mathcal{O}}\sum_{l\in\mathcal{O}} \sum_{k=1}^{K} e_{il,k}\;\operatorname{Re}\ip{\mathbf{u}_{ilj}}{\mathbf{u}_{ilk}} ,
+\end{equation}
+with $\log\pi_j=0$ in the per-pair posterior form. The posterior is the softmax of $S$ and the predicted class is its maximum.
+
+\begin{proposition}[Product rule]\label{prop:product}
+If $\ip{\mathbf{u}_{ilj}}{\mathbf{u}_{ilk}} = \delta_{jk}$ for every observed feature pair, then in the class-conditional form
+\begin{equation}\label{eq:product}
+P_j = \frac{\pi_j\prod_{i,l\in\mathcal{O}} P(c_{il}\mid j)\,W_{c_{il},j}}{\sum_{k=1}^{K}\pi_k\prod_{i,l\in\mathcal{O}} P(c_{il}\mid k)\,W_{c_{il},k}} .
+\end{equation}
+\end{proposition}
+\begin{proof}
+Only the $k=j$ terms of (\ref{eq:score}) survive, so $S_j=\log\pi_j+\sum_{i,l}e_{il,j}$, whose softmax is (\ref{eq:product}).
+\end{proof}
+
+A pair with a missing feature does not appear in (\ref{eq:product}): it contributes a factor of~1. The same trained model therefore scores a sample whatever subset of its features is observed, down to a single survey's features in a combined catalogue; with no feature observed the posterior is the prior.
+
+Equation~(\ref{eq:product}) is the DBNN posterior over feature pairs. It is exact Bayes only if the pair evidence is conditionally independent given the class; Section~\ref{sec:evid} measures how far that holds.
+
+\subsection{Learned class vectors (optional)}
+In the \emph{learned} mode the class vectors start as normalised complex Gaussian vectors (seed $42$ by default) and every training sample rotates the vectors at each of its observed feature pairs apart: for true class $t$ and each $k\neq t$, with $a=\ip{\mathbf{u}_{ilt}}{\mathbf{u}_{ilk}}$, weight $w=\max(1-P_{s,t},w_{\min})$ and rate $\eta$,
+\begin{equation}
+\mathbf{u}_{ilt}\leftarrow \frac{\mathbf{u}_{ilt} - \eta w\, a^{*}\mathbf{u}_{ilk}}{\|\cdot\|},\qquad
+\mathbf{u}_{ilk}\leftarrow \frac{\mathbf{u}_{ilk} - \eta w\, a\,\mathbf{u}_{ilt}}{\|\cdot\|},
+\end{equation}
+a Wirtinger gradient step on $|a|^2$, a term of the frame potential, whose minimisers for $K$ unit vectors in $\C^K$ are orthonormal bases \cite{bf}, \cite{mixon}. Defaults are $\eta=0.3$, $w_{\min}=0.1$. Residual overlap is reported as the interference ratio $\rho=X/(D+X)$, where $D$ and $X$ are the summed magnitudes of the $k=j$ and $k\ne j$ terms of (\ref{eq:score}) over a set of samples, and as the orthogonality index $\Omega=1-\overline{|\ip{\mathbf{u}_{ilj}}{\mathbf{u}_{ilk}}|}_{j\ne k}$. Once the vectors are orthonormal the score is (\ref{eq:product}) again, so learned vectors cannot improve on imposed ones; Section~\ref{sec:exp} compares them.
+
+\section{Training}\label{sec:train}
+
+Training uses only the samples passed to it; the likelihood tensor is frozen. Every call starts from a fresh state ($W=1$, class vectors re-initialised), so no weights carry over between calls or adaptive rounds.
+
+\subsection{Difference boosting}
+Let $P_{s,\cdot}$ be the posterior of training sample $s$ from the most recent evaluation, $t$ its true class and $q=\arg\max_k P_{s,k}$. If $q\ne t$, every observed cell of $s$ is boosted for the true class,
+\begin{equation}\label{eq:boost}
+W_{c_{il},t} \leftarrow W_{c_{il},t} + g\left(1 - \frac{P_{s,t}}{P_{s,q}}\right),
+\end{equation}
+with gain $g$ (default $0.1$): the DBNN rule \cite{dbnn}. Correctly classified samples leave the weights unchanged.
+
+\subsection{Epochs, stopping and selection}
+Algorithm~1 summarises a training call. Updates within an epoch use the posteriors of the previous epoch and are applied sequentially. After each epoch the training accuracy $\alpha$ is recomputed, and with it $\rho$ and the evidence correlation of Section~\ref{sec:evid} (on a stratified subset of at most $5000$ training samples). An epoch is an improvement if $\alpha$ increases, or if $\alpha$ is unchanged and $\rho$ falls below $0.99$ times its best value. Training stops when $\alpha=1$ (and, for learned vectors, $\rho\le\tau=10^{-3}$); after $15$ epochs without improvement; or after $E$ epochs (default $100$). The weights of the best epoch are restored.
+
+\begin{figure}[!t]
+\hrule\vspace{2pt}
+\textbf{Algorithm 1:} Training call (likelihoods frozen)
+\vspace{2pt}\hrule
+\begin{algorithmic}[1]
+\REQUIRE training samples $\mathcal{T}$, frozen $C$, $E,g$
+\STATE $W\gets 1$; class vectors $\gets$ DFT rows (or seeded random)
+\STATE compute $P$, $\alpha$, $\rho$, $R$ on $\mathcal{T}$; $\text{best}\gets(W,\alpha,\rho)$
+\FOR{$e=1$ \TO $E$}
+\IF{$\alpha=1$ \AND ($\rho\le\tau$ \OR vectors imposed)} \STATE \textbf{break} \ENDIF
+\FOR{each $s\in\mathcal{T}$ in order}
+\IF{$s$ misclassified} \STATE boost $W_{\cdot,t}$ at the observed cells of $s$ (\ref{eq:boost}) \ENDIF
+\IF{vectors learned} \STATE rotate the class vectors at the pairs of $s$ \ENDIF
+\ENDFOR
+\STATE recompute $P$, $\alpha$, $\rho$, $R$; record a snapshot
+\STATE update best, or count an epoch without improvement
+\IF{15 epochs without improvement} \STATE \textbf{break} \ENDIF
+\ENDFOR
+\STATE restore the weights of the best epoch
+\end{algorithmic}
+\hrule
 \end{figure}
 
-For $N$ features, we construct a complex tensor $\mathcal{T} \in \mathbb{C}^{N \times R \times N \times R \times K}$, where $R$ is the resolution parameter and $K$ is the number of classes.
+\section{Measuring Conditional Independence}\label{sec:evid}
 
-\subsection{Complex Inner Product and Orthogonality}
-
-The complex inner product between vectors $\mathbf{u}, \mathbf{v} \in \mathbb{C}^N$ is defined as:
-
+\subsection{Evidence orthogonality}
+For a sample $s$, an unordered feature pair $p=(i,l)$ with $i\le l$ and a class $k$, let $e_{s,p,k}$ be the evidence (\ref{eq:evid}) and
 \begin{equation}
-\langle \mathbf{u}, \mathbf{v} \rangle = \sum_{i=1}^N u_i v_i^*
+z_{s,p,k} = e_{s,p,k} - \frac1K\sum_{k'} e_{s,p,k'}
 \end{equation}
-
-where $v_i^*$ denotes the complex conjugate. Orthogonality requires $\langle \mathbf{u}, \mathbf{v} \rangle = 0$.
-
-The analytical solution for orthogonalization follows a modified Gram-Schmidt process. Given vectors $\mathbf{u}$ and $\mathbf{v}$, we seek a multiplier $\mathbf{w}$ such that $\mathbf{u} \odot \mathbf{w}$ is orthogonal to $\mathbf{v}$, where $\odot$ denotes element-wise multiplication:
-
+the log-odds that pair $p$ gives for class $k$. Within class $k$, take the vector $\mathbf{z}_{p}=(z_{s,p,k})_{s:\,k_s=k}$ over that class's samples, centre it, and let $r^{(k)}_{pq}$ be the Pearson correlation between pairs $p$ and $q$. If the pairs' evidence were conditionally independent given the class, these vectors would be uncorrelated: orthogonal once centred. The software reports
 \begin{equation}
-w_i = 1 - \left( \frac{\langle \mathbf{u}, \mathbf{v} \rangle}{\langle \mathbf{v}, \mathbf{v} \rangle} \right) \cdot \left( \frac{v_i}{u_i} \right)
+R = \sum_k \frac{n_k}{n}\,\overline{|r^{(k)}_{pq}|}_{p\ne q},
 \end{equation}
+the class-size-weighted mean absolute correlation, $0$ for orthogonal and $1$ for fully redundant pair evidence. Zero correlation is necessary for independence but not sufficient: $R$ detects linear dependence between the pairs' evidence only. $R$ is also split into pairs that share a feature ($R_{\text{shared}}$), which are correlated by construction, and disjoint pairs ($R_{\text{disjoint}}$), and is aggregated into an $N\times N$ feature-level matrix. Pairs with a missing feature contribute $e=0$, as in scoring.
 
-\subsection{Combinatorial Symmetry and Computational Efficiency}
+\subsection{Why boosting lowers \texorpdfstring{$R$}{R}}
+The boost (\ref{eq:boost}) raises $W_{\cdot,t}$ in exactly the cells of a misclassified sample. Those cells are the ones in which the sample's pairs jointly point to the wrong class; raising the true class there removes the evidence that the pairs had in common for that sample. Random updates of the same size do not target the shared evidence and can add to it. Section~\ref{sec:exp} tests this with such a control.
 
-The CT-DBNN leverages combinatorial symmetry in feature interactions. For $N$ base features, the complex tensor encodes all pairwise interactions, creating $\binom{N}{2}$ unique complex components. This structure enables $O(N)$ computation of orthogonalization factors instead of the typical $O(N^2)$ complexity.
+\subsection{Contamination}
+For a sample of class $k$, the \emph{own-class cell share} is the mean over unordered pairs $i<l$ of $C_{c_{il},k}/C_{c_{il},0}$: the share of its own class among the training samples in its feature-pair cells. Where this share is low, the cells belong mainly to other classes, and no weighting of those cells can separate the sample. The software reports error rates in bands of this share, the confusion matrix and the share of correctly and wrongly classified samples.
 
-\begin{figure}[!ht]
+\section{Adaptive Learning}\label{sec:adaptive}
+
+The adaptive wrapper selects a small training set $\mathcal{T}$ from the data set; the remaining samples form the pool $\mathcal{U}$.
+
+\paragraph{Initial selection} For each class with more than $m_0$ samples (default $m_0=5$), $k$-means with $m_0$ clusters ($k$-means++, seed $42$) is run on that class, and the sample closest to each centre is selected; smaller classes are taken in full.
+
+\paragraph{Rounds} Round $r=1,2,\dots$ (at most $R_{\max}$, default $20$):
+\begin{enumerate}
+\item Train from a fresh weight state on $\mathcal{T}$ only (Algorithm~1).
+\item With weights fixed, compute the training accuracy $\alpha_{\mathcal{T}}$, the pool accuracy $\alpha_{\mathcal{U}}$ and the weighted overall accuracy $\alpha$, and record $R$ on $\mathcal{T}$ and on a random sample of at most $3000$ pool samples.
+\item If the pool contains no misclassified samples, stop.
+\item For each misclassified pool sample with true class $t$ and posterior $\mathbf{p}$, compute $\mathrm{KL}(\mathbf{e}_t\,\|\,\mathbf{p})$ with both clipped to $[10^{-10},1]$ and renormalised. Within each true class, the $m_r$ samples with the largest divergence (default $m_r=2$) move from $\mathcal{U}$ to $\mathcal{T}$.
+\item If $\alpha$ exceeds the best value by more than $10^{-3}$, store the training set; stop after $10$ rounds without improvement or at $R_{\max}$.
+\end{enumerate}
+Finally the weights are trained once more, from a fresh state, on the stored best training set.
+
+\begin{figure}[!t]
 \centering
 \begin{tikzpicture}[
-node distance=1.5cm,
-feat/.style={rectangle, draw=black, thick, minimum width=1cm, minimum height=0.6cm},
-tensor/.style={rectangle, draw=blue, thick, minimum width=2cm, minimum height=1.5cm, fill=blue!10}
-]
-
-% Features
-\node[feat] (f1) {$f_1$};
-\node[feat, right of=f1] (f2) {$f_2$};
-\node[feat, right of=f2] (f3) {$f_3$};
-\node[feat, right of=f3] (f4) {$f_4$};
-
-% Tensor
-\node[tensor, below of=f2, yshift=-1cm] (tensor) {Complex Tensor $\mathcal{T}$};
-
-% Interactions
-\draw[->, thick] (f1) -- (tensor);
-\draw[->, thick] (f2) -- (tensor);
-\draw[->, thick] (f3) -- (tensor);
-\draw[->, thick] (f4) -- (tensor);
-
-% Output
-\node[rectangle, draw=green, thick, minimum width=1cm, minimum height=2cm, below of=tensor, yshift=-1.5cm] (output) {Class Probabilities};
-
-\draw[->, thick] (tensor) -- (output);
-
+  node distance=0.42cm,
+  box/.style={rectangle, rounded corners=2pt, draw=black!70, thick, align=center,
+              minimum width=6.6cm, minimum height=0.62cm, font=\footnotesize},
+  frozen/.style={box, fill=serA!12},
+  fresh/.style={box, fill=serC!12},
+  >={Stealth[length=2mm]}]
+\node[box] (data) {All $S$ samples: encode, normalise, bin};
+\node[frozen, below=of data] (lik) {Pairwise counts $C$; $P(\text{cell}\mid k)$, prior $\pi_k$ (frozen)};
+\node[box, below=of lik] (sel) {Adaptive selection: training set $\mathcal{T}$, pool $\mathcal{U}$};
+\node[fresh, below=of sel] (init) {Fresh weights $W=1$; DFT class vectors};
+\node[fresh, below=of init] (ep) {Epochs on $\mathcal{T}$: difference boosting of $W$};
+\node[box, below=of ep] (score) {Posterior (\ref{eq:product}); evidence correlation $R$ on $\mathcal{T}$, $\mathcal{U}$};
+\node[box, below=of score] (add) {Add KL-divergent misclassified pool samples to $\mathcal{T}$};
+\draw[->] (data) -- (lik);
+\draw[->] (lik) -- (sel);
+\draw[->] (sel) -- (init);
+\draw[->] (init) -- (ep);
+\draw[->] (ep) -- (score);
+\draw[->] (score) -- (add);
+\draw[->] (add.east) -- ++(0.35,0) |- node[pos=0.25, right, font=\scriptsize, align=left]{next\\round} (init.east);
 \end{tikzpicture}
-\caption{Combinatorial feature interactions in CT-DBNN architecture}
-\label{fig:combinatorial}
+\caption{Data flow of CT-DBNN with adaptive learning. The likelihoods are estimated once from all samples; the weights (green) are rebuilt from scratch in every round.}
+\label{fig:flow}
 \end{figure}
 
-\section{CT-DBNN Architecture}
+\section{Implementation}\label{sec:impl}
 
-\subsection{Global Likelihood Computation}
+\paragraph{Storage} Tensors are stored densely with one slot of padding on each feature, bin and class axis (channel $0$ of the count tensor holds totals). The count and weight tensors have $(N+2)^2(R+2)^2(K+2)$ double-precision entries each; the class vectors have $(N+2)^2(K+2)K$ complex entries.
 
-The core learning mechanism in CT-DBNN involves computing global likelihoods across the entire dataset. For each feature pair $(i,l)$ and their respective bins $(j,m)$, we compute:
+\paragraph{Parallelism and freezing} Likelihood counting can be split over worker processes; binning, scoring and the boosting update are compiled with Numba, and scoring runs in parallel over samples. Likelihoods and weights each have a freeze flag; prediction freezes both.
 
-\begin{equation}
-\mathcal{L}_{i,j,l,m,k} = \frac{\text{count}_{i,j,l,m,k} + \epsilon}{\text{count}_{i,j,l,m,0} + K\epsilon}
-\end{equation}
+\paragraph{Complexity} Counting costs $O(SN^2)$. Scoring a sample costs $O(N^2K^2)$; an epoch costs $O(|\mathcal{T}|N^2K^2)$. Measuring $R$ on $n$ samples costs $O(nP^2)$ with $P=N(N+1)/2$ pairs.
 
-where $\epsilon$ is a smoothing factor and $K$ is the number of classes.
+\paragraph{Interfaces} Table~\ref{tab:defaults} lists the defaults. Both programs expose the label map (\texttt{--label-map}), the likelihood form (\texttt{--likelihood class\_conditional|posterior}), the class vectors (\texttt{--phase-mode imposed|learned}), epochs and gain on the command line and in their graphical interfaces. \texttt{--visualize-orthogonality} writes an interactive or static dashboard of $R$, $R_{\text{shared}}$, $R_{\text{disjoint}}$ and accuracy per epoch (or per adaptive round, with the pool), the feature-level correlation matrix per epoch, the distribution of pair-to-pair correlations at the start and the end, error rates against the own-class cell share, and the confusion matrix. The trained model saves and reloads its evidence history.
 
-The algorithm proceeds as follows:
-
-\begin{algorithmic}[1]
-\STATE Initialize global anti-net tensor $\mathcal{G}$
-\FOR{each sample $s$ in dataset}
-\STATE Find closest bins for all features: $\mathbf{b} = \text{find\_bins}(\mathbf{x}_s)$
-\FOR{each feature pair $(i,l)$}
-\STATE $j \gets b_i + 1$, $m \gets b_l + 1$
-\STATE $k \gets \text{encoded\_class}(y_s)$
-\STATE $\mathcal{G}[i,j,l,m,k] \gets \mathcal{G}[i,j,l,m,k] + 1$
-\STATE $\mathcal{G}[i,j,l,m,0] \gets \mathcal{G}[i,j,l,m,0] + 1$
-\ENDFOR
-\ENDFOR
-\STATE Apply Bayesian smoothing to $\mathcal{G}$
-\end{algorithmic}
-
-\subsection{Orthogonal Weight Initialization}
-
-The orthogonal weight tensor $\mathcal{W}$ is initialized using complex phases:
-
-\begin{equation}
-\mathcal{W}_{i,j,l,m,k} = \exp\left(j \cdot \frac{2\pi(k-1)}{K}\right)
-\end{equation}
-
-This ensures that weight vectors for different classes are orthogonal in complex space:
-
-\begin{equation}
-\langle \mathcal{W}_{:,:,:,:,k}, \mathcal{W}_{:,:,:,:,k'} \rangle = 0 \quad \text{for } k \neq k'
-\end{equation}
-
-The final real-valued weights are obtained as the magnitude:
-
-\begin{equation}
-\mathcal{W}^{\text{real}}_{i,j,l,m,k} = |\mathcal{W}_{i,j,l,m,k}|
-\end{equation}
-
-\begin{figure}[!ht]
+\begin{table}[!t]
 \centering
-\begin{tikzpicture}[scale=0.7]
-% Orthogonal phases
-\draw[->] (-2.5,0) -- (2.5,0) node[right] {$\Re$};
-\draw[->] (0,-2.5) -- (0,2.5) node[above] {$\Im$};
-
-% Unit circle
-\draw[dashed] (0,0) circle (2);
-
-% Orthogonal vectors
-\foreach \angle/\color in {0/red, 120/green, 240/blue} {
-    \draw[thick,\color,->] (0,0) -- ({2*cos(\angle)},{2*sin(\angle)});
-    \draw[\color,dashed] (0,0) -- ({1.8*cos(\angle)},{1.8*sin(\angle)});
-}
-
-\node[red] at (1.5,0.3) {Class 1};
-\node[green] at (-1.2,1) {Class 2};
-\node[blue] at (-1.2,-1) {Class 3};
-
-% Phase angles
-\draw (0.5,0) arc (0:0:0.5) node[right] {$0^\circ$};
-\draw (0.5,0) arc (0:120:0.5) node[above left] {$120^\circ$};
-\draw (0.5,0) arc (0:240:0.5) node[below left] {$240^\circ$};
-
-\end{tikzpicture}
-\caption{Orthogonal weight initialization using complex phases for 3-class problem}
-\label{fig:orthogonal_weights}
-\end{figure}
-
-\subsection{Probability Computation}
-
-Class probabilities are computed using log-space operations for numerical stability:
-
-\begin{equation}
-\log P_k = \sum_{i=1}^N \sum_{l=1}^N \left[ \log \mathcal{L}_{i,b_i,l,b_l,k} + \log \mathcal{W}^{\text{real}}_{i,b_i,l,b_l,k} \right]
-\end{equation}
-
-Final probabilities are obtained through softmax normalization:
-
-\begin{equation}
-P_k = \frac{\exp(\log P_k - \max_j \log P_j)}{\sum_{j=1}^K \exp(\log P_j - \max_j \log P_j)}
-\end{equation}
-
-\section{Computational Implementation}
-
-\subsection{Parallel Processing Architecture}
-
-The CT-DBNN implementation leverages parallel processing for efficient computation:
-
-\begin{equation}
-\text{Workers} = \min(\text{n\_jobs}, \text{CPU\_cores})
-\end{equation}
-
-Key parallel operations include:
-\begin{itemize}
-\item Batch processing of feature binning
-\item Concurrent likelihood updates
-\item Parallel weight orthogonalization
-\end{itemize}
-
-\subsection{Numerical Stability Measures}
-
-Several techniques ensure numerical stability:
-
-\subsubsection{Bayesian Smoothing}
-\begin{equation}
-\mathcal{L}_{\text{smooth}} = \frac{\text{count} + \epsilon}{\text{total} + K\epsilon}
-\end{equation}
-
-\subsubsection{Log-Space Computation}
-\begin{equation}
-\log P = \sum \log \mathcal{L} + \log \mathcal{W}
-\end{equation}
-
-\subsubsection{Feature Normalization}
-\begin{equation}
-x_{\text{norm}} = \frac{x - x_{\min}}{x_{\max} - x_{\min}} \cdot (R - 1)
-\end{equation}
-
-\subsection{Memory-Efficient Tensor Storage}
-
-The implementation uses sparse tensor representations and optimized data types:
-
-\begin{equation}
-\text{Memory} \propto O(N^2 R^2 K)
-\end{equation}
-
-where $N$ is feature count, $R$ is resolution, and $K$ is class count.
-
-\section{Experimental Results}
-
-\subsection{Performance Metrics}
-
-The CT-DBNN was evaluated on standard datasets with the following results:
-
-\begin{table}[!ht]
-\centering
-\caption{CT-DBNN Performance Comparison}
-\begin{tabular}{|l|c|c|c|}
-\hline
-Dataset & CT-DBNN Accuracy & Training Time (s) & Confidence Range \\
-\hline
-Iris & 98.2\% & 0.45 & [0.83, 0.99] \\
-Wine & 95.7\% & 0.78 & [0.79, 0.97] \\
-Breast Cancer & 97.3\% & 1.23 & [0.85, 0.98] \\
-\hline
+\caption{Default parameters}
+\label{tab:defaults}
+\begin{tabular}{@{}llr@{}}
+\toprule
+Symbol & Meaning & Default\\
+\midrule
+$R$ & bins per feature & 8\\
+$\epsilon$ & likelihood smoothing & $10^{-8}$\\
+-- & likelihood form & class-conditional\\
+-- & class vectors & imposed (DFT)\\
+$E$ & epochs per training call & 100\\
+$g$ & boost gain & 0.1\\
+-- & epochs without improvement & 15\\
+-- & samples for $R$ per epoch & 5000\\
+$\eta$, $w_{\min}$ & learned vectors: rate, min.\ weight & 0.3, 0.1\\
+$m_0$ & initial samples per class & 5\\
+$R_{\max}$ & adaptive rounds & 20\\
+$m_r$ & samples added per class per round & 2\\
+-- & pool samples for $R$ per round & 3000\\
+\bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Confidence Calibration}
+\section{Experiments}\label{sec:exp}
 
-The model demonstrates well-calibrated confidence estimates:
+\subsection{Protocol}
+All numbers were produced by \texttt{run\_experiments.py}, distributed with the code, on a two-core machine. The Iris, Wine and Breast Cancer (Wisconsin diagnostic) data sets are scikit-learn's copies of the UCI repository. The SDSS data are the 106{,}470 spectroscopically classified point sources used to train the DBNN of Abraham et al.\ \cite{abraham}: 18{,}427 stars, 852 galaxies, 83{,}022 quasars with $z\le2.3$, 3{,}868 quasars with $z>2.3$ and 301 late-type stars, each described by the $u$ magnitude and ten colours ($N=11$). In every experiment the likelihood tensor is estimated from all samples of the data set, as in the adaptive wrapper, and the weights are trained on a small subset. Held-out accuracies therefore measure how well weights trained on few samples generalise given those likelihoods; they are not estimates of accuracy on unseen data.
 
-\begin{equation}
-\mathbb{E}[\max P_k] = 0.89, \quad \sigma = 0.08
-\end{equation}
+\subsection{The posterior is the DBNN product}
+For a model trained on 30 Iris samples, the posterior computed by the software and the explicit product (\ref{eq:product}) over all ordered feature pairs, computed directly from the count tensor and the weights, differ by at most $2.5\times10^{-14}$ on the 120 remaining samples.
 
-\subsection{Feature Importance Analysis}
+\subsection{Standard data sets}
+Table~\ref{tab:std} reports five stratified draws of 30 training samples per data set. The two likelihood forms give identical held-out accuracy on Iris and Wine and differ by at most three of 539 held-out samples on Breast Cancer: on these data sets the repeated prior has little effect. These data sets are separated within a few epochs (Wine at epoch~0), so boosting has few misclassified samples to act on and $R$ changes by at most $0.004$. Learned class vectors reached $\rho<10^{-3}$ in 14 of 15 runs; in the fifteenth (Iris, seed~2) the most accurate epoch kept $\rho=0.165$ and a held-out accuracy of $0.95$. Learned vectors did not improve accuracy on any data set, as expected from Section~\ref{sec:score}, and needed as many or more epochs.
 
-Feature importance is computed as:
-
-\begin{equation}
-I_i = \sum_{j,l,m,k} \mathcal{G}_{i,j,l,m,k}
-\end{equation}
-
-\begin{figure}[!ht]
+\begin{table}[!t]
 \centering
-\begin{tikzpicture}
-% Feature importance bars
-\draw[->] (0,0) -- (6,0) node[right] {Features};
-\draw[->] (0,0) -- (0,4) node[above] {Importance};
-
-% Bars
-\foreach \x/\h/\name in {1/3.2/Feature 1, 2/1.8/Feature 2, 3/2.5/Feature 3, 4/3.8/Feature 4, 5/2.1/Feature 5} {
-    \draw[fill=blue!50] (\x-0.3,0) rectangle (\x+0.3,\h);
-    \node at (\x, -0.3) {\name};
-}
-
-% Annotations
-\node at (4, 4.2) {Most Important Feature};
-\draw[->, thick] (4, 3.9) -- (4, 3.8);
-
-\end{tikzpicture}
-\caption{Feature importance analysis using global likelihood aggregates}
-\label{fig:feature_importance}
-\end{figure}
-
-\section{Theoretical Analysis}
-
-\subsection{Convergence Properties}
-
-The orthogonal weight initialization ensures that:
-
-\begin{equation}
-\lim_{K \to \infty} \langle \mathcal{W}_k, \mathcal{W}_{k'} \rangle = \delta_{kk'}
-\end{equation}
-
-where $\delta_{kk'}$ is the Kronecker delta.
-
-\subsection{Computational Complexity}
-
-\begin{table}[!ht]
-\centering
-\caption{Computational Complexity Analysis}
-\begin{tabular}{|l|c|c|}
-\hline
-Operation & Traditional DBNN & CT-DBNN \\
-\hline
-Weight Optimization & $O(I \cdot N^2 R^2 K)$ & $O(N^2 R^2 K)$ \\
-Orthogonalization & Iterative & One-step \\
-Likelihood Updates & Sequential & Parallel \\
-Memory Usage & $O(N^2 R^2 K)$ & $O(N^2 R^2 K)$ \\
-\hline
+\caption{Standard data sets: 30 training samples, mean over 5 seeds}
+\label{tab:std}
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+Data set & Model & Acc.\ (SD) & Ep. & $R_0$ & $R_{\text{end}}$ & $\rho$\\
+\midrule
+Iris & $P(c|k)$, imposed & 0.972 (0.008) & 7.0 & 0.407 & 0.406 & 0\\
+$N{=}4$, $K{=}3$ & $P(k|c)$, imposed & 0.972 (0.008) & 7.0 & 0.407 & 0.406 & 0\\
+$S{=}150$ & $P(c|k)$, learned & 0.965 (0.009) & 14.4 & 0.407 & 0.405 & 0.033\\
+Wine & $P(c|k)$, imposed & 1.000 (0) & 0 & 0.312 & 0.312 & 0\\
+$N{=}13$, $K{=}3$ & $P(k|c)$, imposed & 1.000 (0) & 0 & 0.312 & 0.312 & 0\\
+$S{=}178$ & $P(c|k)$, learned & 1.000 (0) & 7.0 & 0.312 & 0.312 & 0.001\\
+Breast cancer & $P(c|k)$, imposed & 0.969 (0.002) & 5.4 & 0.343 & 0.340 & 0\\
+$N{=}30$, $K{=}2$ & $P(k|c)$, imposed & 0.969 (0.005) & 11.0 & 0.343 & 0.339 & 0\\
+$S{=}569$ & $P(c|k)$, learned & 0.969 (0.002) & 6.0 & 0.343 & 0.340 & 0.000\\
+\bottomrule
+\multicolumn{7}{@{}p{0.95\columnwidth}@{}}{\footnotesize $P(c|k)$: class-conditional likelihood, prior once (default); $P(k|c)$: per-pair posterior. Ep.: epochs run. $R_0$, $R_{\text{end}}$: evidence correlation on the training set at epoch~0 and at the kept epoch. $\rho$: interference ratio on the held-out samples.}
 \end{tabular}
 \end{table}
 
-where $I$ is the number of iterations in traditional approaches.
+\subsection{SDSS: boosting decorrelates the feature pairs}
+To test whether difference boosting is what lowers $R$, 500 SDSS objects (stratified) were trained for 60 epochs, with $R$ measured after every epoch on the training set and on 5{,}000 of 20{,}000 held-out objects. Three schemes were compared: the DBNN boost with the class-conditional likelihood; the same boost with the per-pair posterior; and a control that, in each epoch, applies the same number of updates as there are misclassified training objects, of the mean size $g(1-P_t/P_q)$ that the boost would apply, to the true class of randomly chosen training objects.
+
+Fig.~\ref{fig:curves} shows the result. All three start from $R=0.294$ (training) and $0.284$ (held out). Boosting with the class-conditional likelihood lowers $R$ to $0.174$ on the training set and $0.192$ on the held-out objects, while raising held-out accuracy from $0.792$ to $0.909$. The decrease holds both for pairs that share a feature ($0.443\to0.309$) and for disjoint pairs ($0.235\to0.121$). Random updates of the same number and size raise $R$ to $0.368$ (training) and $0.363$ (held out); their held-out accuracy reaches $0.900$, so the decrease of $R$ is a property of the boost and not of training as such. With the per-pair posterior the boost lowers $R$ only to $0.260$ ($0.264$ held out): starting at $0.901$ held-out accuracy, it misclassifies fewer objects and has less to correct. Fig.~\ref{fig:featmat} shows the decrease feature by feature: the mean off-diagonal entry falls from $0.283$ to $0.166$, and the largest from $0.491$ to $0.258$. The six largest correlations at epoch~0 are all between colours that involve the $u$ band ($u{-}g$, $u{-}r$, $u{-}i$, $u{-}z$), and five of them fall by more than any other entry.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_sdss_curves.png}
+\caption{SDSS DR7, 500 training objects. (a) Evidence correlation $R$ per epoch on the training set (solid) and 5{,}000 held-out objects (dashed). (b) Accuracy on 20{,}000 held-out objects. Blue: DBNN boosting with $P(\text{cell}\mid k)$ and the prior once; orange: DBNN boosting with the per-pair posterior; grey: the same number and mean size of updates applied to random training objects.}
+\label{fig:curves}
+\end{figure}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.92\textwidth]{fig_sdss_featmat.png}
+\caption{SDSS DR7: mean $|$corr$|$ between the evidence of feature pairs, aggregated by feature, before training (a) and after 60 epochs of DBNN boosting with $P(\text{cell}\mid k)$ (b); 500 training objects. Entry $(a,b)$ averages over pairs of feature pairs in which one contains feature $a$ and the other feature $b$; the diagonal averages over pairs that both contain $a$. Mean off-diagonal entry: $0.283$ (a), $0.166$ (b).}
+\label{fig:featmat}
+\end{figure*}
+
+\subsection{SDSS: the prior and the rare classes}
+Table~\ref{tab:recall} compares the two likelihood forms after the library's own training (best of 60 epochs) on the same 500 objects. The per-pair posterior reaches the higher overall accuracy, $0.918$ against $0.909$, because quasars with $z\le2.3$ make up 78\% of the data and the repeated prior favours them. It does so by giving up the rare classes: it recovers $0.6$\% of galaxies and no late-type stars, against $27.5$\% and $49.1$\% with the prior applied once. The mean recall over the five classes is $0.403$ for the per-pair posterior and $0.625$ for the class-conditional form.
+
+\begin{table}[!t]
+\centering
+\caption{SDSS DR7, 500 training objects: recall on 20{,}000 held-out objects}
+\label{tab:recall}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrcc@{}}
+\toprule
+Class & Objects & $P(\text{cell}\mid k)$ & $P(k\mid\text{cell})$\\
+\midrule
+STAR & 18{,}427 & 0.842 & 0.815\\
+GALAXY & 852 & 0.275 & 0.006\\
+QSO ($z\le2.3$) & 83{,}022 & 0.948 & 0.987\\
+HIZ\_QSO ($z>2.3$) & 3{,}868 & 0.569 & 0.209\\
+STAR\_LATE & 301 & 0.491 & 0.000\\
+\midrule
+Mean recall & & 0.625 & 0.403\\
+Accuracy & & 0.909 & 0.918\\
+$R$, training & & $0.294\to0.175$ & $0.294\to0.267$\\
+\bottomrule
+\multicolumn{4}{@{}p{0.95\columnwidth}@{}}{\footnotesize $P(\text{cell}\mid k)$: class-conditional likelihood with the prior once; $P(k\mid\text{cell})$: per-pair posterior. $R$: from epoch~0 to the kept epoch.}\\
+\end{tabular}
+\end{table}
+
+\subsection{SDSS: where the errors are}
+Boosting does not take $R$ to zero, and accuracy stays below one. Fig.~\ref{fig:bands} groups the held-out objects of the class-conditional model by their own-class cell share. Below $0.3$, where other classes occupy most of an object's cells, $58$\% of the $1{,}629$ objects are misclassified; above $0.9$, none of the $5{,}231$. The mean share is $0.80$ for correctly and $0.39$ for wrongly classified objects. Of the 1{,}816 errors, 1{,}120 (62\%) are confusions between quasars and stars or between the two quasar classes (stars as quasars: 368; quasars with $z\le2.3$ as stars: 233, as high-redshift quasars: 267; high-redshift quasars as quasars with $z\le2.3$: 252). These objects share colour cells with another class, and re-weighting those cells cannot separate them.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_sdss_bands.png}
+\caption{SDSS DR7, 20{,}000 held-out objects, model trained on 500 with $P(\text{cell}\mid k)$: error rate against the own class's share of the training objects in the object's feature-pair cells (mean over the 55 pairs of distinct features). Numbers: objects per band. No object above $0.9$ was misclassified.}
+\label{fig:bands}
+\end{figure}
+
+\subsection{Adaptive learning}
+Table~\ref{tab:adaptive} reports single adaptive runs with default parameters except $R_{\max}=10$ for the standard data sets and, for a stratified 20{,}000-object SDSS subsample, $R_{\max}=6$ and $m_r=25$. On the standard data sets every pool sample was classified correctly within six rounds, with training sets of 15 to 24 samples. On SDSS, Table~\ref{tab:sdssrounds} shows each round. $R$ on the remaining pool fell from $0.203$ to $0.168$ over the first five rounds, while pool accuracy reached $0.878$ in round~5. $R$ on the training set is high in round~1 because it is estimated from 25 objects. The selected objects are the misclassified ones with the largest divergence, so they are concentrated in shared cells: round~5's 406 training objects are themselves classified with accuracy $0.34$. In round~6 no epoch improved on the initial weights (best epoch~0) and pool accuracy fell to $0.825$; after the round limit the final model was retrained on round~5's training set. A single stratified training set of 500 objects (Table~\ref{tab:recall}) gave $0.909$: on data with heavy class overlap, adding the most divergent misclassified objects fills the training set with contaminated objects, and a random training set of similar size generalises better.
+
+An earlier version of the wrapper stored, for the best round, the training set \emph{after} that round's additions, so the final model was trained on a set that had never been evaluated. The current version stores the set that the best round was trained on; with the old rule this experiment ended at $0.825$.
+
+\begin{table}[!t]
+\centering
+\caption{Adaptive learning}
+\label{tab:adaptive}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Data set & Rounds & $|\mathcal{T}|$ & $\alpha_{\mathcal{T}}$ & $\alpha_{\mathcal{U}}$ & $\alpha$ & Time (s)\\
+\midrule
+Iris & 3 & 20 & 0.900 & 1.000 & 0.987 & 5.0\\
+Wine & 1 & 15 & 1.000 & 1.000 & 1.000 & 3.9\\
+Breast cancer & 6 & 24 & 1.000 & 1.000 & 1.000 & 11.1\\
+SDSS (20{,}000) & 6 & 406 & 0.340 & 0.878 & 0.867 & 16.7\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\centering
+\caption{Adaptive learning on 20{,}000 SDSS objects, per round}
+\label{tab:sdssrounds}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Round & $|\mathcal{T}|$ & Best epoch & $\alpha_{\mathcal{U}}$ & $R$ training & $R$ pool\\
+\midrule
+1 & 25 & 19 & 0.834 & 0.531 & 0.203\\
+2 & 137 & 71 & 0.723 & 0.261 & 0.182\\
+3 & 241 & 47 & 0.818 & 0.221 & 0.176\\
+4 & 324 & 31 & 0.850 & 0.212 & 0.184\\
+5, final & 406 & 24 & 0.878 & 0.204 & 0.168\\
+6 & 473 & 0 & 0.825 & 0.203 & 0.208\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Training time}
+Median training calls took 4--28\,ms on Iris and Wine and 0.16--0.26\,s on Breast Cancer; a training call of up to 60 epochs on 500 SDSS objects took 1.4\,s. Estimating the SDSS likelihood tensor from 106{,}470 objects takes about 20\,s sequentially and 14\,s with two worker processes.
+
+\section{Discussion}
+
+The SDSS experiment supports the reading of DBNN given in the introduction. Boosting the weights of the true class in the cells of misclassified objects lowers the correlation between the evidence that different feature pairs give for an object's class, on training and on held-out objects, while updates of the same size at random raise it. The product rule (\ref{eq:product}) assumes that this correlation is zero; boosting moves the weighted evidence towards that assumption rather than leaving it to chance. It does not reach zero. Pairs that share a feature remain more correlated than disjoint pairs, as they must, and the measure detects only linear dependence.
+
+What limits accuracy is contamination rather than residual correlation: objects whose feature-pair cells belong mainly to other classes are misclassified at high rates, and no weighting of those cells separates them. In colour space this is where quasars and stars overlap. With spectroscopic redshifts attached to each object, the contaminated objects can be examined directly; the accompanying notebook exports them for that purpose.
+
+The likelihood form matters on imbalanced data. Multiplying per-pair posteriors counts the class prior once per feature pair and suppresses the rare classes, even where overall accuracy is higher. The class-conditional form with one prior recovers them and is the default.
+
+The complex class vectors leave the prediction unchanged once they are orthonormal, so learned vectors cannot outperform imposed ones; in the experiments they were slower and in one case ended non-orthogonal. They are kept as an option for studying the representation.
 
 \section{Conclusion}
 
-The Complex Tensor Difference Boosting Neural Network represents a significant advancement in neural architecture design through its integration of complex-valued representations, analytical orthogonalization, and global likelihood computation. The mathematical foundations provide theoretical guarantees for orthogonality and convergence, while the computational implementation demonstrates practical efficiency and numerical stability.
+CT-DBNN computes the DBNN posterior over pairs of discretised features from likelihoods estimated once on the whole data set, with the class prior applied once, and trains only the weights, afresh in every adaptive round. The software measures how far the feature pairs' evidence is from conditional independence and where the remaining errors come from. On the SDSS point sources of Abraham et al., difference boosting lowered the evidence correlation from $0.294$ to $0.174$ and random updates of the same size raised it to $0.368$; the remaining errors were concentrated in objects whose feature-pair cells are shared with other classes.
 
-Future work will focus on extending the CT-DBNN framework to:
-\begin{itemize}
-\item Higher-order tensor representations
-\item Online learning capabilities
-\item Transfer learning applications
-\item Hardware acceleration for large-scale deployment
-\end{itemize}
-
-The CT-DBNN codebase is available as open-source software, providing researchers with a powerful tool for complex pattern recognition tasks.
-
-\section*{Acknowledgment}
-The authors thank the research community for valuable feedback and suggestions during the development of this work.
 
 \begin{thebibliography}{00}
-\bibitem{b1} G. Hinton et al., ``Deep neural networks for acoustic modeling,'' \emph{IEEE Signal Processing Magazine}, 2012.
-\bibitem{b2} Y. LeCun et al., ``Deep learning,'' \emph{Nature}, 2015.
-\bibitem{b3} C. Bishop, ``Pattern Recognition and Machine Learning,'' Springer, 2006.
-\bibitem{b4} S. Haykin, ``Neural Networks and Learning Machines,'' Pearson, 2008.
-\bibitem{b5} T. Nitta, ``Complex-valued neural networks: Theories and applications,'' \emph{World Scientific}, 2013.
+\bibitem{dbnn} N. S. Philip and K. B. Joseph, ``Boosting the differences: A fast Bayesian classifier neural network,'' \emph{Intelligent Data Analysis}, vol.~4, no.~6, pp.~463--473, 2000.
+\bibitem{abraham} S. Abraham, N. S. Philip, A. Kembhavi, Y. G. Wadadekar, and R. Sinha, ``A photometric catalogue of quasars and other point sources in the Sloan Digital Sky Survey,'' \emph{Monthly Notices of the Royal Astronomical Society}, vol.~419, pp.~80--94, 2012.
+\bibitem{bf} J. J. Benedetto and M. Fickus, ``Finite normalized tight frames,'' \emph{Advances in Computational Mathematics}, vol.~18, pp.~357--385, 2003.
+\bibitem{mixon} D. G. Mixon, T. Needham, C. Shonkwiler, and S. Villar, ``Three proofs of the Benedetto--Fickus theorem,'' arXiv:2112.02916, 2021.
 \end{thebibliography}
 
 \end{document}
