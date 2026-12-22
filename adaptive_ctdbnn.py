@@ -643,6 +643,55 @@ class CTDBNNVisualizer:
             feature_names=adaptive_model.feature_names, class_names=classes,
             accuracy_label='Training accuracy', fmt=fmt)
 
+    def create_evidence_orthogonality_dashboard(self, adaptive_model, level='rounds', round_label=None,
+                                                fmt='html', output_dir=None):
+        """
+        How the feature pairs' evidence becomes orthogonal (conditionally independent given the class).
+          level='rounds': one point per adaptive round (training set, and the remaining pool)
+          level='epochs': the epochs inside one round (default: the best round)
+        The contamination panel uses the final model on the final remaining pool.
+        """
+        output_dir = output_dir or os.path.join(self.output_dir, 'orthogonality')
+        classes = None
+        od, tc = getattr(adaptive_model, 'original_data', None), getattr(adaptive_model, 'target_column', None)
+        if od is not None and tc in getattr(od, 'columns', []):
+            originals = np.unique(od[tc].dropna().values)
+            if len(originals) == self.model.outnodes:
+                classes = [str(c) for c in originals]
+        if classes is None and getattr(self.model, 'encoded_to_class', None):
+            classes = [str(self.model.encoded_to_class.get(float(k), k)) for k in range(1, self.model.outnodes + 1)]
+        form = self.model.config.get('likelihood_form', 'class_conditional')
+        cont = None
+        pool = getattr(adaptive_model, 'final_pool', None)
+        if pool is not None and len(pool[0]) > 0:
+            cont = self.model.contamination_report(pool[0], pool[1])
+        ext = 'html' if fmt == 'html' else 'png'
+        if level == 'rounds':
+            snaps = [s for s in adaptive_model.phase_round_history if s.get('evidence_R') is not None]
+            if not snaps:
+                raise ValueError("No per-round orthogonality history. Run adaptive learning first.")
+            path = os.path.join(output_dir, f'{self.dataset_name}_evidence_orthogonality_rounds.{ext}')
+            return ct_dbnn.create_orthogonality_dashboard(
+                snaps, path, x_label='Round',
+                title=f'{self.dataset_name}: feature-pair evidence after each adaptive round ({form})',
+                feature_names=adaptive_model.feature_names, class_names=classes,
+                distribution=None,
+                contamination=cont, accuracy_label='Test accuracy (remaining pool)', fmt=fmt)
+        if not adaptive_model.phase_epoch_histories:
+            raise ValueError("No per-epoch history. Run adaptive learning first.")
+        if round_label is None:
+            round_label = f'R{adaptive_model.best_round}'
+            if round_label not in adaptive_model.phase_epoch_histories:
+                round_label = list(adaptive_model.phase_epoch_histories)[-1]
+        snaps = adaptive_model.phase_epoch_histories[round_label]
+        path = os.path.join(output_dir, f'{self.dataset_name}_evidence_orthogonality_{round_label}_epochs.{ext}')
+        return ct_dbnn.create_orthogonality_dashboard(
+            snaps, path, x_label='Epoch',
+            title=f'{self.dataset_name}: feature-pair evidence during round {round_label} ({form})',
+            feature_names=adaptive_model.feature_names, class_names=classes,
+            distribution=adaptive_model.round_distributions.get(round_label),
+            contamination=cont, accuracy_label='Training accuracy', fmt=fmt)
+
     def create_orthogonality_evolution_chart(self, adaptive_model, output_dir=None):
         """
         Create a chart showing how orthogonality improves over rounds.
@@ -2630,6 +2679,7 @@ class AdaptiveCTDBNN:
             'smoothing_factor', 'n_jobs', 'batch_size', 'missing_value_placeholder',
             'learning_rate', 'max_epochs',
             'phase_mode', 'phase_seed', 'phase_learning_rate', 'phase_min_weight',
+            'likelihood_form', 'orthogonality_sample',
             'orthogonality_tol', 'boost_patience', 'complex_prediction'
         ]
 
@@ -2702,22 +2752,35 @@ class AdaptiveCTDBNN:
         # Learned-orthogonality tracking: one snapshot per round + each round's epochs
         self.phase_round_history = []
         self.phase_epoch_histories = {}
+        self.round_distributions = {}
 
         # Initialize label encoder for class tracking
         from sklearn.preprocessing import LabelEncoder
         self.label_encoder = LabelEncoder()
 
-    def _record_phase_round(self, label, test_accuracy):
-        """Store the orthogonality state reached by this round's fresh training."""
+    def _record_phase_round(self, label, test_accuracy, X_pool=None, y_pool=None):
+        """Store the orthogonality state reached by this round's fresh training. With the remaining
+        pool it also measures the feature pairs' evidence correlation on data not trained on."""
         snap = getattr(self.model, 'phase_final', None)
         if snap is None:
             return
         snap = dict(snap)
+        if X_pool is not None and len(X_pool) > 0:
+            try:
+                pool = self.model.evidence_orthogonality_on(
+                    X_pool, y_pool, max_samples=int(self.config.get('orthogonality_pool_sample', 3000)))
+                if pool is not None:
+                    snap['evidence_R_pool'] = pool['R']
+                    print(f"   📐 Evidence |corr| between feature pairs: training {snap.get('evidence_R', float('nan')):.3f}, "
+                          f"remaining pool {pool['R']:.3f}")
+            except Exception as e:
+                print(f"   ⚠️ Pool orthogonality not measured: {e}")
         snap['label'] = label
         snap['accuracy'] = float(test_accuracy)
         snap['training_size'] = int(len(self.training_indices)) if self.training_indices is not None else None
         self.phase_round_history.append(snap)
         self.phase_epoch_histories[label] = list(getattr(self.model, 'phase_history', []))
+        self.round_distributions[label] = getattr(self.model, 'orthogonality_distribution', None)
 
     def ensure_visualization_ready(self):
         """Ensure the model has complex_weights for visualization"""
@@ -3197,6 +3260,7 @@ class AdaptiveCTDBNN:
         self.visualizer.tensor_evolution_history = []
         self.phase_round_history = []
         self.phase_epoch_histories = {}
+        self.round_distributions = {}
 
         for round_num in range(1, max_rounds + 1):
             self.adaptive_round = round_num
@@ -3281,7 +3345,7 @@ class AdaptiveCTDBNN:
 
             # Record the orthogonality this round's fresh training reached
             self.training_indices = list(initial_indices)
-            self._record_phase_round(f'R{round_num}', test_accuracy)
+            self._record_phase_round(f'R{round_num}', test_accuracy, X_test, y_test)
             h = self.model.training_history
             if 'orthogonality_index' in h:
                 print(f"   🧭 Orthogonality index: {h['orthogonality_index']:.4f} | "
@@ -3434,7 +3498,8 @@ class AdaptiveCTDBNN:
         final_test_predictions = self.model.predict(X_test_best)
         final_test_accuracy = accuracy_score(y_test_best, final_test_predictions)
         self.training_indices = list(self.best_training_indices)
-        self._record_phase_round('Final', final_test_accuracy)
+        self._record_phase_round('Final', final_test_accuracy, X_test_best, y_test_best)
+        self.final_pool = (X_test_best, y_test_best)
 
         # Calculate final overall accuracy scientifically
         final_overall_accuracy = (final_train_accuracy * len(X_train_best) +
@@ -3914,7 +3979,8 @@ class AdaptiveCTDBNNGUI:
         self.selection_strategy_var = tk.StringVar(value="kl_divergence")
 
         # Learned orthogonality settings
-        self.phase_mode_var = tk.StringVar(value="learned")
+        self.phase_mode_var = tk.StringVar(value="imposed")
+        self.likelihood_form_var = tk.StringVar(value="class_conditional")
         self.phase_seed_var = tk.StringVar(value="42")
         self.phase_rate_var = tk.StringVar(value="0.3")
         self.phase_viz_format_var = tk.StringVar(value="html")
@@ -4083,14 +4149,20 @@ class AdaptiveCTDBNNGUI:
 
         # Orthogonality (learned phase) controls
         orth_row = len(core_params) + 1
-        ttk.Label(core_frame, text="Orthogonality:").grid(row=orth_row, column=0, sticky=tk.W, padx=5, pady=2)
-        ttk.Combobox(core_frame, textvariable=self.phase_mode_var, values=["learned", "imposed"],
-                     width=10, state="readonly").grid(row=orth_row, column=1, padx=5, pady=2)
-        ttk.Label(core_frame, text="learned = each round's samples rotate class vectors to orthogonality; "
-                                   "imposed = fixed", foreground="gray").grid(row=orth_row, column=2, columnspan=2,
+        ttk.Label(core_frame, text="Likelihood:").grid(row=orth_row, column=0, sticky=tk.W, padx=5, pady=2)
+        ttk.Combobox(core_frame, textvariable=self.likelihood_form_var, values=["class_conditional", "posterior"],
+                     width=16, state="readonly").grid(row=orth_row, column=1, padx=5, pady=2)
+        ttk.Label(core_frame, text="class_conditional = P(cell|class), prior once (original DBNN); "
+                                   "posterior = P(class|cell)", foreground="gray").grid(row=orth_row, column=2, columnspan=2,
                                                                          sticky=tk.W, padx=5, pady=2)
-        ttk.Label(core_frame, text="Phase Seed:").grid(row=orth_row + 1, column=0, sticky=tk.W, padx=5, pady=2)
-        ttk.Entry(core_frame, textvariable=self.phase_seed_var, width=12).grid(row=orth_row + 1, column=1, padx=5, pady=2)
+        ttk.Label(core_frame, text="Class Vectors:").grid(row=orth_row + 1, column=0, sticky=tk.W, padx=5, pady=2)
+        ttk.Combobox(core_frame, textvariable=self.phase_mode_var, values=["imposed", "learned"],
+                     width=10, state="readonly").grid(row=orth_row + 1, column=1, padx=5, pady=2)
+        ttk.Label(core_frame, text="imposed = DFT vectors, score is the DBNN product; "
+                                   "learned = random start, rotated apart", foreground="gray").grid(
+            row=orth_row + 1, column=2, columnspan=2, sticky=tk.W, padx=5, pady=2)
+        ttk.Label(core_frame, text="Phase Seed:").grid(row=orth_row + 2, column=0, sticky=tk.W, padx=5, pady=2)
+        ttk.Entry(core_frame, textvariable=self.phase_seed_var, width=12).grid(row=orth_row + 2, column=1, padx=5, pady=2)
         ttk.Label(core_frame, text="Seed for the random start ('None' = different every round)",
                   foreground="gray").grid(row=orth_row + 1, column=2, columnspan=2, sticky=tk.W, padx=5, pady=2)
         ttk.Label(core_frame, text="Orthogonalisation Rate:").grid(row=orth_row + 2, column=0, sticky=tk.W, padx=5, pady=2)
@@ -4229,10 +4301,14 @@ class AdaptiveCTDBNNGUI:
         phase_frame.pack(fill=tk.X, pady=2)
 
         ttk.Label(phase_frame, text="Orthogonality:", font=('Arial', 9, 'bold')).pack(side=tk.LEFT, padx=(0,10))
-        ttk.Button(phase_frame, text="🧭 By Round",
-                  command=lambda: self.show_phase_learning('rounds'), width=14).pack(side=tk.LEFT, padx=2)
-        ttk.Button(phase_frame, text="🧭 By Epoch (best round)",
-                  command=lambda: self.show_phase_learning('epochs'), width=22).pack(side=tk.LEFT, padx=2)
+        ttk.Button(phase_frame, text="📐 Evidence by Round",
+                  command=lambda: self.show_evidence_orthogonality('rounds'), width=20).pack(side=tk.LEFT, padx=2)
+        ttk.Button(phase_frame, text="📐 Evidence by Epoch",
+                  command=lambda: self.show_evidence_orthogonality('epochs'), width=20).pack(side=tk.LEFT, padx=2)
+        ttk.Button(phase_frame, text="🧭 Vectors by Round",
+                  command=lambda: self.show_phase_learning('rounds'), width=18).pack(side=tk.LEFT, padx=2)
+        ttk.Button(phase_frame, text="🧭 Vectors by Epoch",
+                  command=lambda: self.show_phase_learning('epochs'), width=18).pack(side=tk.LEFT, padx=2)
         ttk.Label(phase_frame, text="Format:").pack(side=tk.LEFT, padx=(10, 2))
         ttk.Combobox(phase_frame, textvariable=self.phase_viz_format_var, values=["html", "png"],
                      width=6, state="readonly").pack(side=tk.LEFT, padx=2)
@@ -4508,7 +4584,8 @@ Data Types:
             self.use_complex_var.set(True)
             self.orthogonalize_var.set(True)
             self.parallel_var.set(True)
-            self.phase_mode_var.set("learned")
+            self.phase_mode_var.set("imposed")
+            self.likelihood_form_var.set("class_conditional")
             self.phase_seed_var.set("42")
             self.phase_rate_var.set("0.3")
 
@@ -4641,6 +4718,25 @@ Data Types:
             self.log_output(f"❌ Error creating evolution animation: {e}")
             traceback.print_exc()
             messagebox.showerror("Error", f"Animation failed: {str(e)}")
+
+    def show_evidence_orthogonality(self, level='rounds'):
+        """Show the feature pairs' evidence becoming orthogonal, and where the remaining errors are."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+        try:
+            fmt = self.phase_viz_format_var.get()
+            self.log_output(f"📐 Creating evidence-orthogonality dashboard ({level}, {fmt})...")
+            path = self.adaptive_model.visualizer.create_evidence_orthogonality_dashboard(
+                self.adaptive_model, level=level, fmt=fmt)
+            self.log_output(f"✅ Saved: {path}")
+            if messagebox.askyesno("Visualisation ready", f"Saved to:\n{path}\n\nOpen it now?"):
+                import webbrowser
+                webbrowser.open(f'file://{os.path.abspath(path)}')
+        except Exception as e:
+            self.log_output(f"❌ Error creating evidence-orthogonality dashboard: {e}")
+            traceback.print_exc()
+            messagebox.showerror("Error", f"Visualisation failed: {str(e)}")
 
     def show_phase_learning(self, level='rounds'):
         """Show how class orthogonality was learned (per round, or per epoch of the best round)."""
@@ -4798,7 +4894,8 @@ Data Types:
                     self.config_vars["ctdbnn_smoothing_factor"].set(str(ctdbnn_config.get('smoothing_factor', 1e-8)))
                     self.config_vars["ctdbnn_n_jobs"].set(str(ctdbnn_config.get('n_jobs', -1)))
 
-                    self.phase_mode_var.set(ctdbnn_config.get('phase_mode', 'learned'))
+                    self.phase_mode_var.set(ctdbnn_config.get('phase_mode', 'imposed'))
+                    self.likelihood_form_var.set(ctdbnn_config.get('likelihood_form', 'class_conditional'))
                     self.phase_seed_var.set(str(ctdbnn_config.get('phase_seed', 42)))
                     self.phase_rate_var.set(str(ctdbnn_config.get('phase_learning_rate', 0.3)))
                     self.use_complex_var.set(ctdbnn_config.get('use_complex_tensor', True))
@@ -4840,6 +4937,7 @@ Data Types:
         seed = self.phase_seed_var.get().strip()
         return {
             'phase_mode': self.phase_mode_var.get(),
+            'likelihood_form': self.likelihood_form_var.get(),
             'phase_seed': None if seed.lower() in ('', 'none') else int(seed),
             'phase_learning_rate': float(self.phase_rate_var.get()),
         }
@@ -4896,7 +4994,7 @@ Data Types:
             self.log_output(f"   Resolution: {self.config_vars['ctdbnn_resol'].get()}")
             self.log_output(f"   Max Samples/Round: {self.max_samples_var.get()}")
             self.log_output(f"   Selection Strategy: {self.selection_strategy_var.get()}")
-            self.log_output(f"   Orthogonality: {self.phase_mode_var.get()} "
+            self.log_output(f"   Likelihood: {self.likelihood_form_var.get()} | Class vectors: {self.phase_mode_var.get()} "
                             f"(seed {self.phase_seed_var.get()}, rate {self.phase_rate_var.get()})")
 
         except Exception as e:
@@ -5526,6 +5624,13 @@ def run_command_line():
                 return
             phase_options['phase_mode'] = value
             i += 2
+        elif arg == "--likelihood":
+            value = need_value(i).lower()
+            if value not in ('class_conditional', 'posterior'):
+                print("❌ --likelihood must be 'class_conditional' or 'posterior'")
+                return
+            phase_options['likelihood_form'] = value
+            i += 2
         elif arg == "--phase-seed":
             value = need_value(i)
             phase_options['phase_seed'] = None if value.lower() == 'none' else int(value)
@@ -5545,7 +5650,7 @@ def run_command_line():
         elif arg == "--samples-per-round":
             adaptive_options['max_samples_per_round'] = int(need_value(i))
             i += 2
-        elif arg == "--visualize-phases":
+        elif arg in ("--visualize-phases", "--visualize-orthogonality"):
             visualize_phases = True
             i += 1
         elif arg == "--viz-format":
@@ -5631,8 +5736,16 @@ def run_command_line():
     adaptive_model.save_model()
 
     if visualize_phases:
-        print("🧭 Creating learned-orthogonality dashboards...")
+        print("📐 Creating evidence-orthogonality and class-vector dashboards...")
         written = []
+        for level in ('rounds', 'epochs'):
+            try:
+                path = adaptive_model.visualizer.create_evidence_orthogonality_dashboard(
+                    adaptive_model, level=level, fmt=viz_format)
+                written.append(path)
+                print(f"   ✅ evidence {level}: {path}")
+            except Exception as e:
+                print(f"   ❌ Could not create the evidence {level} dashboard: {e}")
         for level in ('rounds', 'epochs'):
             try:
                 path = adaptive_model.visualizer.create_learned_phase_dashboard(
@@ -5663,17 +5776,21 @@ Options:
   --help, -h                 Show this help message
 
 Orthogonality (each round trains fresh on its selected samples):
-  --phase-mode MODE          learned (default): class vectors start random and the
-                             round's samples rotate them to orthogonality
-                             imposed: fixed DFT class vectors (orthogonal by construction)
+  --likelihood FORM          class_conditional (default): P(cell|class) per feature pair,
+                             class prior applied once (original DBNN)
+                             posterior: P(class|cell) per feature pair
+  --phase-mode MODE          imposed (default): fixed DFT class vectors, the score is the
+                             DBNN product; learned: random start, rotated apart
   --phase-seed N|none        Seed for the random start (default 42; none = new each round)
   --phase-rate R             Orthogonalisation step size (default 0.3)
   --max-epochs N             Training epochs per round (default 100)
   --boost-gain G             Magnitude boost per misclassification (default 0.1)
 
 Visualisation:
-  --visualize-phases         Write two dashboards: orthogonality per round, and per
-                             epoch inside the best round
+  --visualize-orthogonality  Write the evidence-orthogonality dashboards (feature pairs
+  (alias --visualize-phases) becoming conditionally independent, per round and per epoch
+                             of the best round, with where the errors remain) and the
+                             class-vector dashboards
   --viz-format html|png      Interactive page with slider (default) or static PNG
   --viz-dir DIR              Output folder (default: visualizations)
   --open-viz                 Open the dashboards in the browser
@@ -5684,6 +5801,7 @@ Examples:
   python adaptive_ctdbnn.py --dataset iris
   python adaptive_ctdbnn.py --csv data.csv --target outcome --features age,income,score
   python adaptive_ctdbnn.py --csv data.csv --initLH  # Compute likelihoods only
+  python adaptive_ctdbnn.py --csv data.csv --target class --visualize-orthogonality --open-viz
   python adaptive_ctdbnn.py --csv data.csv --target class --phase-mode learned --visualize-phases --open-viz
   python adaptive_ctdbnn.py --csv data.csv --target class --phase-mode imposed --visualize-phases --viz-format png
   python adaptive_ctdbnn.py --csv data.csv --target class --rounds 10 --samples-per-round 3 --phase-seed none --visualize-phases

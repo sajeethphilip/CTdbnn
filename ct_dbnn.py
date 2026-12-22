@@ -483,6 +483,7 @@ class EnhancedGUI:
                 'batch_size': int(self.param_vars['batch_size'].get()),
                 'missing_value_placeholder': float(self.param_vars['missing_value_placeholder'].get()),
                 'phase_mode': self.param_vars['phase_mode'].get().strip().lower(),
+                'likelihood_form': self.param_vars['likelihood_form'].get().strip().lower(),
                 'phase_seed': (None if self.param_vars['phase_seed'].get().strip().lower() in ('none', '')
                                else int(self.param_vars['phase_seed'].get())),
                 'max_epochs': int(self.param_vars['max_epochs'].get()),
@@ -490,7 +491,9 @@ class EnhancedGUI:
                 'phase_learning_rate': float(self.param_vars['phase_learning_rate'].get()),
             }
             if self.model_config['phase_mode'] not in ('learned', 'imposed'):
-                raise ValueError("Orthogonality must be 'learned' or 'imposed'")
+                raise ValueError("Class Vectors must be 'learned' or 'imposed'")
+            if self.model_config['likelihood_form'] not in ('class_conditional', 'posterior'):
+                raise ValueError("Likelihood must be 'class_conditional' or 'posterior'")
             self.log_message("✅ Hyperparameters applied successfully")
         except Exception as e:
             messagebox.showerror("Error", f"Invalid parameter values: {str(e)}")
@@ -507,7 +510,8 @@ class EnhancedGUI:
             'n_jobs': '-1',
             'batch_size': '1000',
             'missing_value_placeholder': '-99999',
-            'phase_mode': 'learned',
+            'likelihood_form': 'class_conditional',
+            'phase_mode': 'imposed',
             'phase_seed': '42',
             'max_epochs': '100',
             'learning_rate': '0.1',
@@ -656,6 +660,30 @@ class EnhancedGUI:
         except Exception as e:
             messagebox.showerror("Error", f"Failed to show feature importance: {str(e)}")
             self.log_message(f"❌ Error showing feature importance: {str(e)}")
+
+    def show_orthogonality(self, fmt='html'):
+        """Show how the feature pairs' evidence became orthogonal, and where the remaining errors are."""
+        if not self.model or not self.model.is_trained:
+            messagebox.showwarning("Warning", "Please train a model first")
+            return
+        if not getattr(self.model, 'phase_history', None):
+            messagebox.showwarning("Warning", "No training history. Train the model first.")
+            return
+        try:
+            name = getattr(self, 'current_dataset_name', None) or self.model.model_metadata.get('data_name', 'model')
+            self.model.model_metadata['data_name'] = name
+            path = self.model.visualize_orthogonality(os.path.join('visualizations', str(name)), fmt=fmt,
+                                                      eval_features=self.X_test, eval_targets=self.y_test)
+            h = self.model.training_history
+            self.log_message(f"📐 Evidence-orthogonality visualisation: {path}")
+            if h.get('evidence_R_start') is not None:
+                self.log_message(f"   Mean |corr| between feature pairs within class: "
+                                 f"{h['evidence_R_start']:.3f} -> {h['evidence_R_end']:.3f}")
+            if messagebox.askyesno("Visualisation ready", f"Saved to:\n{path}\n\nOpen it now?"):
+                open_in_browser(path)
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to create orthogonality visualisation: {str(e)}")
+            self.log_message(f"❌ Error creating orthogonality visualisation: {str(e)}")
 
     def show_phase_learning(self, fmt='html'):
         """Visualise how the class vectors became orthogonal during the last training run."""
@@ -1038,7 +1066,9 @@ class EnhancedGUI:
             ('n_jobs', 'Number of Jobs', '-1', 'Number of parallel workers (-1 for all)'),
             ('batch_size', 'Batch Size', '1000', 'Batch size for processing'),
             ('missing_value_placeholder', 'Missing Value', '-99999', 'Placeholder for missing values'),
-            ('phase_mode', 'Orthogonality', 'learned', "learned = training samples rotate classes to orthogonality; imposed = fixed"),
+            ('likelihood_form', 'Likelihood', 'class_conditional',
+             "class_conditional = P(cell|class), prior once (original DBNN); posterior = P(class|cell)"),
+            ('phase_mode', 'Class Vectors', 'imposed', "imposed = DFT vectors (plain DBNN product); learned = random start, rotated apart"),
             ('phase_seed', 'Phase Seed', '42', 'Seed for the random initial class vectors (None = random)'),
             ('max_epochs', 'Max Epochs', '100', 'Training epochs per train() call'),
             ('learning_rate', 'Boost Gain', '0.1', 'Magnitude boost per misclassification'),
@@ -1205,7 +1235,11 @@ class EnhancedGUI:
         ttk.Button(control_frame, text="🧭 Phase Learning (interactive)",
                   command=lambda: self.show_phase_learning('html')).pack(side='left', padx=(0, 10))
         ttk.Button(control_frame, text="🧭 Phase Learning (PNG)",
-                  command=lambda: self.show_phase_learning('png')).pack(side='left')
+                  command=lambda: self.show_phase_learning('png')).pack(side='left', padx=(0, 10))
+        ttk.Button(control_frame, text="📐 Evidence Orthogonality (interactive)",
+                  command=lambda: self.show_orthogonality('html')).pack(side='left', padx=(0, 10))
+        ttk.Button(control_frame, text="📐 Evidence Orthogonality (PNG)",
+                  command=lambda: self.show_orthogonality('png')).pack(side='left')
 
         # Results display
         results_frame = ttk.LabelFrame(main_frame, text="Model Results", padding=10)
@@ -2000,10 +2034,12 @@ def overlap_table(class_vectors, K):
 
 @jit(nopython=True, parallel=True, nogil=True)
 def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
-                          n_features, K, missing_value):
+                          n_features, K, missing_value, lik_mode, class_norm, logprior):
     """
     Class probabilities in the complex orthogonal representation.
     Gtab[i, l, j, k] = Re<u_ilj, u_ilk>.
+    lik_mode 1 (class-conditional, original DBNN): L = P(cell | k) = count_k / N_k, and the
+    class prior is added once (logprior). lik_mode 0: L = P(k | cell) = count_k / count.
     Returns probabilities and per-sample |direct| and |cross-talk| totals.
     """
     n_samples = features_norm.shape[0]
@@ -2028,7 +2064,9 @@ def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
                 bl = bins[s, l] + 1
                 total = global_anti_net[fi, bi, fl, bl, 0]
                 for k in range(K):
-                    if total > 0:
+                    if lik_mode == 1:
+                        lik = global_anti_net[fi, bi, fl, bl, k + 1] / class_norm[k + 1]
+                    elif total > 0:
                         lik = global_anti_net[fi, bi, fl, bl, k + 1] / total
                     else:
                         lik = 1.0 / K
@@ -2045,6 +2083,8 @@ def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
                             d_acc += abs(contrib)
                         else:
                             c_acc += abs(contrib)
+        for j in range(K):
+            scores[j] += logprior[j]          # class prior, applied once (0 for lik_mode 0)
         mx = scores[0]
         for j in range(1, K):
             if scores[j] > mx:
@@ -2157,9 +2197,14 @@ class ParallelCTDBNN:
             'freeze_weights': False,      # NEW: Default weights un-freeze state
             # Complex-space (orthogonal basis) prediction and training
             'complex_prediction': True,   # predict through the complex orthogonal path
-            'phase_mode': 'learned',      # 'learned': class vectors start random and are rotated
+            'likelihood_form': 'class_conditional',
+                                          # 'class_conditional': original DBNN, P(cell | class) per
+                                          #     feature pair with the class prior applied once
+                                          # 'posterior': P(class | cell) per pair (prior repeats per pair)
+            'orthogonality_sample': 5000, # max training samples used to measure evidence orthogonality
+            'phase_mode': 'imposed',      # 'imposed': DFT class vectors, the score is the DBNN product
+                                          # 'learned': class vectors start random and are rotated
                                           #            to orthogonality by the round's samples
-                                          # 'imposed': DFT class vectors, orthogonal by construction
             'phase_seed': 42,             # seed for the random initial vectors (None = new each call)
             'phase_learning_rate': 0.3,   # step size of the orthogonalisation
             'phase_min_weight': 0.1,      # floor on a sample's phase push (confident samples still push)
@@ -2209,6 +2254,7 @@ class ParallelCTDBNN:
         self.class_vectors = None    # class unit vectors per feature pair (n+2, n+2, K+2, K)
         self.phase_history = []      # per-epoch orthogonality snapshots of the last train()
         self.phase_final = None      # snapshot of the kept (best-epoch) state
+        self.orthogonality_distribution = None   # |corr| between all pairs of feature pairs, start and end
 
         # State
         self.innodes = 0
@@ -3107,12 +3153,13 @@ class ParallelCTDBNN:
 
     def _encode_targets_to_k(self, targets_encoded):
         """Map encoded target values to class slots 1..K (0 = unknown)."""
-        true_k = np.zeros(len(targets_encoded), dtype=np.int64)
-        for s_idx, t in enumerate(targets_encoded):
-            for k in range(1, self.outnodes + 1):
-                if abs(t - self.dmyclass[k]) <= self.dmyclass[0]:
-                    true_k[s_idx] = k
-                    break
+        t = np.asarray(targets_encoded, dtype=np.float64).reshape(-1)
+        true_k = np.zeros(len(t), dtype=np.int64)
+        unset = np.ones(len(t), dtype=bool)
+        for k in range(1, self.outnodes + 1):        # first matching slot wins, as before
+            m = unset & (np.abs(t - self.dmyclass[k]) <= self.dmyclass[0])
+            true_k[m] = k
+            unset &= ~m
         return true_k
 
     def _complex_eval(self, features_norm, bins=None):
@@ -3122,7 +3169,8 @@ class ParallelCTDBNN:
         Gtab = np.ascontiguousarray(overlap_table(self.class_vectors, self.outnodes).real)
         probs, direct, cross = _complex_scores_numba(
             self.global_anti_net, self.anti_wts, Gtab, features_norm, bins,
-            self.innodes, self.outnodes, float(self.config['missing_value_placeholder']))
+            self.innodes, self.outnodes, float(self.config['missing_value_placeholder']),
+            *self._likelihood_terms())
         denom = direct.sum() + cross.sum()
         return probs, (cross.sum() / denom if denom > 0 else 0.0)
 
@@ -3166,6 +3214,174 @@ class ParallelCTDBNN:
         comp = 1 if K > 1 else 0
         return np.angle(self.class_vectors[1:n + 1, 1:n + 1, 1:K + 1, comp])
 
+    # ------------------------------------------------------------------
+    # Likelihood form
+    # ------------------------------------------------------------------
+    def class_counts(self):
+        """Training count of each class, read from the diagonal cells of the likelihood tensor
+        (sum over bins of feature i paired with itself), taking the feature with fewest missing values."""
+        n, K, R = self.innodes, self.outnodes, self.config['resol']
+        G = self.global_anti_net
+        diag = np.array([[G[i + 1, 1:R + 1, i + 1, 1:R + 1, k].trace() for k in range(1, K + 1)]
+                         for i in range(n)])
+        return diag[np.argmax(diag.sum(1))]
+
+    def _likelihood_terms(self):
+        """(mode, class_norm[K+2], logprior[K]) for the scoring kernels."""
+        K = self.outnodes
+        norm = np.ones(K + 2)
+        if str(self.config.get('likelihood_form', 'posterior')) == 'class_conditional':
+            counts = np.maximum(self.class_counts(), 1e-12)
+            norm[1:K + 1] = counts
+            return 1, norm, np.log(counts / counts.sum())
+        return 0, norm, np.zeros(K)
+
+    # ------------------------------------------------------------------
+    # Evidence orthogonality: are the feature pairs' contributions independent given the class?
+    # ------------------------------------------------------------------
+    def _unique_pairs(self):
+        n = self.innodes
+        return [(i, l) for i in range(n) for l in range(i, n)]
+
+    def pair_evidence(self, features_norm, bins=None):
+        """e[s, p, k] = log L_p,k(s) + log W_p,k(s) for unique pairs p = (i <= l), in the current
+        likelihood form. Pairs with a missing feature contribute 0, as in scoring."""
+        if bins is None:
+            bins = self._find_closest_bins_batch(features_norm)
+        K = self.outnodes
+        pairs = self._unique_pairs()
+        I = np.array([p[0] for p in pairs]); L = np.array([p[1] for p in pairs])
+        bi, bl = bins[:, I] + 1, bins[:, L] + 1
+        cells = self.global_anti_net[I[None, :] + 1, bi, L[None, :] + 1, bl]          # (S, P, K+2)
+        mode, norm, _ = self._likelihood_terms()
+        if mode == 1:
+            lik = cells[..., 1:K + 1] / norm[1:K + 1]
+        else:
+            tot = cells[..., 0:1]
+            lik = np.where(tot > 0, cells[..., 1:K + 1] / np.where(tot > 0, tot, 1), 1.0 / K)
+        W = self.anti_wts[I[None, :] + 1, bi, L[None, :] + 1, bl][..., 1:K + 1]
+        e = np.log(np.clip(lik, 1e-300, None)) + np.log(np.clip(W, 1e-300, None))
+        miss = float(self.config['missing_value_placeholder'])
+        absent = (features_norm[:, I] == miss) | (features_norm[:, L] == miss)
+        e[absent] = 0.0
+        return e
+
+    def evidence_orthogonality(self, features_norm, true_k, bins=None, keep_matrix=False):
+        """
+        Within each class c, the log-odds z_p = e_p,c - mean_k e_p,k of every unique feature pair p
+        over that class's samples. Conditional independence given the class makes these vectors
+        uncorrelated (orthogonal once centred). Returns mean |corr| between pairs, weighted by class
+        size: overall ('R'), for pairs sharing a feature ('R_shared'), for disjoint pairs ('R_disjoint'),
+        and a feature-level n x n matrix. 0 = orthogonal evidence, 1 = fully redundant.
+        """
+        e = self.pair_evidence(features_norm, bins)
+        z = e - e.mean(axis=2, keepdims=True)
+        pairs = self._unique_pairs()
+        P, n, K = len(pairs), self.innodes, self.outnodes
+        member = np.zeros((P, n))
+        for p, (i, l) in enumerate(pairs):
+            member[p, i] = 1; member[p, l] = 1
+        shared = (member @ member.T) > 0
+        acc = {'R': 0.0, 'R_shared': 0.0, 'R_disjoint': 0.0}
+        fmat_num, fmat_den = np.zeros((n, n)), np.zeros((n, n))
+        full, wsum = np.zeros((P, P)), 0
+        for c in range(1, K + 1):
+            idx = np.where(true_k == c)[0]
+            if len(idx) < 5:
+                continue
+            Z = z[idx, :, c - 1]
+            Z = Z - Z.mean(0)
+            sd = Z.std(0)
+            ok = sd > 1e-9
+            C = np.zeros((P, P))
+            Zs = Z[:, ok] / sd[ok]
+            C[np.ix_(ok, ok)] = np.abs(Zs.T @ Zs / len(idx))
+            valid = np.outer(ok, ok) & ~np.eye(P, dtype=bool)
+            if not valid.any():
+                continue
+            w = len(idx)
+            acc['R'] += w * C[valid].mean()
+            sv, dv = valid & shared, valid & ~shared
+            acc['R_shared'] += w * (C[sv].mean() if sv.any() else 0.0)
+            acc['R_disjoint'] += w * (C[dv].mean() if dv.any() else 0.0)
+            Cv = np.where(valid, C, 0.0)
+            fmat_num += w * (member.T @ Cv @ member)
+            fmat_den += w * (member.T @ valid.astype(float) @ member)
+            full += w * C
+            wsum += w
+        if wsum == 0:
+            return None
+        out = {k: float(v / wsum) for k, v in acc.items()}
+        out['feature_matrix'] = np.where(fmat_den > 0, fmat_num / np.maximum(fmat_den, 1e-12), np.nan)
+        if keep_matrix:
+            out['pair_matrix'] = full / wsum
+        return out
+
+    @staticmethod
+    def _subsample_raw(features, targets, max_samples, seed=0):
+        """Random subset (without replacement) of raw features/targets, keeping their types."""
+        if len(features) <= max_samples:
+            return features, targets
+        sel = np.sort(np.random.RandomState(seed).choice(len(features), max_samples, replace=False))
+        take = lambda a: a.iloc[sel] if hasattr(a, 'iloc') else np.asarray(a)[sel]
+        return take(features), take(targets)
+
+    def evidence_orthogonality_on(self, features, targets, max_samples=5000, seed=0):
+        """evidence_orthogonality() for raw (unprocessed) features and labels, e.g. data the
+        model was not trained on. Uses a random subsample of at most max_samples objects."""
+        if features is None or len(features) == 0:
+            return None
+        features, targets = self._subsample_raw(features, targets, max_samples, seed)
+        fn = self._normalize_features(self.preprocessor.transform_features(features))
+        yk = self._encode_targets_to_k(self.preprocessor.transform_targets(targets))
+        return self.evidence_orthogonality(fn, yk, self._find_closest_bins_batch(fn))
+
+    def _orthogonality_subset(self, true_k, rng_seed=0):
+        """A fixed, stratified subset of training samples for the per-epoch measurement."""
+        cap = int(self.config.get('orthogonality_sample', 5000))
+        if len(true_k) <= cap:
+            return np.arange(len(true_k))
+        rng = np.random.RandomState(rng_seed)
+        frac = cap / len(true_k)
+        idx = [rng.choice(np.where(true_k == c)[0], max(5, int(round(frac * (true_k == c).sum()))), replace=False)
+               for c in np.unique(true_k) if (true_k == c).sum() >= 5]
+        return np.sort(np.concatenate(idx))
+
+    def contamination_report(self, features, targets, max_samples=20000, seed=0):
+        """
+        For each object, the share of its own class among the training objects in each of its
+        feature-pair cells (mean over disjoint pairs), against whether it is classified correctly.
+        Returns per-band object counts and error rates, and the confusion between classes.
+        """
+        features, targets = self._subsample_raw(features, targets, max_samples, seed)
+        fn = self._normalize_features(self.preprocessor.transform_features(features))
+        yk = self._encode_targets_to_k(self.preprocessor.transform_targets(targets))
+        bins = self._find_closest_bins_batch(fn)
+        pred = np.argmax(self._predict_proba_batch(fn, bins), axis=1) + 1
+        n, K = self.innodes, self.outnodes
+        G = self.global_anti_net
+        share = np.zeros(len(fn)); npairs = 0
+        for i in range(n):
+            for l in range(i + 1, n):
+                c = G[i + 1, bins[:, i] + 1, l + 1, bins[:, l] + 1]
+                share += c[np.arange(len(fn)), yk] / np.maximum(c[:, 0], 1e-12)
+                npairs += 1
+        share /= max(npairs, 1)
+        ok = pred == yk
+        bands = [(0.0, 0.3), (0.3, 0.5), (0.5, 0.7), (0.7, 0.9), (0.9, 1.0001)]
+        rows = []
+        for lo, hi in bands:
+            m = (share >= lo) & (share < hi)
+            rows.append({'band': f'{lo:.1f}-{min(hi, 1):.1f}', 'objects': int(m.sum()),
+                         'error_rate': float(1 - ok[m].mean()) if m.any() else None})
+        conf = np.zeros((K, K), dtype=int)
+        for t, q in zip(yk, pred):
+            if t > 0:
+                conf[t - 1, q - 1] += 1
+        return {'bands': rows, 'accuracy': float(ok.mean()), 'confusion': conf,
+                'share_correct': float(share[ok].mean()) if ok.any() else None,
+                'share_wrong': float(share[~ok].mean()) if (~ok).any() else None}
+
     def phase_snapshot(self, label, accuracy=None, interference=None, watch_pair=None, **extra):
         """Compact record of the orthogonality state (small enough to keep per epoch/round).
         watch_pair (0-based feature indices) also stores that pair's full K x K overlap."""
@@ -3183,6 +3399,25 @@ class ParallelCTDBNN:
                 'watch_overlap': ov[watch_pair[0], watch_pair[1]].copy()}
         snap.update(extra)
         return snap
+
+    def visualize_orthogonality(self, output_dir='visualizations', fmt='html', prefix=None,
+                                eval_features=None, eval_targets=None):
+        """Dashboard of how the feature pairs' evidence became orthogonal during the last train().
+        With eval_features/eval_targets it also shows where the remaining errors come from."""
+        if not self.phase_history:
+            raise ValueError("No training history: train the model first.")
+        prefix = prefix or self.model_metadata.get('data_name', 'model')
+        path = os.path.join(output_dir, f'{prefix}_evidence_orthogonality.{"html" if fmt == "html" else "png"}')
+        classes = [self.encoded_to_class.get(float(k), k) for k in range(1, self.outnodes + 1)] \
+            if self.encoded_to_class else None
+        cont = self.contamination_report(eval_features, eval_targets) if eval_features is not None else None
+        out = create_orthogonality_dashboard(
+            self.phase_history, path, x_label='Epoch',
+            title=f'{prefix}: feature-pair evidence becoming orthogonal ({self.config.get("likelihood_form")})',
+            feature_names=self.feature_names, class_names=classes, distribution=self.orthogonality_distribution,
+            contamination=cont, fmt=fmt)
+        print(f"✅ Evidence-orthogonality visualisation saved: {out}")
+        return out
 
     def visualize_phase_learning(self, output_dir='visualizations', fmt='html', prefix=None):
         """Dashboard of the last train() call's per-epoch orthogonality. Returns the file path."""
@@ -3259,7 +3494,25 @@ class ParallelCTDBNN:
 
         probs, interf = self._complex_eval(features_norm, bins)
         acc = float(np.mean((np.argmax(probs, axis=1) + 1) == true_k))
-        self.phase_history = [self.phase_snapshot(0, acc, interf, epoch=0)]
+        osub = self._orthogonality_subset(true_k)
+        o_fn, o_y, o_b = features_norm[osub], true_k[osub], bins[osub]
+
+        def evidence_fields():
+            r = self.evidence_orthogonality(o_fn, o_y, o_b)
+            if r is None:
+                return {}
+            return {'evidence_R': r['R'], 'evidence_R_shared': r['R_shared'],
+                    'evidence_R_disjoint': r['R_disjoint'], 'evidence_feature_matrix': r['feature_matrix']}
+
+        def pair_corr_values():
+            r = self.evidence_orthogonality(o_fn, o_y, o_b, keep_matrix=True)
+            if r is None:
+                return None
+            C = r['pair_matrix']
+            return C[np.triu_indices(C.shape[0], k=1)]
+
+        dist_start = pair_corr_values()
+        self.phase_history = [self.phase_snapshot(0, acc, interf, epoch=0, **evidence_fields())]
         watch = self.phase_history[0]['watch_pair']      # pair that starts most overlapped
         print(f"   Epoch 0: acc={acc:.4f}  interference={interf:.4f}  "
               f"orthogonality={self.phase_history[0]['orthogonality']:.4f}")
@@ -3275,7 +3528,7 @@ class ParallelCTDBNN:
                 self.innodes, self.outnodes, missing, gain, rate, learn, min_w)
             probs, interf = self._complex_eval(features_norm, bins)
             acc = float(np.mean((np.argmax(probs, axis=1) + 1) == true_k))
-            snap = self.phase_snapshot(epoch, acc, interf, watch_pair=watch, epoch=epoch)
+            snap = self.phase_snapshot(epoch, acc, interf, watch_pair=watch, epoch=epoch, **evidence_fields())
             self.phase_history.append(snap)
 
             better = acc > best['acc'] or (acc == best['acc'] and interf < best['interf'] * 0.99)
@@ -3296,17 +3549,28 @@ class ParallelCTDBNN:
         self._assemble_complex_weights()
         probs, interf = self._complex_eval(features_norm, bins)
         acc = float(np.mean((np.argmax(probs, axis=1) + 1) == true_k))
-        self.phase_final = self.phase_snapshot('final', acc, interf, watch_pair=watch, epoch=best['epoch'])
+        self.phase_final = self.phase_snapshot('final', acc, interf, watch_pair=watch, epoch=best['epoch'],
+                                               **evidence_fields())
+        dist_end = pair_corr_values()
+        self.orthogonality_distribution = (None if dist_start is None or dist_end is None else
+                                           {'start': dist_start, 'end': dist_end,
+                                            'start_label': 'epoch 0', 'end_label': f'epoch {best["epoch"]}'})
 
         self.is_trained = True
         training_time = time.time() - start_time
         self.training_history.update({
             'training_time': training_time, 'train_accuracy': acc, 'best_epoch': best['epoch'],
             'interference_ratio': interf, 'orthogonality_index': self.orthogonality_index(),
-            'phase_mode': mode})
+            'phase_mode': mode, 'likelihood_form': self.config.get('likelihood_form', 'posterior'),
+            'evidence_R_start': self.phase_history[0].get('evidence_R'),
+            'evidence_R_end': self.phase_final.get('evidence_R')})
 
         print(f"✅ Training completed in {training_time:.3f}s (best epoch {best['epoch']})")
         print(f"🎯 Training accuracy: {acc*100:.2f}%")
+        r0, r1 = self.phase_history[0].get('evidence_R'), self.phase_final.get('evidence_R')
+        if r0 is not None and r1 is not None:
+            print(f"📐 Evidence orthogonality (mean |corr| between feature pairs within class): "
+                  f"{r0:.3f} -> {r1:.3f}  (0 = conditionally independent)")
         print(f"🧭 Orthogonality index: {self.orthogonality_index():.4f}  "
               f"| interference on training samples: {interf:.4f} "
               f"({'product rule exact' if interf <= tol else 'cross-class terms remain'})")
@@ -3315,8 +3579,8 @@ class ParallelCTDBNN:
     @staticmethod
     @jit(nopython=True, parallel=True, nogil=True)
     def _compute_probabilities_numba(global_anti_net, anti_wts, features_norm, bins,
-                                   n_features, outnodes, missing_value):
-        """NUMBA-optimized probability computation"""
+                                   n_features, outnodes, missing_value, lik_mode, class_norm, logprior):
+        """NUMBA-optimized probability computation (real path; same likelihood forms as the complex path)"""
         n_samples = features_norm.shape[0]
         probabilities = np.zeros((n_samples, outnodes))
 
@@ -3338,7 +3602,9 @@ class ParallelCTDBNN:
                         continue
 
                     for k in range(1, outnodes + 1):
-                        if global_anti_net[feature_i, bin_i, feature_l, bin_l, 0] > 0:
+                        if lik_mode == 1:
+                            likelihood = global_anti_net[feature_i, bin_i, feature_l, bin_l, k] / class_norm[k]
+                        elif global_anti_net[feature_i, bin_i, feature_l, bin_l, 0] > 0:
                             likelihood = (global_anti_net[feature_i, bin_i, feature_l, bin_l, k] /
                                         global_anti_net[feature_i, bin_i, feature_l, bin_l, 0])
                         else:
@@ -3349,6 +3615,8 @@ class ParallelCTDBNN:
                         if likelihood > 0 and weight > 0:
                             log_probs[k] += np.log(likelihood) + np.log(weight)
 
+            for k in range(1, outnodes + 1):
+                log_probs[k] += logprior[k - 1]
             max_log = np.max(log_probs[1:outnodes+1])
             total = 0.0
 
@@ -3379,7 +3647,8 @@ class ParallelCTDBNN:
             bins,
             self.innodes,
             self.outnodes,
-            self.config['missing_value_placeholder']
+            self.config['missing_value_placeholder'],
+            *self._likelihood_terms()
         )
 
         return probabilities
@@ -3613,6 +3882,7 @@ class ParallelCTDBNN:
             'class_vectors': getattr(self, 'class_vectors', None),
             'phase_history': getattr(self, 'phase_history', None),
             'phase_final': getattr(self, 'phase_final', None),
+            'orthogonality_distribution': getattr(self, 'orthogonality_distribution', None),
             'innodes': self.innodes,
             'outnodes': self.outnodes,
             'class_to_encoded': self.class_to_encoded,
@@ -3650,11 +3920,13 @@ class ParallelCTDBNN:
         # Restore all attributes
         for key, value in model_state.items():
             setattr(self, key, value)
+        self.config.setdefault('likelihood_form', 'posterior')   # models saved before this option
+        self.config.setdefault('orthogonality_sample', 5000)
         for key, value in {'complex_prediction': True, 'max_epochs': 100, 'learning_rate': 0.1,
                            'boost_patience': 15, 'phase_mode': 'imposed', 'phase_seed': 42,
                            'phase_learning_rate': 0.3, 'phase_min_weight': 0.1, 'orthogonality_tol': 1e-3}.items():
             self.config.setdefault(key, value)   # models saved before learned phases were imposed
-        for attr in ('class_vectors', 'phase_final'):
+        for attr in ('class_vectors', 'phase_final', 'orthogonality_distribution'):
             if not hasattr(self, attr):
                 setattr(self, attr, None)
         if not hasattr(self, 'phase_history'):
@@ -3973,6 +4245,224 @@ def create_phase_learning_dashboard(snapshots, out_path, x_label='Epoch', title=
     return out_path
 
 
+def create_orthogonality_dashboard(snapshots, out_path, x_label='Epoch', title=None, feature_names=None,
+                                   class_names=None, distribution=None, contamination=None,
+                                   accuracy_label='Training accuracy', fmt='html'):
+    """
+    How DBNN boosting makes the feature pairs' evidence orthogonal (conditionally independent).
+
+    snapshots:     per-epoch (one train() call) or per-round snapshots carrying evidence_R,
+                   evidence_R_shared, evidence_R_disjoint and evidence_feature_matrix.
+    distribution:  ParallelCTDBNN.orthogonality_distribution: |corr| between every two feature
+                   pairs (class-averaged) at the start and the end of training.
+    contamination: ParallelCTDBNN.contamination_report(): error rate against the share of the
+                   object's own class in its feature-pair cells, and the confusion matrix.
+    fmt:           'html' (interactive, slider and Play) or 'png'. Returns the path written.
+    """
+    snaps = [sn for sn in snapshots if sn.get('evidence_R') is not None]
+    if not snaps:
+        raise ValueError("No evidence-orthogonality measurements: train the model first.")
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    n = np.asarray(snaps[0]['evidence_feature_matrix']).shape[0]
+    feature_names = [str(f) for f in feature_names] if feature_names is not None and len(feature_names) == n \
+        else [f'F{i+1}' for i in range(n)]
+    title = title or 'Evidence orthogonality'
+    xs = [str(sn['label']) for sn in snaps]
+    R = [sn['evidence_R'] for sn in snaps]
+    Rs = [sn['evidence_R_shared'] for sn in snaps]
+    Rd = [sn['evidence_R_disjoint'] for sn in snaps]
+    acc = [None if sn.get('accuracy') is None else float(sn['accuracy']) for sn in snaps]
+    Rpool = [sn.get('evidence_R_pool') for sn in snaps]
+    has_pool = any(v is not None for v in Rpool)
+    vmax = float(np.nanmax([np.nanmax(np.asarray(sn['evidence_feature_matrix'], dtype=float)) for sn in snaps]))
+    vmax = max(0.05, min(1.0, np.ceil(vmax * 10) / 10))
+    K = None if contamination is None else contamination['confusion'].shape[0]
+    cls = [str(c) for c in class_names] if (class_names is not None and K and len(class_names) == K) \
+        else [f'Class {k+1}' for k in range(K or 0)]
+
+    if fmt != 'html':
+        out_path = os.path.splitext(out_path)[0] + '.png'
+        import matplotlib
+        import matplotlib.pyplot as mplt
+        cmap = matplotlib.colors.LinearSegmentedColormap.from_list('seq', [c for _, c in _VIZ_SEQ])
+        rows = 3 if contamination is not None else 2
+        fig = mplt.figure(figsize=(16, 5 * rows))
+        fig.suptitle(title, fontsize=14, color=_VIZ_TEXT)
+        ax = fig.add_subplot(rows, 3, (1, 3))
+        x = np.arange(len(xs))
+        for vals, name, col, ls in [(R, 'All feature pairs', _VIZ_SERIES[0], '-'),
+                                    (Rs, 'Pairs sharing a feature', _VIZ_SERIES[1], '-'),
+                                    (Rd, 'Pairs with no shared feature', _VIZ_SERIES[2], '-'),
+                                    (Rpool if has_pool else [None] * len(xs), 'All pairs, pool objects', _VIZ_SERIES[0], '--'),
+                                    (acc, accuracy_label, _VIZ_SERIES[3], ':')]:
+            v = np.array([np.nan if a is None else a for a in vals], dtype=float)
+            if np.isfinite(v).any():
+                ax.plot(x, v, color=col, lw=2, ls=ls, marker='o', ms=3, label=name)
+        step = max(1, len(x) // 15)
+        ax.set_xticks(x[::step]); ax.set_xticklabels(np.array(xs)[::step])
+        ax.set_xlabel(x_label); ax.set_ylabel('Mean |correlation| between pairs (0 = orthogonal)')
+        ax.set_ylim(0, 1.02); ax.grid(color=_VIZ_GRID); ax.legend(frameon=False, ncol=3, fontsize=9)
+        for pos, sn, tag in [(4, snaps[0], f'{x_label} {xs[0]}'), (5, snaps[-1], f'{x_label} {xs[-1]}')]:
+            a = fig.add_subplot(rows, 3, pos)
+            im = a.imshow(np.asarray(sn['evidence_feature_matrix'], dtype=float), cmap=cmap, vmin=0, vmax=vmax)
+            a.set_title(f'Evidence correlation between features\n{tag}', fontsize=10)
+            a.set_xticks(range(n)); a.set_xticklabels(feature_names, rotation=90, fontsize=7)
+            a.set_yticks(range(n)); a.set_yticklabels(feature_names, fontsize=7)
+            fig.colorbar(im, ax=a, fraction=0.046)
+        if distribution is not None:
+            a = fig.add_subplot(rows, 3, 6)
+            binsx = np.linspace(0, 1, 41)
+            for key, col in [('start', _VIZ_SERIES[1]), ('end', _VIZ_SERIES[0])]:
+                v = np.asarray(distribution[key])
+                a.hist(v, bins=binsx, histtype='step', lw=2, color=col,
+                       label=f"{distribution[key + '_label']}: mean {v.mean():.3f}")
+            a.set_xlabel('|corr| between two feature pairs (within class)'); a.set_ylabel('pairs of feature pairs')
+            a.set_title('All pairs of feature pairs, start vs end', fontsize=10)
+            a.legend(frameon=False, fontsize=8); a.grid(color=_VIZ_GRID)
+        if contamination is not None:
+            a = fig.add_subplot(rows, 3, 7)
+            bands = contamination['bands']
+            er = [b['error_rate'] if b['error_rate'] is not None else 0 for b in bands]
+            a.bar([b['band'] for b in bands], er, color=_VIZ_SERIES[0])
+            for i, b in enumerate(bands):
+                a.text(i, er[i] + 0.02, f"{b['objects']:,}", ha='center', fontsize=8, color=_VIZ_TEXT2)
+            a.set_ylim(0, 1.05); a.set_xlabel("Own class's share of the object's feature-pair cells")
+            a.set_ylabel('Error rate'); a.set_title('Errors come from cells shared with other classes', fontsize=10)
+            a = fig.add_subplot(rows, 3, 8)
+            cm = contamination['confusion'].astype(float)
+            a.imshow(cm / np.maximum(cm.sum(1, keepdims=True), 1), cmap=cmap, vmin=0, vmax=1)
+            for i in range(K):
+                for j in range(K):
+                    a.text(j, i, int(cm[i, j]), ha='center', va='center', fontsize=7,
+                           color='white' if cm[i, j] / max(cm[i].sum(), 1) > 0.5 else _VIZ_TEXT)
+            a.set_xticks(range(K)); a.set_xticklabels(cls, rotation=30, fontsize=8)
+            a.set_yticks(range(K)); a.set_yticklabels(cls, fontsize=8)
+            a.set_xlabel('predicted'); a.set_ylabel('true'); a.set_title('Confusion', fontsize=10)
+        fig.tight_layout()
+        fig.savefig(out_path, dpi=140)
+        mplt.close(fig)
+        return out_path
+
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+    out_path = os.path.splitext(out_path)[0] + '.html'
+    rows = 3 if contamination is not None else 2
+    specs = [[{'colspan': 2}, None], [{}, {}]] + ([[{}, {}]] if rows == 3 else [])
+    titles = [f'Correlation between feature pairs\' evidence within each class, per {x_label.lower()}',
+              'Evidence correlation between features (slider)',
+              ('Correlation between every two feature pairs, start vs end' if distribution is not None else '')]
+    if rows == 3:
+        titles += ["Error rate against the own class's share of the object's cells", 'Confusion (row-normalised)']
+    fig = make_subplots(rows=rows, cols=2, specs=specs, subplot_titles=titles,
+                        vertical_spacing=0.1 if rows == 3 else 0.14, horizontal_spacing=0.12,
+                        row_heights=[0.3, 0.38, 0.32] if rows == 3 else [0.42, 0.58])
+    for vals, name, col, dash in [(R, 'All feature pairs', _VIZ_SERIES[0], 'solid'),
+                                  (Rs, 'Pairs sharing a feature', _VIZ_SERIES[1], 'solid'),
+                                  (Rd, 'Pairs with no shared feature', _VIZ_SERIES[2], 'solid'),
+                                  (Rpool, 'All pairs, pool objects', _VIZ_SERIES[0], 'dash'),
+                                  (acc, accuracy_label, _VIZ_SERIES[3], 'dot')]:
+        if all(v is None for v in vals):
+            vals = [None] * len(xs)
+        fig.add_trace(go.Scatter(x=xs, y=vals, mode='lines+markers', name=name,
+                                 showlegend=not all(v is None for v in vals),
+                                 line=dict(color=col, width=2, dash=dash), marker=dict(size=7),
+                                 hovertemplate=f'{x_label} %{{x}}<br>{name}: %{{y:.3f}}<extra></extra>'),
+                      row=1, col=1)                                                   # traces 0-4
+
+    def frame_traces(i):
+        sn = snaps[i]
+        cur = go.Scatter(x=[xs[i]] * 3, y=[R[i], Rs[i], Rd[i]], mode='markers', showlegend=False,
+                         marker=dict(size=15, color='rgba(0,0,0,0)', line=dict(color=_VIZ_TEXT, width=2)),
+                         hoverinfo='skip')
+        z = np.asarray(sn['evidence_feature_matrix'], dtype=float)
+        hm = go.Heatmap(z=z, x=feature_names, y=feature_names, zmin=0, zmax=vmax, colorscale=_VIZ_SEQ,
+                        xgap=1, ygap=1, colorbar=dict(title='|corr|', len=0.32, y=0.5 if rows == 3 else 0.28,
+                                                      thickness=12, x=0.44),
+                        hovertemplate='pairs with %{y} vs pairs with %{x}: %{z:.3f}<extra></extra>')
+        return [cur, hm]
+
+    first = frame_traces(0)
+    fig.add_trace(first[0], row=1, col=1)                                             # trace 5
+    fig.add_trace(first[1], row=2, col=1)                                             # trace 6
+    if distribution is not None:
+        for key, col in [('start', _VIZ_SERIES[1]), ('end', _VIZ_SERIES[0])]:
+            v = np.asarray(distribution[key])
+            lab = f"{distribution[key + '_label']}: mean {v.mean():.3f}"
+            fig.add_trace(go.Histogram(x=v, xbins=dict(start=0, end=1, size=0.025), name=lab, opacity=0.6,
+                                       marker_color=col, legendgroup='dist',
+                                       hovertemplate=f'{lab}<br>|corr| %{{x}}: %{{y}} pairs<extra></extra>'),
+                          row=2, col=2)
+        fig.update_layout(barmode='overlay', bargap=0.15)
+        fig.update_xaxes(title_text='|corr| between two feature pairs (within class)', range=[0, 1],
+                         row=2, col=2, gridcolor=_VIZ_GRID)
+        fig.update_yaxes(title_text='pairs of feature pairs', row=2, col=2, gridcolor=_VIZ_GRID)
+    if rows == 3:
+        bands = contamination['bands']
+        fig.add_trace(go.Bar(x=[b['band'] for b in bands],
+                             y=[b['error_rate'] for b in bands], marker_color=_VIZ_SERIES[0], showlegend=False,
+                             text=[f"{b['objects']:,} objects" for b in bands], textposition='outside',
+                             hovertemplate='share %{x}: error rate %{y:.3f}<br>%{text}<extra></extra>'),
+                      row=3, col=1)
+        fig.update_yaxes(range=[0, 1.1], title_text='Error rate', row=3, col=1, gridcolor=_VIZ_GRID)
+        fig.update_xaxes(title_text="own class's share of the object's cells", row=3, col=1)
+        cm = contamination['confusion'].astype(float)
+        fig.add_trace(go.Heatmap(z=cm / np.maximum(cm.sum(1, keepdims=True), 1), x=cls, y=cls, zmin=0, zmax=1,
+                                 colorscale=_VIZ_SEQ, showscale=False, text=cm.astype(int), texttemplate='%{text}',
+                                 xgap=2, ygap=2, hovertemplate='true %{y}, predicted %{x}: %{text}<extra></extra>'),
+                      row=3, col=2)
+        fig.update_yaxes(autorange='reversed', title_text='true', row=3, col=2)
+        fig.update_xaxes(title_text='predicted', row=3, col=2)
+    fig.frames = [go.Frame(data=frame_traces(i), traces=[5, 6], name=xs[i]) for i in range(len(xs))]
+    fig.update_yaxes(autorange='reversed', row=2, col=1)
+    fig.update_xaxes(gridcolor=_VIZ_GRID, title_text=x_label, row=1, col=1)
+    fig.update_yaxes(gridcolor=_VIZ_GRID, range=[0, 1.02], title_text='mean |corr| (0 = orthogonal)', row=1, col=1)
+    if n > 12 or max(len(f) for f in feature_names) > 10:
+        fig.update_xaxes(tickangle=90, tickfont=dict(size=9), row=2, col=1)
+    for ann in fig.layout.annotations:
+        ann.font = dict(size=13, color=_VIZ_TEXT)
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=18, color=_VIZ_TEXT), y=0.995, yanchor='top'),
+        height=1250 if rows == 3 else 900, width=1200, paper_bgcolor='#ffffff', plot_bgcolor='#ffffff',
+        font=dict(color=_VIZ_TEXT, family='system-ui, -apple-system, Segoe UI, sans-serif', size=12),
+        legend=dict(orientation='h', x=0.0, y=1.03, yanchor='bottom', font=dict(color=_VIZ_TEXT2)),
+        margin=dict(t=150, b=100),
+        sliders=[dict(active=0, y=-0.04, x=0.0, len=1.0, pad=dict(t=20),
+                      currentvalue=dict(prefix=f'{x_label}: ', font=dict(color=_VIZ_TEXT)),
+                      steps=[dict(label=xs[i], method='animate',
+                                  args=[[xs[i]], dict(mode='immediate', frame=dict(duration=0, redraw=True),
+                                                      transition=dict(duration=0))]) for i in range(len(xs))])],
+        updatemenus=[dict(type='buttons', showactive=False, x=1.0, y=1.07, xanchor='right', direction='left',
+                          buttons=[dict(label='▶ Play', method='animate',
+                                        args=[None, dict(frame=dict(duration=300, redraw=True),
+                                                         fromcurrent=True, transition=dict(duration=0))]),
+                                   dict(label='❚❚ Pause', method='animate',
+                                        args=[[None], dict(mode='immediate', frame=dict(duration=0, redraw=False))])])])
+    note = ('<p><b>What is measured.</b> For every training object and every pair of features, the pair '
+            'contributes weighted log-evidence log L + log W for each class. Within one class, each pair gives '
+            'a vector of log-odds across that class\'s objects. If the pairs were conditionally independent '
+            'given the class, these vectors would be uncorrelated, i.e. orthogonal once centred. The top '
+            'panel shows the mean absolute correlation between pairs, which difference boosting drives down: '
+            'raising the true class\'s weight in the cells where it loses removes the evidence that the '
+            'pairs had in common for those objects.</p>'
+            '<p><b>What remains.</b> Pairs sharing a feature stay more correlated by construction. Objects '
+            'whose feature-pair cells are dominated by another class (bottom left) cannot be separated by '
+            'any weighting of those cells; that overlap is where the remaining errors are.</p>')
+    rows_html = ''.join(f'<tr><td>{xs[i]}</td><td>{R[i]:.4f}</td><td>{Rs[i]:.4f}</td><td>{Rd[i]:.4f}</td>'
+                        f'<td>{"" if acc[i] is None else f"{acc[i]:.4f}"}</td></tr>' for i in range(len(xs)))
+    table = (f'<details><summary>Data table</summary><table><tr><th>{x_label}</th><th>All pairs</th>'
+             f'<th>Sharing a feature</th><th>No shared feature</th><th>{accuracy_label}</th></tr>{rows_html}'
+             '</table></details>')
+    body = fig.to_html(include_plotlyjs=True, full_html=False, auto_play=False)
+    with open(out_path, 'w', encoding='utf-8') as f:
+        f.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + title + '</title>'
+                '<style>body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#191919;'
+                'background:#fff;margin:24px;max-width:1220px}p{color:#555;line-height:1.5;max-width:950px}'
+                'table{border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid #e6e6e6;'
+                'padding:4px 12px;text-align:right}summary{cursor:pointer;margin:12px 0}</style></head><body>'
+                + note + body + table + '</body></html>')
+    return out_path
+
+
 def open_in_browser(path):
     """Open a generated visualisation in the default browser."""
     import webbrowser
@@ -3980,10 +4470,18 @@ def open_in_browser(path):
 
 
 
-def _cli_visualize_phases(model, args):
-    """Write (and optionally open) the phase-learning dashboard for the CLI."""
+def _cli_visualize_phases(model, args, eval_features=None, eval_targets=None):
+    """Write (and optionally open) the evidence-orthogonality and class-vector dashboards for the CLI."""
     try:
         name = model.model_metadata.get('data_name', 'model')
+        opath = model.visualize_orthogonality(os.path.join(args.viz_dir, str(name)), fmt=args.viz_format,
+                                              eval_features=eval_features, eval_targets=eval_targets)
+        h = model.training_history
+        if h.get('evidence_R_start') is not None:
+            print(f"📐 Mean |corr| between feature pairs within class: "
+                  f"{h['evidence_R_start']:.3f} -> {h['evidence_R_end']:.3f}")
+        if args.open_viz:
+            open_in_browser(opath)
         path = model.visualize_phase_learning(os.path.join(args.viz_dir, str(name)), fmt=args.viz_format)
         h = model.training_history
         print(f"🧭 Orthogonality index {h.get('orthogonality_index', float('nan')):.4f}, "
@@ -4025,7 +4523,10 @@ Examples:
   # Check freeze status
   python ct_dbnn_enhanced.py --load-model model.pkl --freeze-status
 
-  # Learned orthogonality + interactive phase-learning dashboard
+  # Original DBNN likelihood (default) + evidence-orthogonality dashboard
+  python ct_dbnn.py --csv data.csv --target class --train --evaluate --visualize-orthogonality --open-viz
+
+  # Learned class vectors + interactive dashboards
   python ct_dbnn.py --dataset iris --train --evaluate --phase-mode learned --visualize-phases --open-viz
 
   # Same from a CSV, static PNG, saved model
@@ -4063,9 +4564,12 @@ Examples:
 
     # ORTHOGONALITY / PHASE-LEARNING OPTIONS
     phase_group = parser.add_argument_group('Orthogonality Options')
-    phase_group.add_argument('--phase-mode', choices=['learned', 'imposed'], default='learned',
-                             help='learned: class vectors start random and training samples rotate them to '
-                                  'orthogonality; imposed: fixed DFT vectors (default: learned)')
+    phase_group.add_argument('--likelihood', choices=['class_conditional', 'posterior'], default='class_conditional',
+                             help='class_conditional: P(cell|class) per feature pair, class prior once '
+                                  '(original DBNN, default); posterior: P(class|cell) per pair')
+    phase_group.add_argument('--phase-mode', choices=['learned', 'imposed'], default='imposed',
+                             help='imposed: DFT class vectors, the score is the DBNN product (default); '
+                                  'learned: class vectors start random and are rotated apart')
     phase_group.add_argument('--phase-seed', default='42',
                              help="Seed for the random initial class vectors, or 'none' (default: 42)")
     phase_group.add_argument('--max-epochs', type=int, default=100,
@@ -4076,8 +4580,11 @@ Examples:
                              help='Orthogonalisation step size (default: 0.3)')
 
     viz_group = parser.add_argument_group('Visualisation Options')
-    viz_group.add_argument('--visualize-phases', action='store_true',
-                           help='Write the phase-learning dashboard after training (or for --load-model)')
+    viz_group.add_argument('--visualize-phases', '--visualize-orthogonality', dest='visualize_phases',
+                           action='store_true',
+                           help='Write the evidence-orthogonality dashboard (feature pairs becoming '
+                                'conditionally independent, and where errors remain) and the class-vector '
+                                'dashboard after training (or for --load-model)')
     viz_group.add_argument('--viz-format', choices=['html', 'png'], default='html',
                            help='html = interactive Plotly page with slider; png = static figure (default: html)')
     viz_group.add_argument('--viz-dir', default='visualizations',
@@ -4281,6 +4788,7 @@ Examples:
             'n_jobs': args.n_jobs,
             'freeze_likelihoods': not args.unfreeze,  # NEW: Set freeze from command line
             'phase_mode': args.phase_mode,
+            'likelihood_form': args.likelihood,
             'phase_seed': None if str(args.phase_seed).lower() == 'none' else int(args.phase_seed),
             'max_epochs': args.max_epochs,
             'learning_rate': args.boost_gain,
@@ -4392,7 +4900,7 @@ Examples:
             print("Training model...")
             model.train(X_train, y_train)
             if args.visualize_phases:
-                _cli_visualize_phases(model, args)
+                _cli_visualize_phases(model, args, X_test, y_test)
 
             if args.evaluate:
                 if X_test is not None and y_test is not None:
