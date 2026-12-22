@@ -7,6 +7,7 @@ PREDICTION AND TRAINING RUN IN COMPLEX SPACE; CLASS ORTHOGONALITY IS LEARNED (OR
 """
 
 import numpy as np
+__version__ = "2026.12.22-gaia"   # checked by CT_DBNN_Colab_Demo.ipynb
 import math
 import time
 import os
@@ -1711,6 +1712,7 @@ class DataPreprocessor:
         self.feature_encoders = {}  # encoders for each feature column
         self.target_encoder = None  # encoder for target column
         self.target_decoder = None  # decoder for target column
+        self.labels_locked = False  # True once a saved label map is in use: never refit
         self.feature_columns = None  # Store original feature names
         self.target_column = None
         self.original_dtypes = {}
@@ -1920,20 +1922,63 @@ class DataPreprocessor:
 
         return processed_data.astype(np.float64)
 
+    @staticmethod
+    def _plain(v):
+        """numpy scalar -> plain Python value, so label maps compare and serialise consistently."""
+        return v.item() if hasattr(v, 'item') else v
+
     def fit_transform_targets(self, targets):
-        """Fit and transform targets with label encoding - STORE BOTH ENCODER AND DECODER"""
+        """
+        Encode class labels (strings or numbers) as 1..K.
+        An encoder that is already fitted is REUSED whenever every label in `targets` is known to it,
+        so the same label always gets the same code. If it is locked (a saved label map was loaded),
+        unknown labels raise an error instead of silently refitting. Otherwise a new map is fitted,
+        in sorted order of the labels.
+        """
         targets_data = self._extract_targets(targets)
+        if self.target_encoder:
+            unknown = {self._plain(v) for v in np.unique(targets_data)} - set(self.target_encoder)
+            if not unknown:
+                return self.transform_targets(targets_data)
+            if self.labels_locked:
+                raise ValueError(f"Labels not in the saved label map: {sorted(map(str, unknown))[:10]}. "
+                                 f"Known: {list(self.target_encoder)[:10]}")
         self.target_encoder = {}
         self.target_decoder = {}
 
         unique_vals = np.unique(targets_data)
         for idx, val in enumerate(unique_vals):
             encoded_val = float(idx + 1)
-            self.target_encoder[val] = encoded_val
-            self.target_decoder[encoded_val] = val
+            self.target_encoder[self._plain(val)] = encoded_val
+            self.target_decoder[encoded_val] = self._plain(val)
 
-        encoded = np.array([self.target_encoder[val] for val in targets_data])
+        encoded = np.array([self.target_encoder[self._plain(val)] for val in targets_data])
         return encoded.astype(np.float64)
+
+    # ---- persistent label map -------------------------------------------------------------
+    def label_map(self):
+        """[{'code': 1.0, 'label': ...}, ...] in code order (JSON-ready)."""
+        if not self.target_decoder:
+            return []
+        return [{'code': float(c), 'label': self._plain(self.target_decoder[c])}
+                for c in sorted(self.target_decoder)]
+
+    def save_label_map(self, path):
+        with open(path, 'w') as f:
+            json.dump({'labels': self.label_map()}, f, indent=2, default=str)
+        return path
+
+    def load_label_map(self, path_or_list, lock=True):
+        """Use a saved label map (file path, or the list from label_map()) and lock it."""
+        entries = path_or_list
+        if isinstance(path_or_list, (str, os.PathLike)):
+            with open(path_or_list) as f:
+                entries = json.load(f)['labels']
+        entries = sorted(entries, key=lambda e: float(e['code']))        # class slots follow code order
+        self.target_encoder = {e['label']: float(e['code']) for e in entries}
+        self.target_decoder = {float(e['code']): e['label'] for e in entries}
+        self.labels_locked = bool(lock)
+        return self
 
     def transform_targets(self, targets):
         """Transform targets using fitted encoder"""
@@ -1941,7 +1986,7 @@ class DataPreprocessor:
             raise ValueError("Target encoder not fitted")
 
         targets_data = self._extract_targets(targets)
-        encoded = np.array([self.target_encoder.get(val, 0.0) for val in targets_data])
+        encoded = np.array([self.target_encoder.get(self._plain(val), 0.0) for val in targets_data])
         return encoded.astype(np.float64)
 
     def inverse_transform_targets(self, encoded_targets):
@@ -2065,7 +2110,7 @@ def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
                 total = global_anti_net[fi, bi, fl, bl, 0]
                 for k in range(K):
                     if lik_mode == 1:
-                        lik = global_anti_net[fi, bi, fl, bl, k + 1] / class_norm[k + 1]
+                        lik = global_anti_net[fi, bi, fl, bl, k + 1] / class_norm[fi, fl, k + 1]
                     elif total > 0:
                         lik = global_anti_net[fi, bi, fl, bl, k + 1] / total
                     else:
@@ -2191,6 +2236,7 @@ class ParallelCTDBNN:
             'n_jobs': -1,
             'batch_size': 1000,
             'missing_value_placeholder': -99999,
+            'label_map_file': None,          # saved label map (JSON) to reuse: same label -> same code
             'use_gpu': False,
             'chunk_size': 1000,
             'freeze_likelihoods': True,  # NEW: Default freeze state
@@ -2794,14 +2840,15 @@ class ParallelCTDBNN:
             dtype=np.float64
         )
 
-        for sample_idx in chunk_indices:
+        chunk_bins = self._find_closest_bins_batch(features_norm[chunk_indices])   # one kernel call per chunk
+        for pos, sample_idx in enumerate(chunk_indices):
             sample_data = features_norm[sample_idx, :]
             missing_count = np.sum(sample_data == self.config['missing_value_placeholder'])
 
             if missing_count >= n_features:
                 continue
 
-            bins = self._find_closest_bins_batch(sample_data.reshape(1, -1))[0]
+            bins = chunk_bins[pos]
 
             for i in range(n_features):
                 feature_i = i + 1
@@ -2888,6 +2935,10 @@ class ParallelCTDBNN:
             actual_feature_names = [f'Feature_{i+1}' for i in range(n_features)]
 
         features_processed = self.preprocessor.fit_transform_features(features, actual_feature_names)
+        lm = self.config.get('label_map_file')
+        if lm and os.path.exists(str(lm)) and not self.preprocessor.labels_locked:
+            self.preprocessor.load_label_map(lm)
+            print(f"🏷️ Using saved label map {lm}")
         targets_encoded = self.preprocessor.fit_transform_targets(targets)
         self.feature_names = self.preprocessor.get_feature_names()
 
@@ -2975,6 +3026,7 @@ class ParallelCTDBNN:
             # Sequential fallback for small datasets
             print("🔁 Using sequential processing...")
             valid_samples = 0
+            all_bins = self._find_closest_bins_batch(features_norm)   # one kernel call, not one per sample
 
             for sample_idx in range(n_samples):
                 sample_data = features_norm[sample_idx, :]
@@ -2984,7 +3036,7 @@ class ParallelCTDBNN:
                     continue
 
                 valid_samples += 1
-                bins = self._find_closest_bins_batch(sample_data.reshape(1, -1))[0]
+                bins = all_bins[sample_idx]
 
                 for i in range(n_features):
                     feature_i = i + 1
@@ -3042,6 +3094,13 @@ class ParallelCTDBNN:
             self.training_history['initial_training_time'] = time.time() - start_time
             self.training_history['incremental_updates'] = 0
 
+        # Class totals for the prior: every sample with at least one observed feature, once
+        observed = (features_norm != self.config['missing_value_placeholder']).any(axis=1)
+        k_of = self._encode_targets_to_k(targets_encoded)
+        totals = np.bincount(k_of[observed], minlength=self.outnodes + 1)[1:].astype(np.float64)
+        prev = getattr(self, 'class_totals', None)
+        self.class_totals = (np.asarray(prev) + totals) if (should_be_incremental and prev is not None
+                                                           and len(prev) == len(totals)) else totals
         self.likelihoods_computed = True
         computation_time = time.time() - start_time
 
@@ -3218,8 +3277,12 @@ class ParallelCTDBNN:
     # Likelihood form
     # ------------------------------------------------------------------
     def class_counts(self):
-        """Training count of each class, read from the diagonal cells of the likelihood tensor
-        (sum over bins of feature i paired with itself), taking the feature with fewest missing values."""
+        """Training count of each class: the totals recorded when the likelihoods were counted
+        (every sample with at least one observed feature), or, for older models, the diagonal cells
+        of the likelihood tensor for the feature with fewest missing values."""
+        tot = getattr(self, 'class_totals', None)
+        if tot is not None and len(tot) == self.outnodes:
+            return np.asarray(tot, dtype=np.float64)
         n, K, R = self.innodes, self.outnodes, self.config['resol']
         G = self.global_anti_net
         diag = np.array([[G[i + 1, 1:R + 1, i + 1, 1:R + 1, k].trace() for k in range(1, K + 1)]
@@ -3227,12 +3290,18 @@ class ParallelCTDBNN:
         return diag[np.argmax(diag.sum(1))]
 
     def _likelihood_terms(self):
-        """(mode, class_norm[K+2], logprior[K]) for the scoring kernels."""
-        K = self.outnodes
-        norm = np.ones(K + 2)
+        """(mode, class_norm[N+2, N+2, K+2], logprior[K]) for the scoring kernels.
+
+        class_conditional: P(cell | k) for pair (i, l) = C_k(cell) / N_k(i, l), where N_k(i, l) is the
+        number of class-k training samples with BOTH features i and l observed (the sum of that pair's
+        cells). A missing feature is skipped in scoring (factor 1), so each observed pair's likelihood is
+        conditional on that pair being observed. The prior N_k / N uses every training sample once."""
+        K, n = self.outnodes, self.innodes
+        norm = np.ones((n + 2, n + 2, K + 2))
         if str(self.config.get('likelihood_form', 'posterior')) == 'class_conditional':
+            G = self.global_anti_net
+            norm[:, :, 1:K + 1] = np.maximum(G[:, :, :, :, 1:K + 1].sum(axis=(1, 3)), 1e-12)
             counts = np.maximum(self.class_counts(), 1e-12)
-            norm[1:K + 1] = counts
             return 1, norm, np.log(counts / counts.sum())
         return 0, norm, np.zeros(K)
 
@@ -3255,7 +3324,7 @@ class ParallelCTDBNN:
         cells = self.global_anti_net[I[None, :] + 1, bi, L[None, :] + 1, bl]          # (S, P, K+2)
         mode, norm, _ = self._likelihood_terms()
         if mode == 1:
-            lik = cells[..., 1:K + 1] / norm[1:K + 1]
+            lik = cells[..., 1:K + 1] / norm[I + 1, L + 1][None, :, 1:K + 1]
         else:
             tot = cells[..., 0:1]
             lik = np.where(tot > 0, cells[..., 1:K + 1] / np.where(tot > 0, tot, 1), 1.0 / K)
@@ -3347,6 +3416,33 @@ class ParallelCTDBNN:
                for c in np.unique(true_k) if (true_k == c).sum() >= 5]
         return np.sort(np.concatenate(idx))
 
+    def _own_class_share(self, bins, yk):
+        """Mean over unique feature pairs (i < l) of C_k / C_0 in each object's cell: the share of the
+        training objects in that cell that belong to the object's own class k (0 for unknown k)."""
+        n, G = self.innodes, self.global_anti_net
+        rows = np.arange(len(bins))
+        share = np.zeros(len(bins)); npairs = 0
+        for i in range(n):
+            for l in range(i + 1, n):
+                c = G[i + 1, bins[:, i] + 1, l + 1, bins[:, l] + 1]
+                share += c[rows, yk] / np.maximum(c[:, 0], 1e-12)
+                npairs += 1
+        share = share / max(npairs, 1)
+        share[yk == 0] = np.nan
+        return share
+
+    def own_class_share(self, features, targets, batch=50000):
+        """Per object: the share of its own class among the training objects in its feature-pair
+        cells (mean over unique pairs). Near 1 = the cells belong to its class; low = shared cells."""
+        out = []
+        for a in range(0, len(features), batch):
+            f = features.iloc[a:a + batch] if hasattr(features, 'iloc') else features[a:a + batch]
+            t = targets.iloc[a:a + batch] if hasattr(targets, 'iloc') else targets[a:a + batch]
+            fn = self._normalize_features(self.preprocessor.transform_features(f))
+            yk = self._encode_targets_to_k(self.preprocessor.transform_targets(t))
+            out.append(self._own_class_share(self._find_closest_bins_batch(fn), yk))
+        return np.concatenate(out) if out else np.zeros(0)
+
     def contamination_report(self, features, targets, max_samples=20000, seed=0):
         """
         For each object, the share of its own class among the training objects in each of its
@@ -3358,15 +3454,8 @@ class ParallelCTDBNN:
         yk = self._encode_targets_to_k(self.preprocessor.transform_targets(targets))
         bins = self._find_closest_bins_batch(fn)
         pred = np.argmax(self._predict_proba_batch(fn, bins), axis=1) + 1
-        n, K = self.innodes, self.outnodes
-        G = self.global_anti_net
-        share = np.zeros(len(fn)); npairs = 0
-        for i in range(n):
-            for l in range(i + 1, n):
-                c = G[i + 1, bins[:, i] + 1, l + 1, bins[:, l] + 1]
-                share += c[np.arange(len(fn)), yk] / np.maximum(c[:, 0], 1e-12)
-                npairs += 1
-        share /= max(npairs, 1)
+        K = self.outnodes
+        share = self._own_class_share(bins, yk)
         ok = pred == yk
         bands = [(0.0, 0.3), (0.3, 0.5), (0.5, 0.7), (0.7, 0.9), (0.9, 1.0001)]
         rows = []
@@ -3379,8 +3468,8 @@ class ParallelCTDBNN:
             if t > 0:
                 conf[t - 1, q - 1] += 1
         return {'bands': rows, 'accuracy': float(ok.mean()), 'confusion': conf,
-                'share_correct': float(share[ok].mean()) if ok.any() else None,
-                'share_wrong': float(share[~ok].mean()) if (~ok).any() else None}
+                'share_correct': float(np.nanmean(share[ok])) if ok.any() else None,
+                'share_wrong': float(np.nanmean(share[~ok])) if (~ok).any() else None}
 
     def phase_snapshot(self, label, accuracy=None, interference=None, watch_pair=None, **extra):
         """Compact record of the orthogonality state (small enough to keep per epoch/round).
@@ -3603,7 +3692,7 @@ class ParallelCTDBNN:
 
                     for k in range(1, outnodes + 1):
                         if lik_mode == 1:
-                            likelihood = global_anti_net[feature_i, bin_i, feature_l, bin_l, k] / class_norm[k]
+                            likelihood = global_anti_net[feature_i, bin_i, feature_l, bin_l, k] / class_norm[feature_i, feature_l, k]
                         elif global_anti_net[feature_i, bin_i, feature_l, bin_l, 0] > 0:
                             likelihood = (global_anti_net[feature_i, bin_i, feature_l, bin_l, k] /
                                         global_anti_net[feature_i, bin_i, feature_l, bin_l, 0])
@@ -3758,6 +3847,15 @@ class ParallelCTDBNN:
 
         return np.array(predictions)
 
+    def predict_labels(self, features):
+        """Predicted classes as the original labels (strings or numbers). For a model trained by the
+        adaptive wrapper, which hands the model class codes, the wrapper's label map is used."""
+        pred = self.predict(features)
+        m = getattr(self, 'original_labels', None)
+        if m:
+            return np.array([m.get(float(p), p) for p in pred], dtype=object)
+        return pred
+
     def predict_with_confidence(self, features, top_n=3):
         """
         Predict with confidence scores and top N predictions
@@ -3883,6 +3981,8 @@ class ParallelCTDBNN:
             'phase_history': getattr(self, 'phase_history', None),
             'phase_final': getattr(self, 'phase_final', None),
             'orthogonality_distribution': getattr(self, 'orthogonality_distribution', None),
+            'class_totals': getattr(self, 'class_totals', None),
+            'original_labels': getattr(self, 'original_labels', None),
             'innodes': self.innodes,
             'outnodes': self.outnodes,
             'class_to_encoded': self.class_to_encoded,
@@ -3905,7 +4005,12 @@ class ParallelCTDBNN:
         # Also save hyperparameters separately for easy access
         hp_filepath = filepath.replace('.pkl', '_hp.json').replace('.bin', '_hp.json')
         with open(hp_filepath, 'w') as f:
-            json.dump(self.config, f, indent=2)
+            json.dump(self.config, f, indent=2, default=str)
+        # The label map, readable and reusable (config 'label_map_file' / --label-map)
+        lm_path = os.path.splitext(filepath)[0] + '_labels.json'
+        if self.preprocessor is not None and self.preprocessor.target_decoder:
+            self.preprocessor.save_label_map(lm_path)
+            print(f"🏷️ Label map saved to {lm_path}")
 
         print(f"✅ Model saved to {filepath}")
         print(f"✅ Likelihoods preserved: {self.global_anti_net is not None}")
@@ -3926,9 +4031,14 @@ class ParallelCTDBNN:
                            'boost_patience': 15, 'phase_mode': 'imposed', 'phase_seed': 42,
                            'phase_learning_rate': 0.3, 'phase_min_weight': 0.1, 'orthogonality_tol': 1e-3}.items():
             self.config.setdefault(key, value)   # models saved before learned phases were imposed
-        for attr in ('class_vectors', 'phase_final', 'orthogonality_distribution'):
+        for attr in ('class_vectors', 'phase_final', 'orthogonality_distribution', 'class_totals', 'original_labels'):
             if not hasattr(self, attr):
                 setattr(self, attr, None)
+        if getattr(self, 'preprocessor', None) is not None:
+            if not hasattr(self.preprocessor, 'labels_locked'):        # models saved before label maps
+                self.preprocessor.labels_locked = False
+            if self.preprocessor.target_decoder:
+                self.preprocessor.labels_locked = True                 # a loaded model never re-encodes
         if not hasattr(self, 'phase_history'):
             self.phase_history = []
         self._ensure_class_vectors()
@@ -4564,6 +4674,9 @@ Examples:
 
     # ORTHOGONALITY / PHASE-LEARNING OPTIONS
     phase_group = parser.add_argument_group('Orthogonality Options')
+    phase_group.add_argument('--label-map', default=None, metavar='JSON',
+                             help='Reuse a saved label map (written beside every saved model as '
+                                  '<model>_labels.json) so string labels keep the same codes')
     phase_group.add_argument('--likelihood', choices=['class_conditional', 'posterior'], default='class_conditional',
                              help='class_conditional: P(cell|class) per feature pair, class prior once '
                                   '(original DBNN, default); posterior: P(class|cell) per pair')
@@ -4789,6 +4902,7 @@ Examples:
             'freeze_likelihoods': not args.unfreeze,  # NEW: Set freeze from command line
             'phase_mode': args.phase_mode,
             'likelihood_form': args.likelihood,
+            'label_map_file': args.label_map,
             'phase_seed': None if str(args.phase_seed).lower() == 'none' else int(args.phase_seed),
             'max_epochs': args.max_epochs,
             'learning_rate': args.boost_gain,

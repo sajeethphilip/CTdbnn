@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from typing import List, Dict, Tuple, Any, Optional
 import json
+__version__ = "2026.12.22-gaia"   # checked by CT_DBNN_Colab_Demo.ipynb
 import os
 import time
 import glob
@@ -93,6 +94,11 @@ class ModelSerializer:
 
             # Use ct_dbnn's native save_model method for the core model
             adaptive_model.model.save_model(filepath)
+            # The original class labels (the core model holds codes): beside the model and as the
+            # dataset's reusable label map
+            if getattr(adaptive_model, 'class_labels', None):
+                adaptive_model.save_label_map(os.path.splitext(filepath)[0] + '_labels.json')
+                adaptive_model.save_label_map()
 
             # Save adaptive learning state separately in JSON format with dataset prefix
             adaptive_state_file = os.path.join(
@@ -610,8 +616,10 @@ class CTDBNNVisualizer:
         """
         output_dir = output_dir or os.path.join(self.output_dir, 'phase_learning')
         classes = None
+        if getattr(adaptive_model, 'class_labels', None) and len(adaptive_model.class_labels) == self.model.outnodes:
+            classes = [str(adaptive_model.class_labels[c]) for c in sorted(adaptive_model.class_labels)]
         od, tc = getattr(adaptive_model, 'original_data', None), getattr(adaptive_model, 'target_column', None)
-        if od is not None and tc in getattr(od, 'columns', []):
+        if classes is None and od is not None and tc in getattr(od, 'columns', []):
             originals = np.unique(od[tc].dropna().values)       # same order as the target encoding
             if len(originals) == self.model.outnodes:
                 classes = [str(c) for c in originals]
@@ -653,8 +661,10 @@ class CTDBNNVisualizer:
         """
         output_dir = output_dir or os.path.join(self.output_dir, 'orthogonality')
         classes = None
+        if getattr(adaptive_model, 'class_labels', None) and len(adaptive_model.class_labels) == self.model.outnodes:
+            classes = [str(adaptive_model.class_labels[c]) for c in sorted(adaptive_model.class_labels)]
         od, tc = getattr(adaptive_model, 'original_data', None), getattr(adaptive_model, 'target_column', None)
-        if od is not None and tc in getattr(od, 'columns', []):
+        if classes is None and od is not None and tc in getattr(od, 'columns', []):
             originals = np.unique(od[tc].dropna().values)
             if len(originals) == self.model.outnodes:
                 classes = [str(c) for c in originals]
@@ -2758,6 +2768,54 @@ class AdaptiveCTDBNN:
         from sklearn.preprocessing import LabelEncoder
         self.label_encoder = LabelEncoder()
 
+    def _label_map_path(self):
+        """Label map to reuse: config 'label_map_file', else Models/<dataset>_labels.json if present."""
+        lm = self.config.get('label_map_file')
+        if lm:
+            return lm
+        default = os.path.join('Models', f'{self.dataset_name}_labels.json')
+        return default if self.config.get('reuse_label_map', True) and os.path.exists(default) else None
+
+    def _encode_labels(self, labels):
+        """
+        Encode the class labels (strings or numbers) as 1..K with a persistent label map:
+        a saved map is reused (same label -> same code in every run), otherwise one is fitted in
+        sorted order and saved with the model. The original labels are kept in self.class_labels
+        (code -> label); the core model then works on the codes directly (identity map).
+        """
+        pre = self.model.preprocessor
+        lm = self._label_map_path()
+        if lm and os.path.exists(lm):
+            pre.load_label_map(lm)
+            print(f"🏷️ Reusing label map {lm}")
+        codes = pre.fit_transform_targets(labels)
+        self.class_labels = {float(c): pre.target_decoder[c] for c in sorted(pre.target_decoder)}
+        self.label_encoder_map = {v: k for k, v in self.class_labels.items()}
+        ident = {float(c): float(c) for c in self.class_labels}
+        pre.target_encoder, pre.target_decoder, pre.labels_locked = dict(ident), dict(ident), True
+        self.model.original_labels = dict(self.class_labels)
+        print(f"🏷️ Classes: " + ", ".join(f"{int(c)}={l}" for c, l in self.class_labels.items()))
+        return codes
+
+    def decode_labels(self, codes):
+        """Class codes (1..K, as the model predicts them) -> original labels."""
+        m = getattr(self, 'class_labels', None) or {}
+        return np.array([m.get(float(c), c) for c in np.asarray(codes, dtype=float)], dtype=object)
+
+    def predict_labels(self, X):
+        """Predictions as the original class labels (strings or numbers)."""
+        return self.decode_labels(self.model.predict(X))
+
+    def save_label_map(self, path=None):
+        """Write the label map (code -> original label) as JSON; reused by later runs."""
+        path = path or os.path.join('Models', f'{self.dataset_name}_labels.json')
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        entries = [{'code': c, 'label': (l.item() if hasattr(l, 'item') else l)}
+                   for c, l in sorted(getattr(self, 'class_labels', {}).items())]
+        with open(path, 'w') as f:
+            json.dump({'labels': entries}, f, indent=2, default=str)
+        return path
+
     def _record_phase_round(self, label, test_accuracy, X_pool=None, y_pool=None):
         """Store the orthogonality state reached by this round's fresh training. With the remaining
         pool it also measures the feature pairs' evidence correlation on data not trained on."""
@@ -2882,7 +2940,7 @@ class AdaptiveCTDBNN:
                         df.drop(columns=[self.target_column]),
                         self.selected_features
                     )
-                    targets_encoded = self.model.preprocessor.fit_transform_targets(df[self.target_column])
+                    targets_encoded = self._encode_labels(df[self.target_column])
 
                     self.X_full = features_processed
                     self.y_full = targets_encoded
@@ -2977,7 +3035,7 @@ class AdaptiveCTDBNN:
                             df.drop(columns=[self.target_column]),
                             self.selected_features
                         )
-                        targets_encoded = self.model.preprocessor.fit_transform_targets(df[self.target_column])
+                        targets_encoded = self._encode_labels(df[self.target_column])
 
                         self.X_full = features_processed
                         self.y_full = targets_encoded
@@ -3345,6 +3403,7 @@ class AdaptiveCTDBNN:
 
             # Record the orthogonality this round's fresh training reached
             self.training_indices = list(initial_indices)
+            trained_indices = list(initial_indices)      # the set this round was trained and evaluated on
             self._record_phase_round(f'R{round_num}', test_accuracy, X_test, y_test)
             h = self.model.training_history
             if 'orthogonality_index' in h:
@@ -3435,7 +3494,8 @@ class AdaptiveCTDBNN:
                 self.best_accuracy = overall_accuracy
                 self.best_train_accuracy = train_accuracy
                 self.best_test_accuracy = test_accuracy
-                self.best_training_indices = initial_indices.copy()
+                # keep the training set that produced this accuracy, not the one with this round's additions
+                self.best_training_indices = list(trained_indices)
                 self.best_round = round_num
                 patience_counter = 0
                 print(f"🏆 New best accuracy: {overall_accuracy:.4f} (+{improvement:.4f})")
@@ -5589,6 +5649,7 @@ def run_command_line():
     phase_options = {}
     adaptive_options = {}
     visualize_phases = False
+    label_map_file = None
     viz_format = 'html'
     viz_dir = 'visualizations'
     open_viz = False
@@ -5623,6 +5684,9 @@ def run_command_line():
                 print("❌ --phase-mode must be 'learned' or 'imposed'")
                 return
             phase_options['phase_mode'] = value
+            i += 2
+        elif arg == "--label-map":
+            label_map_file = need_value(i)
             i += 2
         elif arg == "--likelihood":
             value = need_value(i).lower()
@@ -5707,6 +5771,8 @@ def run_command_line():
     else:
         print(f"🎯 Running adaptive learning on dataset: {dataset_name}")
 
+    if label_map_file:
+        config = dict(config or {}, label_map_file=label_map_file)
     adaptive_model = AdaptiveCTDBNN(dataset_name, config)
     if phase_options:
         adaptive_model.model.config.update(phase_options)
@@ -5776,6 +5842,9 @@ Options:
   --help, -h                 Show this help message
 
 Orthogonality (each round trains fresh on its selected samples):
+  --label-map JSON           Reuse a saved label map so class labels keep their codes
+                             (default: Models/<dataset>_labels.json, written with every model,
+                             is reused when it exists)
   --likelihood FORM          class_conditional (default): P(cell|class) per feature pair,
                              class prior applied once (original DBNN)
                              posterior: P(class|cell) per feature pair
