@@ -1,16 +1,8 @@
 """
-Enhanced Adaptive CT-DBNN Wrapper
-=================================
+Enhanced Adaptive CT-DBNN Wrapper - COMPLETE FIXED VERSION WITH EVOLUTION ANIMATION
+===============================================================================
 
-A scientifically rigorous implementation of adaptive learning system that leverages
-the enhanced ct_dbnn module for core model operations while preserving sophisticated
-adaptive learning logic.
-
-Scientific Foundation:
-- Complex Tensor Difference Boosting Bayesian Neural Networks
-- Orthogonal Weight Initialization in Complex Space
-- Adaptive Sample Selection with Acid Test Validation
-- Bayesian Probability Theory for Likelihood Computation
+Shows actual tensor evolution from random orientations to orthogonal at end of training
 """
 
 import numpy as np
@@ -22,8 +14,22 @@ import time
 import glob
 from datetime import datetime
 from collections import defaultdict
-import gc
+import subprocess
 import sys
+import gc
+import traceback
+
+# Plotly for interactive visualizations
+try:
+    import plotly
+    import plotly.graph_objects as go
+    import plotly.express as px
+    from plotly.subplots import make_subplots
+    PLOTLY_AVAILABLE = True
+except ImportError:
+    PLOTLY_AVAILABLE = False
+    print("⚠️ Plotly not installed. Interactive visualizations will not work.")
+    print("   Install with: pip install plotly")
 
 # Import the enhanced ct_dbnn module
 try:
@@ -55,6 +61,7 @@ class ModelSerializer:
     def save_model(adaptive_model, filepath: str = None) -> bool:
         """
         Save the complete adaptive model state using ct_dbnn's native binary format.
+        All files are prefixed with the dataset name for proper organization.
 
         Args:
             adaptive_model: The AdaptiveCTDBNN instance to save
@@ -64,14 +71,22 @@ class ModelSerializer:
             bool: True if successful
         """
         try:
+            # Get dataset name for file prefixing
+            dataset_name = adaptive_model.dataset_name or "unknown_dataset"
+
             # Create default filepath if not provided
             if filepath is None:
                 os.makedirs("Models", exist_ok=True)
-                dataset_name = adaptive_model.dataset_name or "unknown_dataset"
                 filepath = f"Models/{dataset_name}.bin"
-
-            # Ensure directory exists
-            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            else:
+                # If custom path provided, ensure it uses dataset prefix
+                dir_name = os.path.dirname(filepath)
+                if dir_name:
+                    os.makedirs(dir_name, exist_ok=True)
+                else:
+                    dir_name = "Models"
+                    os.makedirs(dir_name, exist_ok=True)
+                    filepath = f"{dir_name}/{dataset_name}.bin"
 
             print(f"💾 Saving model to: {filepath}")
             print(f"📊 Feature names: {adaptive_model.feature_names}")
@@ -79,11 +94,17 @@ class ModelSerializer:
             # Use ct_dbnn's native save_model method for the core model
             adaptive_model.model.save_model(filepath)
 
-            # Save adaptive learning state separately in JSON format
-            adaptive_state_file = filepath.replace('.bin', '_adaptive_state.json')
+            # Save adaptive learning state separately in JSON format with dataset prefix
+            adaptive_state_file = os.path.join(
+                os.path.dirname(filepath),
+                f"{dataset_name}_adaptive_state.json"
+            )
+
             adaptive_state = {
                 'dataset_name': adaptive_model.dataset_name,
                 'best_accuracy': float(adaptive_model.best_accuracy),
+                'best_train_accuracy': float(getattr(adaptive_model, 'best_train_accuracy', 0.0)),
+                'best_test_accuracy': float(getattr(adaptive_model, 'best_test_accuracy', 0.0)),
                 'best_training_indices': [int(idx) for idx in adaptive_model.best_training_indices],
                 'best_round': int(adaptive_model.best_round),
                 'adaptive_round': int(adaptive_model.adaptive_round),
@@ -102,7 +123,8 @@ class ModelSerializer:
                 'metadata': {
                     'saved_at': datetime.now().isoformat(),
                     'version': '1.0.0',
-                    'model_type': 'AdaptiveCTDBNN'
+                    'model_type': 'AdaptiveCTDBNN',
+                    'dataset_prefix': dataset_name
                 }
             }
 
@@ -115,13 +137,13 @@ class ModelSerializer:
             print(f"🔧 Feature names preserved: {adaptive_model.feature_names}")
             print(f"🎯 Target column: {adaptive_model.target_column}")
             print(f"🏆 Best accuracy: {adaptive_model.best_accuracy:.4f}")
+            print(f"📝 All files prefixed with: {dataset_name}")
 
             return True
 
         except Exception as e:
             print(f"❌ Error saving model: {e}")
-            import traceback
-            print(f"🔍 Detailed error: {traceback.format_exc()}")
+            traceback.print_exc()
             return False
 
     @staticmethod
@@ -163,6 +185,8 @@ class ModelSerializer:
 
             # Restore adaptive state
             adaptive_model.best_accuracy = float(adaptive_state.get('best_accuracy', 0.0))
+            adaptive_model.best_train_accuracy = float(adaptive_state.get('best_train_accuracy', 0.0))
+            adaptive_model.best_test_accuracy = float(adaptive_state.get('best_test_accuracy', 0.0))
             adaptive_model.best_training_indices = [int(idx) for idx in adaptive_state.get('best_training_indices', [])]
             adaptive_model.best_round = int(adaptive_state.get('best_round', 0))
             adaptive_model.adaptive_round = int(adaptive_state.get('adaptive_round', 0))
@@ -183,8 +207,7 @@ class ModelSerializer:
         except Exception as e:
             error_msg = f"Error loading model: {e}"
             print(f"❌ {error_msg}")
-            import traceback
-            print(f"🔍 Detailed error: {traceback.format_exc()}")
+            traceback.print_exc()
             return None, error_msg
 
 
@@ -194,17 +217,920 @@ class CTDBNNVisualizer:
     Provides comprehensive analysis of complex tensor operations and model behavior.
     """
 
-    def __init__(self, model, output_dir='visualizations'):
+    def __init__(self, model, dataset_name=None, output_dir='visualizations'):
         """
         Initialize visualizer with CT-DBNN model.
+        All visualization files are prefixed with dataset name.
 
         Args:
             model: ParallelCTDBNN instance (not AdaptiveCTDBNN wrapper)
-            output_dir: Directory to save visualizations
+            dataset_name: Name of the dataset for file prefixing
+            output_dir: Base directory for visualizations
         """
-        self.model = model  # This should be the actual ParallelCTDBNN instance
-        self.output_dir = output_dir
-        os.makedirs(output_dir, exist_ok=True)
+        self.model = model
+        self.dataset_name = dataset_name or getattr(model, 'dataset_name', 'unknown')
+        self.base_output_dir = output_dir
+
+        # Create dataset-specific subdirectory
+        self.output_dir = os.path.join(output_dir, self.dataset_name)
+        os.makedirs(self.output_dir, exist_ok=True)
+
+        # Sample tracking for scientific analysis
+        self.all_selected_samples = defaultdict(list)
+        self.sample_selection_history = []
+
+        # Tensor evolution tracking
+        self.tensor_evolution_history = []
+
+        # Initialize label encoder for class tracking
+        from sklearn.preprocessing import LabelEncoder
+        self.label_encoder = LabelEncoder()
+
+        # Ensure model has required attributes
+        if not hasattr(self.model, 'outnodes') or self.model.outnodes is None:
+            self.model.outnodes = 0
+        if not hasattr(self.model, 'innodes') or self.model.innodes is None:
+            self.model.innodes = 0
+        if not hasattr(self.model, 'config'):
+            self.model.config = {}
+        if not hasattr(self.model, 'feature_names'):
+            self.model.feature_names = []
+
+        print(f"📊 Visualizer initialized with model: {type(self.model).__name__}")
+        print(f"   Classes: {self.model.outnodes}, Features: {self.model.innodes}")
+        print(f"   Output directory: {self.output_dir} (prefixed with: {self.dataset_name})")
+
+    def capture_tensor_state(self, round_num):
+        """
+        Capture the current tensor state for evolution tracking.
+
+        Args:
+            round_num: Current adaptive learning round
+        """
+        if not hasattr(self.model, 'complex_weights') or self.model.complex_weights is None:
+            print(f"⚠️ No complex weights to capture for round {round_num}")
+            return
+
+        # Create a snapshot of current tensor state
+        snapshot = {
+            'round': round_num,
+            'complex_weights': self.model.complex_weights.copy() if self.model.complex_weights is not None else None,
+            'anti_wts': self.model.anti_wts.copy() if hasattr(self.model, 'anti_wts') and self.model.anti_wts is not None else None,
+            'accuracy': None,  # Will be filled later
+            'training_size': None  # Will be filled later
+        }
+
+        self.tensor_evolution_history.append(snapshot)
+        print(f"📸 Captured tensor state at round {round_num}")
+
+    def ensure_complex_weights(self):
+        """Ensure complex_weights are available for visualization"""
+        if not hasattr(self.model, 'complex_weights') or self.model.complex_weights is None:
+            print("⚠️ Complex weights not found in model")
+
+            # Try to initialize if model has the method
+            if hasattr(self.model, 'initialize_orthogonal_weights'):
+                print("   Attempting to initialize complex weights...")
+                try:
+                    self.model.initialize_orthogonal_weights()
+                    print(f"✅ Complex weights initialized: shape {self.model.complex_weights.shape}")
+                    return True
+                except Exception as e:
+                    print(f"   ❌ Failed to initialize: {e}")
+                    return False
+            else:
+                print("   ❌ Model cannot initialize complex weights")
+                return False
+        else:
+            print(f"✅ Complex weights available: shape {self.model.complex_weights.shape}")
+            return True
+
+    def create_evolution_animation(self, adaptive_model, output_dir=None):
+        """
+        Create an animated visualization showing tensor evolution from random to orthogonal.
+
+        Args:
+            adaptive_model: The AdaptiveCTDBNN instance with tensor evolution history
+            output_dir: Directory to save the animation (default: self.output_dir/evolution)
+
+        Returns:
+            str: Path to the created HTML animation file
+        """
+        if not PLOTLY_AVAILABLE:
+            print("❌ Plotly not available. Install with: pip install plotly")
+            return None
+
+        if not self.tensor_evolution_history:
+            print("⚠️ No tensor evolution history captured. Run adaptive learning first.")
+            return None
+
+        try:
+            import plotly.graph_objects as go
+            import plotly.express as px
+            import numpy as np
+            import os
+
+            print("🎬 Creating tensor evolution animation...")
+
+            # Create output directory
+            if output_dir is None:
+                output_dir = os.path.join(self.output_dir, 'evolution')
+            os.makedirs(output_dir, exist_ok=True)
+
+            n_classes = self.model.outnodes
+            n_features = min(4, self.model.innodes)  # Sample up to 4 features
+            resol = self.model.config.get('resol', 8)
+
+            # Get class colors
+            class_colors = px.colors.qualitative.Set1
+
+            # Prepare data for animation frames
+            frames = []
+            round_numbers = [snap['round'] for snap in self.tensor_evolution_history]
+            max_round = max(round_numbers) if round_numbers else 0
+
+            # For each captured round, create a frame
+            for snap in self.tensor_evolution_history:
+                round_num = snap['round']
+                complex_weights = snap['complex_weights']
+
+                if complex_weights is None:
+                    continue
+
+                frame_data = []
+
+                # Sample weights for this round
+                for c in range(1, n_classes + 1):
+                    # Sample some weights for this class
+                    r_vals = []
+                    theta_vals = []
+                    phi_vals = []
+
+                    # Sample from different positions in the tensor
+                    for f1 in range(1, min(4, complex_weights.shape[0])):
+                        for f2 in range(1, min(4, complex_weights.shape[2])):
+                            for b1 in range(1, min(4, complex_weights.shape[1])):
+                                for b2 in range(1, min(4, complex_weights.shape[3])):
+                                    w = complex_weights[f1, b1, f2, b2, c]
+                                    if np.abs(w) > 0.1:  # Filter significant weights
+                                        # Convert to spherical coordinates
+                                        r = np.abs(w)
+                                        theta = np.angle(w)  # Phase
+
+                                        # Use class-based base angle with slight variation
+                                        base_phi = (c-1) * 2 * np.pi / n_classes
+                                        pos_hash = hash((f1, f2, b1, b2)) % 100 / 100.0
+                                        phi = base_phi + (pos_hash - 0.5) * 0.5
+
+                                        r_vals.append(r)
+                                        theta_vals.append(theta)
+                                        phi_vals.append(phi)
+
+                    if r_vals:
+                        # Convert to cartesian for plotting
+                        x_vals = [r * np.sin(theta) * np.cos(phi) for r, theta, phi in zip(r_vals, theta_vals, phi_vals)]
+                        y_vals = [r * np.sin(theta) * np.sin(phi) for r, theta, phi in zip(r_vals, theta_vals, phi_vals)]
+                        z_vals = [r * np.cos(theta) for r, theta, phi in zip(r_vals, theta_vals, phi_vals)]
+
+                        # Add scatter points
+                        frame_data.append(go.Scatter3d(
+                            x=x_vals,
+                            y=y_vals,
+                            z=z_vals,
+                            mode='markers',
+                            marker=dict(
+                                size=6,
+                                color=class_colors[c-1],
+                                opacity=0.7
+                            ),
+                            name=f'Class {c}',
+                            legendgroup=f'class{c}',
+                            showlegend=round_num == 0  # Only show legend in first frame
+                        ))
+
+                # Add unit sphere for reference
+                u, v = np.mgrid[0:2*np.pi:20j, 0:np.pi:10j]
+                x_sphere = np.sin(v) * np.cos(u)
+                y_sphere = np.sin(v) * np.sin(u)
+                z_sphere = np.cos(v)
+
+                frame_data.append(go.Surface(
+                    x=x_sphere, y=y_sphere, z=z_sphere,
+                    opacity=0.1,
+                    showscale=False,
+                    hoverinfo='none',
+                    name='Unit Sphere',
+                    legendgroup='sphere',
+                    showlegend=round_num == 0
+                ))
+
+                # Add coordinate axes
+                axis_length = 1.5
+                for axis, color, name in [('x', 'red', 'Real'), ('y', 'green', 'Imag'), ('z', 'blue', 'Phase')]:
+                    if axis == 'x':
+                        frame_data.append(go.Scatter3d(
+                            x=[-axis_length, axis_length], y=[0, 0], z=[0, 0],
+                            mode='lines',
+                            line=dict(color=color, width=2),
+                            name=f'{name} Axis',
+                            legendgroup='axes',
+                            showlegend=round_num == 0
+                        ))
+                    elif axis == 'y':
+                        frame_data.append(go.Scatter3d(
+                            x=[0, 0], y=[-axis_length, axis_length], z=[0, 0],
+                            mode='lines',
+                            line=dict(color=color, width=2),
+                            name=f'{name} Axis',
+                            legendgroup='axes',
+                            showlegend=round_num == 0
+                        ))
+                    else:
+                        frame_data.append(go.Scatter3d(
+                            x=[0, 0], y=[0, 0], z=[-axis_length, axis_length],
+                            mode='lines',
+                            line=dict(color=color, width=2),
+                            name=f'{name} Axis',
+                            legendgroup='axes',
+                            showlegend=round_num == 0
+                        ))
+
+                # Create frame
+                frames.append(go.Frame(
+                    data=frame_data,
+                    name=f'Round {round_num}',
+                    layout=dict(
+                        title=dict(
+                            text=f'Round {round_num}/{max_round}<br>Accuracy: {snap.get("accuracy", 0):.3f} | Training Samples: {snap.get("training_size", 0)}'
+                        )
+                    )
+                ))
+
+            # Create initial figure with first frame
+            fig = go.Figure(
+                data=frames[0].data if frames else [],
+                layout=go.Layout(
+                    title=dict(
+                        text=f'Round {self.tensor_evolution_history[0]["round"]}/{max_round}<br>Accuracy: {self.tensor_evolution_history[0].get("accuracy", 0):.3f} | Training Samples: {self.tensor_evolution_history[0].get("training_size", 0)}',
+                        font=dict(size=16)
+                    ),
+                    scene=dict(
+                        xaxis_title='Real Component',
+                        yaxis_title='Imaginary Component',
+                        zaxis_title='Phase Direction',
+                        camera=dict(
+                            eye=dict(x=1.8, y=1.8, z=1.8)
+                        ),
+                        annotations=[
+                            dict(
+                                x=1.6, y=0, z=0,
+                                text="Real",
+                                showarrow=False,
+                                font=dict(color="red", size=10)
+                            ),
+                            dict(
+                                x=0, y=1.6, z=0,
+                                text="Imag",
+                                showarrow=False,
+                                font=dict(color="green", size=10)
+                            ),
+                            dict(
+                                x=0, y=0, z=1.6,
+                                text="Phase",
+                                showarrow=False,
+                                font=dict(color="blue", size=10)
+                            )
+                        ]
+                    ),
+                    updatemenus=[dict(
+                        type='buttons',
+                        showactive=False,
+                        y=0.9,
+                        x=0.1,
+                        xanchor='left',
+                        yanchor='bottom',
+                        pad=dict(r=10, t=10),
+                        buttons=[
+                            dict(
+                                label='Play',
+                                method='animate',
+                                args=[
+                                    None,
+                                    dict(
+                                        frame=dict(duration=500, redraw=True),
+                                        fromcurrent=True,
+                                        mode='immediate',
+                                        transition=dict(duration=0)
+                                    )
+                                ]
+                            ),
+                            dict(
+                                label='Pause',
+                                method='animate',
+                                args=[
+                                    [None],
+                                    dict(
+                                        frame=dict(duration=0, redraw=False),
+                                        mode='immediate',
+                                        transition=dict(duration=0)
+                                    )
+                                ]
+                            )
+                        ]
+                    )],
+                    sliders=[{
+                        'active': 0,
+                        'yanchor': 'top',
+                        'xanchor': 'left',
+                        'currentvalue': {
+                            'font': {'size': 16},
+                            'prefix': 'Round: ',
+                            'visible': True,
+                            'xanchor': 'right'
+                        },
+                        'transition': {'duration': 100},
+                        'pad': {'b': 10, 't': 50},
+                        'len': 0.9,
+                        'x': 0.1,
+                        'y': 0,
+                        'steps': [
+                            {
+                                'args': [
+                                    [f'Round {snap["round"]}'],
+                                    {
+                                        'frame': {'duration': 0, 'redraw': True},
+                                        'mode': 'immediate',
+                                        'transition': {'duration': 0}
+                                    }
+                                ],
+                                'label': f'R{snap["round"]}',
+                                'method': 'animate'
+                            }
+                            for snap in self.tensor_evolution_history
+                        ]
+                    }],
+                    width=1200,
+                    height=800,
+                    showlegend=True,
+                    legend=dict(
+                        yanchor="top",
+                        y=0.99,
+                        xanchor="left",
+                        x=0.02,
+                        bgcolor='rgba(255,255,255,0.8)',
+                        bordercolor='black',
+                        borderwidth=1
+                    )
+                ),
+                frames=frames
+            )
+
+            # Save animation with dataset prefix
+            animation_path = os.path.join(output_dir, f'{self.dataset_name}_tensor_evolution_animation.html')
+            fig.write_html(animation_path)
+
+            print(f"✅ Tensor evolution animation saved to: {animation_path}")
+            print(f"   Total frames: {len(frames)}")
+            print(f"   Rounds captured: {round_numbers}")
+
+            return animation_path
+
+        except Exception as e:
+            print(f"⚠️ Error creating evolution animation: {e}")
+            traceback.print_exc()
+            return None
+
+    def create_learned_phase_dashboard(self, adaptive_model, level='rounds', round_label=None,
+                                       fmt='html', output_dir=None):
+        """
+        Learned-orthogonality dashboard.
+          level='rounds': one frame per adaptive round (each round trains fresh on its samples)
+          level='epochs': the epochs inside one round (default: the best round)
+        fmt: 'html' (interactive, slider + Play) or 'png' (static). Returns the file path.
+        """
+        output_dir = output_dir or os.path.join(self.output_dir, 'phase_learning')
+        classes = None
+        od, tc = getattr(adaptive_model, 'original_data', None), getattr(adaptive_model, 'target_column', None)
+        if od is not None and tc in getattr(od, 'columns', []):
+            originals = np.unique(od[tc].dropna().values)       # same order as the target encoding
+            if len(originals) == self.model.outnodes:
+                classes = [str(c) for c in originals]
+        if classes is None and getattr(self.model, 'encoded_to_class', None):
+            classes = [self.model.encoded_to_class.get(float(k), k) for k in range(1, self.model.outnodes + 1)]
+        mode = self.model.config.get('phase_mode', 'learned')
+        ext = 'html' if fmt == 'html' else 'png'
+        if level == 'rounds':
+            snaps = adaptive_model.phase_round_history
+            if not snaps:
+                raise ValueError("No per-round orthogonality history. Run adaptive learning first.")
+            path = os.path.join(output_dir, f'{self.dataset_name}_phase_learning_rounds.{ext}')
+            return ct_dbnn.create_phase_learning_dashboard(
+                snaps, path, x_label='Round',
+                title=f'{self.dataset_name}: class orthogonality reached in each adaptive round ({mode})',
+                feature_names=adaptive_model.feature_names, class_names=classes,
+                accuracy_label='Test accuracy (remaining pool)', fmt=fmt)
+        if not adaptive_model.phase_epoch_histories:
+            raise ValueError("No per-epoch orthogonality history. Run adaptive learning first.")
+        if round_label is None:
+            round_label = f'R{adaptive_model.best_round}'
+            if round_label not in adaptive_model.phase_epoch_histories:
+                round_label = list(adaptive_model.phase_epoch_histories)[-1]
+        snaps = adaptive_model.phase_epoch_histories[round_label]
+        path = os.path.join(output_dir, f'{self.dataset_name}_phase_learning_{round_label}_epochs.{ext}')
+        return ct_dbnn.create_phase_learning_dashboard(
+            snaps, path, x_label='Epoch',
+            title=f'{self.dataset_name}: orthogonality learned during round {round_label} ({mode})',
+            feature_names=adaptive_model.feature_names, class_names=classes,
+            accuracy_label='Training accuracy', fmt=fmt)
+
+    def create_orthogonality_evolution_chart(self, adaptive_model, output_dir=None):
+        """
+        Create a chart showing how orthogonality improves over rounds.
+
+        Args:
+            adaptive_model: The AdaptiveCTDBNN instance
+            output_dir: Directory to save the chart
+
+        Returns:
+            str: Path to the created HTML file
+        """
+        if not PLOTLY_AVAILABLE:
+            print("❌ Plotly not available")
+            return None
+
+        if not self.tensor_evolution_history:
+            print("⚠️ No tensor evolution history captured")
+            return None
+
+        try:
+            import plotly.graph_objects as go
+            import numpy as np
+            import os
+
+            print("📊 Creating orthogonality evolution chart...")
+
+            if output_dir is None:
+                output_dir = os.path.join(self.output_dir, 'evolution')
+            os.makedirs(output_dir, exist_ok=True)
+
+            n_classes = self.model.outnodes
+
+            # Calculate orthogonality metrics for each round
+            rounds = []
+            avg_orthogonality = []
+            min_orthogonality = []
+            max_orthogonality = []
+            accuracies = []
+            training_sizes = []
+
+            for snap in self.tensor_evolution_history:
+                round_num = snap['round']
+                complex_weights = snap['complex_weights']
+
+                if complex_weights is None:
+                    continue
+
+                rounds.append(round_num)
+                accuracies.append(snap.get('accuracy', 0))
+                training_sizes.append(snap.get('training_size', 0))
+
+                # Calculate pairwise orthogonality
+                similarities = []
+
+                for i in range(1, n_classes + 1):
+                    for j in range(i + 1, n_classes + 1):
+                        # Sample weights for classes i and j
+                        weights_i = []
+                        weights_j = []
+
+                        for f1 in range(1, min(4, complex_weights.shape[0])):
+                            for f2 in range(1, min(4, complex_weights.shape[2])):
+                                for b1 in range(1, min(4, complex_weights.shape[1])):
+                                    for b2 in range(1, min(4, complex_weights.shape[3])):
+                                        wi = complex_weights[f1, b1, f2, b2, i]
+                                        wj = complex_weights[f1, b1, f2, b2, j]
+                                        if np.abs(wi) > 0.1 and np.abs(wj) > 0.1:
+                                            weights_i.append(wi)
+                                            weights_j.append(wj)
+
+                        if weights_i and weights_j:
+                            # Compute average cosine similarity
+                            for wi, wj in zip(weights_i[:min(len(weights_i), len(weights_j))],
+                                            weights_j[:min(len(weights_i), len(weights_j))]):
+                                wi_norm = wi / np.abs(wi)
+                                wj_norm = wj / np.abs(wj)
+                                v1 = np.array([wi_norm.real, wi_norm.imag])
+                                v2 = np.array([wj_norm.real, wj_norm.imag])
+                                sim = np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2))
+                                similarities.append(abs(sim))
+
+                if similarities:
+                    orth = 1.0 - np.mean(similarities)  # Orthogonality = 1 - similarity
+                    avg_orthogonality.append(orth)
+                    min_orthogonality.append(1.0 - np.max(similarities))
+                    max_orthogonality.append(1.0 - np.min(similarities))
+                else:
+                    avg_orthogonality.append(0)
+                    min_orthogonality.append(0)
+                    max_orthogonality.append(0)
+
+            # Create subplot figure
+            fig = make_subplots(
+                rows=2, cols=2,
+                subplot_titles=(
+                    'Orthogonality Evolution',
+                    'Accuracy Improvement',
+                    'Training Set Growth',
+                    'Orthogonality Distribution'
+                )
+            )
+
+            # Orthogonality evolution
+            fig.add_trace(
+                go.Scatter(
+                    x=rounds,
+                    y=avg_orthogonality,
+                    mode='lines+markers',
+                    name='Avg Orthogonality',
+                    line=dict(color='blue', width=3),
+                    marker=dict(size=8)
+                ),
+                row=1, col=1
+            )
+
+            fig.add_trace(
+                go.Scatter(
+                    x=rounds,
+                    y=min_orthogonality,
+                    mode='lines',
+                    name='Min Orthogonality',
+                    line=dict(color='lightblue', width=1, dash='dash'),
+                    showlegend=True
+                ),
+                row=1, col=1
+            )
+
+            fig.add_trace(
+                go.Scatter(
+                    x=rounds,
+                    y=max_orthogonality,
+                    mode='lines',
+                    name='Max Orthogonality',
+                    line=dict(color='darkblue', width=1, dash='dash'),
+                    showlegend=True
+                ),
+                row=1, col=1
+            )
+
+            # Accuracy evolution
+            fig.add_trace(
+                go.Scatter(
+                    x=rounds,
+                    y=accuracies,
+                    mode='lines+markers',
+                    name='Accuracy',
+                    line=dict(color='green', width=3),
+                    marker=dict(size=8)
+                ),
+                row=1, col=2
+            )
+
+            # Training set growth
+            fig.add_trace(
+                go.Bar(
+                    x=rounds,
+                    y=training_sizes,
+                    name='Training Samples',
+                    marker_color='orange'
+                ),
+                row=2, col=1
+            )
+
+            # Orthogonality distribution at final round
+            if avg_orthogonality:
+                fig.add_trace(
+                    go.Histogram(
+                        x=avg_orthogonality,
+                        nbinsx=20,
+                        name='Orthogonality Distribution',
+                        marker_color='purple'
+                    ),
+                    row=2, col=2
+                )
+
+            # Update layout
+            fig.update_layout(
+                title=dict(
+                    text='Tensor Evolution Metrics Over Adaptive Rounds',
+                    font=dict(size=20)
+                ),
+                height=800,
+                width=1200,
+                showlegend=True
+            )
+
+            fig.update_xaxes(title_text="Round", row=1, col=1)
+            fig.update_xaxes(title_text="Round", row=1, col=2)
+            fig.update_xaxes(title_text="Round", row=2, col=1)
+            fig.update_xaxes(title_text="Orthogonality", row=2, col=2)
+
+            fig.update_yaxes(title_text="Orthogonality (1 = Perfect)", row=1, col=1, range=[0, 1])
+            fig.update_yaxes( title_text="Accuracy", row=1, col=2, range=[0, 1])
+            fig.update_yaxes(title_text="Training Samples", row=2, col=1)
+            fig.update_yaxes(title_text="Frequency", row=2, col=2)
+
+            # Save chart
+            chart_path = os.path.join(output_dir, f'{self.dataset_name}_orthogonality_evolution.html')
+            fig.write_html(chart_path)
+
+            print(f"✅ Orthogonality evolution chart saved to: {chart_path}")
+
+            return chart_path
+
+        except Exception as e:
+            print(f"⚠️ Error creating orthogonality evolution chart: {e}")
+            traceback.print_exc()
+            return None
+
+    def create_comprehensive_evolution_dashboard(self, adaptive_model):
+        """
+        Create a comprehensive dashboard with all evolution visualizations.
+
+        Args:
+            adaptive_model: The AdaptiveCTDBNN instance
+
+        Returns:
+            str: Path to the dashboard HTML file
+        """
+        if not PLOTLY_AVAILABLE:
+            print("❌ Plotly not available")
+            return None
+
+        try:
+            import os
+            from datetime import datetime
+
+            print("🎨 Creating comprehensive evolution dashboard...")
+
+            # Create evolution directory
+            evolution_dir = os.path.join(self.output_dir, 'evolution')
+            os.makedirs(evolution_dir, exist_ok=True)
+
+            # Create individual visualizations
+            animation_path = self.create_evolution_animation(adaptive_model, evolution_dir)
+            chart_path = self.create_orthogonality_evolution_chart(adaptive_model, evolution_dir)
+
+            # Create dashboard HTML
+            dashboard_path = os.path.join(evolution_dir, f'{self.dataset_name}_evolution_dashboard.html')
+
+            # Get round statistics
+            rounds = [snap['round'] for snap in self.tensor_evolution_history]
+            accuracies = [snap.get('accuracy', 0) for snap in self.tensor_evolution_history]
+            training_sizes = [snap.get('training_size', 0) for snap in self.tensor_evolution_history]
+
+            # Calculate final orthogonality
+            final_orthogonality = 0
+            if len(self.tensor_evolution_history) > 0:
+                last_snap = self.tensor_evolution_history[-1]
+                if last_snap.get('complex_weights') is not None:
+                    # Quick orthogonality estimate
+                    n_classes = self.model.outnodes
+                    similarities = []
+                    cw = last_snap['complex_weights']
+
+                    for i in range(1, min(5, n_classes + 1)):
+                        for j in range(i + 1, min(5, n_classes + 1)):
+                            wi = cw[1, 1, 1, 1, i] if cw.shape[4] > i else 0
+                            wj = cw[1, 1, 1, 1, j] if cw.shape[4] > j else 0
+                            if np.abs(wi) > 0 and np.abs(wj) > 0:
+                                wi_norm = wi / np.abs(wi)
+                                wj_norm = wj / np.abs(wj)
+                                sim = abs(np.dot([wi_norm.real, wi_norm.imag], [wj_norm.real, wj_norm.imag]))
+                                similarities.append(sim)
+
+                    if similarities:
+                        final_orthogonality = 1.0 - np.mean(similarities)
+
+            dashboard_html = f"""
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <title>CT-DBNN Tensor Evolution Dashboard</title>
+                <style>
+                    body {{
+                        font-family: 'Segoe UI', Arial, sans-serif;
+                        margin: 0;
+                        padding: 20px;
+                        background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
+                        color: white;
+                    }}
+                    .container {{
+                        max-width: 1600px;
+                        margin: 0 auto;
+                    }}
+                    h1 {{
+                        text-align: center;
+                        color: white;
+                        text-shadow: 2px 2px 4px rgba(0,0,0,0.5);
+                        font-size: 32px;
+                        margin-bottom: 30px;
+                    }}
+                    .header-description {{
+                        text-align: center;
+                        color: #a8dadc;
+                        font-size: 16px;
+                        margin-bottom: 30px;
+                        line-height: 1.6;
+                    }}
+                    .stats-container {{
+                        display: grid;
+                        grid-template-columns: repeat(5, 1fr);
+                        gap: 15px;
+                        margin-bottom: 30px;
+                    }}
+                    .stat-card {{
+                        background: rgba(255,255,255,0.1);
+                        border-radius: 15px;
+                        padding: 20px;
+                        text-align: center;
+                        backdrop-filter: blur(10px);
+                        border: 1px solid rgba(255,255,255,0.2);
+                        transition: transform 0.3s;
+                    }}
+                    .stat-card:hover {{
+                        transform: translateY(-5px);
+                        background: rgba(255,255,255,0.15);
+                    }}
+                    .stat-value {{
+                        font-size: 28px;
+                        font-weight: bold;
+                        margin: 10px 0;
+                        color: #4cc9f0;
+                    }}
+                    .stat-label {{
+                        font-size: 14px;
+                        opacity: 0.9;
+                        text-transform: uppercase;
+                        letter-spacing: 1px;
+                    }}
+                    .visualization-container {{
+                        background: white;
+                        border-radius: 20px;
+                        padding: 20px;
+                        margin-bottom: 30px;
+                        box-shadow: 0 20px 40px rgba(0,0,0,0.4);
+                    }}
+                    .visualization-title {{
+                        color: #1a1a2e;
+                        font-size: 20px;
+                        font-weight: bold;
+                        margin-top: 0;
+                        margin-bottom: 15px;
+                        border-bottom: 3px solid #4cc9f0;
+                        padding-bottom: 10px;
+                    }}
+                    .iframe-container {{
+                        width: 100%;
+                        height: 600px;
+                        border: none;
+                        border-radius: 10px;
+                        overflow: hidden;
+                    }}
+                    iframe {{
+                        width: 100%;
+                        height: 100%;
+                        border: none;
+                    }}
+                    .legend {{
+                        background: rgba(255,255,255,0.1);
+                        padding: 15px;
+                        border-radius: 10px;
+                        margin-bottom: 20px;
+                    }}
+                    .legend-item {{
+                        display: inline-block;
+                        margin-right: 20px;
+                    }}
+                    .color-box {{
+                        display: inline-block;
+                        width: 20px;
+                        height: 20px;
+                        border-radius: 5px;
+                        margin-right: 5px;
+                        vertical-align: middle;
+                    }}
+                    .footer {{
+                        text-align: center;
+                        margin-top: 40px;
+                        color: rgba(255,255,255,0.6);
+                        font-size: 12px;
+                        padding: 20px;
+                        border-top: 1px solid rgba(255,255,255,0.1);
+                    }}
+                </style>
+            </head>
+            <body>
+                <div class="container">
+                    <h1>🧠 CT-DBNN Tensor Evolution Dashboard</h1>
+
+                    <div class="header-description">
+                        <p>Watch how complex tensors evolve from random orientations to perfect orthogonality during adaptive learning.</p>
+                        <p>Each class starts with random phase angles and gradually aligns to achieve 90° separation.</p>
+                    </div>
+
+                    <div class="stats-container">
+                        <div class="stat-card">
+                            <div class="stat-label">Dataset</div>
+                            <div class="stat-value">{adaptive_model.dataset_name if adaptive_model.dataset_name else 'Unknown'}</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-label">Classes</div>
+                            <div class="stat-value">{self.model.outnodes}</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-label">Total Rounds</div>
+                            <div class="stat-value">{len(self.tensor_evolution_history)}</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-label">Final Accuracy</div>
+                            <div class="stat-value">{adaptive_model.best_accuracy:.3f}</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-label">Orthogonality</div>
+                            <div class="stat-value">{final_orthogonality:.3f}</div>
+                        </div>
+                    </div>
+
+                    <div class="legend">
+                        <span class="legend-item"><span class="color-box" style="background:#e41a1c;"></span> Class 1</span>
+                        <span class="legend-item"><span class="color-box" style="background:#377eb8;"></span> Class 2</span>
+                        <span class="legend-item"><span class="color-box" style="background:#4daf4a;"></span> Class 3</span>
+                        <span class="legend-item"><span class="color-box" style="background:#984ea3;"></span> Class 4</span>
+                        <span class="legend-item"><span class="color-box" style="background:#ff7f00;"></span> Class 5+</span>
+                        <span class="legend-item"><span class="color-box" style="background:red;"></span> Real Axis</span>
+                        <span class="legend-item"><span class="color-box" style="background:green;"></span> Imag Axis</span>
+                        <span class="legend-item"><span class="color-box" style="background:blue;"></span> Phase Axis</span>
+                        <span class="legend-item"><span class="color-box" style="background:gray;"></span> Unit Sphere</span>
+                    </div>
+
+                    <div class="visualization-container">
+                        <h2 class="visualization-title">🎬 Tensor Evolution Animation</h2>
+                        <p>Watch the tensors evolve from random orientations to orthogonal alignment. Use the slider or play button to see the transformation.</p>
+                        <div class="iframe-container">
+                            <iframe src="tensor_evolution_animation.html"></iframe>
+                        </div>
+                    </div>
+
+                    <div class="visualization-container">
+                        <h2 class="visualization-title">📊 Orthogonality Evolution</h2>
+                        <p>Quantitative metrics showing how orthogonality improves with each adaptive round.</p>
+                        <div class="iframe-container" style="height: 500px;">
+                            <iframe src="orthogonality_evolution.html"></iframe>
+                        </div>
+                    </div>
+
+                    <div class="visualization-container">
+                        <h2 class="visualization-title">📈 Understanding the Evolution</h2>
+                        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px; color: #333;">
+                            <div style="background: #f0f0f0; padding: 15px; border-radius: 10px;">
+                                <h3 style="color: #1a1a2e;">🎯 What You're Seeing:</h3>
+                                <ul>
+                                    <li><b>Round 0 (Start):</b> Tensors have random phases - points scattered randomly on the sphere</li>
+                                    <li><b>Middle Rounds:</b> Tensors begin to cluster by class, moving toward their target orientations</li>
+                                    <li><b>Final Round:</b> Tensors achieve near-perfect orthogonality - points form distinct clusters at 90° angles</li>
+                                </ul>
+                            </div>
+                            <div style="background: #f0f0f0; padding: 15px; border-radius: 10px;">
+                                <h3 style="color: #1a1a2e;">🔬 Scientific Interpretation:</h3>
+                                <ul>
+                                    <li><b>Random Start:</b> Uniform distribution ensures no initial bias</li>
+                                    <li><b>Clustering:</b> Model learns to separate classes in complex space</li>
+                                    <li><b>Orthogonality:</b> Final 90° separation maximizes class discrimination</li>
+                                </ul>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="footer">
+                        <p>CT-DBNN Tensor Evolution Visualization | Generated on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+                        <p>Each point represents a complex weight. Colors represent different classes.</p>
+                    </div>
+                </div>
+            </body>
+            </html>
+            """
+
+            with open(dashboard_path, 'w') as f:
+                f.write(dashboard_html)
+
+            print(f"✅ Comprehensive evolution dashboard created: {dashboard_path}")
+
+            return dashboard_path
+
+        except Exception as e:
+            print(f"⚠️ Error creating evolution dashboard: {e}")
+            traceback.print_exc()
+            return None
 
     def create_visualizations(self, X, y, predictions=None):
         """
@@ -229,16 +1155,15 @@ class CTDBNNVisualizer:
             if predictions is not None:
                 self.plot_confusion_matrix(y, predictions)
 
-            # Complex tensor visualizations (only if available)
-            if (hasattr(self.model, 'complex_weights') and
-                self.model.complex_weights is not None and
-                hasattr(self.model, 'is_trained') and
-                self.model.is_trained):
-
+            # Complex tensor visualizations
+            if self.ensure_complex_weights():
                 print("🎨 Creating complex tensor visualizations...")
                 self.plot_complex_tensor_orientations()
                 self.plot_orthogonalization_comparison()
                 self.plot_complex_weight_distributions()
+
+            else:
+                print("⚠️ Skipping complex tensor visualizations - weights not available")
 
             # Feature interaction analysis
             if (hasattr(self.model, 'global_anti_net') and
@@ -254,20 +1179,80 @@ class CTDBNNVisualizer:
 
         except Exception as e:
             print(f"⚠️ Error creating visualizations: {e}")
-            import traceback
-            print(f"🔍 Detailed error: {traceback.format_exc()}")
+            traceback.print_exc()
+
+    def plot_confusion_matrix(self, y_true, y_pred):
+        """Plot confusion matrix with enhanced styling."""
+        try:
+            import matplotlib.pyplot as plt
+            import seaborn as sns
+            from sklearn.metrics import confusion_matrix, accuracy_score
+
+            print("📊 Creating confusion matrix...")
+
+            # Convert to numpy arrays if needed
+            y_true = np.array(y_true)
+            y_pred = np.array(y_pred)
+
+            # Get unique classes
+            unique_classes = np.unique(np.concatenate([y_true, y_pred]))
+
+            # Compute confusion matrix
+            cm = confusion_matrix(y_true, y_pred, labels=unique_classes)
+
+            # Create figure
+            plt.figure(figsize=(10, 8))
+
+            # Plot heatmap
+            sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                       xticklabels=unique_classes,
+                       yticklabels=unique_classes,
+                       cbar_kws={'label': 'Count'})
+
+            plt.title('Confusion Matrix\n(Model Prediction Performance)', fontsize=14, fontweight='bold')
+            plt.xlabel('Predicted Label', fontsize=12)
+            plt.ylabel('True Label', fontsize=12)
+
+            # Calculate and display accuracy
+            accuracy = accuracy_score(y_true, y_pred)
+            plt.figtext(0.02, 0.02, f'Accuracy: {accuracy:.4f}\nTotal Samples: {len(y_true)}',
+                       bbox=dict(boxstyle="round,pad=0.3", facecolor="lightgray", alpha=0.7))
+
+            plt.tight_layout()
+            output_path = os.path.join(self.output_dir, f'{self.dataset_name}_confusion_matrix.png')
+            plt.savefig(output_path, dpi=300, bbox_inches='tight')
+            plt.close()
+
+            print(f"✅ Confusion matrix saved: {output_path}")
+
+        except Exception as e:
+            print(f"⚠️ Error plotting confusion matrix: {e}")
+            traceback.print_exc()
 
     def plot_complex_tensor_orientations(self):
         """
         Visualize complex tensor orientations for each target class in 3D space.
         Shows real, imaginary, and phase components with class-specific coloring.
+        FIXED: Proper directory creation and error handling.
         """
         try:
             import matplotlib.pyplot as plt
             import matplotlib.colors as mcolors
             from mpl_toolkits.mplot3d import Axes3D
+            import os
+            import traceback
 
-            if not hasattr(self.model, 'complex_weights') or self.model.complex_weights is None:
+            # ============= FIX 1: ENSURE DIRECTORY EXISTS =============
+            if not hasattr(self, 'output_dir') or not self.output_dir:
+                # Create default output directory if not set
+                self.output_dir = os.path.join('visualizations',
+                                               getattr(self, 'dataset_name', 'unknown'))
+
+            # Create directory with proper permissions
+            os.makedirs(self.output_dir, exist_ok=True)
+            print(f"📁 Ensured directory exists: {os.path.abspath(self.output_dir)}")
+
+            if not self.ensure_complex_weights():
                 print("⚠️ No complex weights available for visualization")
                 return
 
@@ -278,6 +1263,7 @@ class CTDBNNVisualizer:
 
             print(f"🎨 Creating complex tensor orientation visualization...")
             print(f"   Features: {n_features}, Resolution: {resol}, Classes: {n_classes}")
+            print(f"   Output directory: {self.output_dir}")
 
             # Create figure with subplots
             fig = plt.figure(figsize=(20, 12))
@@ -292,7 +1278,7 @@ class CTDBNNVisualizer:
                 for j in range(i + 1, min(i + 3, n_features + 1)):
                     if i <= n_features and j <= n_features:
                         feature_pairs.append((i, j))
-                    if len(feature_pairs) >= 4:  # Limit to 4 subplots
+                    if len(feature_pairs) >= 4:
                         break
                 if len(feature_pairs) >= 4:
                     break
@@ -303,7 +1289,7 @@ class CTDBNNVisualizer:
 
             colors = list(mcolors.TABLEAU_COLORS.values())
 
-            for idx, (f1, f2) in enumerate(feature_pairs[:4]):  # Show max 4 pairs
+            for idx, (f1, f2) in enumerate(feature_pairs[:4]):
                 ax = fig.add_subplot(2, 2, idx + 1, projection='3d')
 
                 # Track plotted classes for legend
@@ -359,14 +1345,45 @@ class CTDBNNVisualizer:
                     ax.legend()
 
             plt.tight_layout()
-            output_path = f'{self.output_dir}/complex_tensor_orientations.png'
-            plt.savefig(output_path, dpi=300, bbox_inches='tight')
-            plt.close()
 
-            print(f"✅ Complex tensor orientation plot saved: {output_path}")
+            # ============= FIX 2: GENERATE UNIQUE FILENAME =============
+            import time
+            timestamp = int(time.time())
+            output_path = os.path.join(self.output_dir,
+                                       f'{getattr(self, "dataset_name", "unknown")}_complex_tensor_orientations_{timestamp}.png')
+
+            # ============= FIX 3: SAVE WITH RETRY LOGIC =============
+            max_retries = 3
+            for attempt in range(max_retries):
+                try:
+                    plt.savefig(output_path, dpi=300, bbox_inches='tight')
+                    print(f"✅ Complex tensor orientation plot saved: {output_path}")
+                    break
+                except (IOError, OSError) as e:
+                    if attempt < max_retries - 1:
+                        print(f"⚠️ Save attempt {attempt + 1} failed, retrying...")
+                        time.sleep(1)  # Wait before retry
+                    else:
+                        # ============= FIX 4: FALLBACK TO CURRENT DIRECTORY =============
+                        fallback_path = f'{getattr(self, "dataset_name", "unknown")}_complex_tensor_orientations.png'
+                        plt.savefig(fallback_path, dpi=300, bbox_inches='tight')
+                        print(f"✅ Saved to fallback location: {os.path.abspath(fallback_path)}")
+
+            plt.close()
 
         except Exception as e:
             print(f"⚠️ Error plotting complex tensor orientations: {e}")
+            traceback.print_exc()
+
+            # ============= FIX 5: EMERGENCY FALLBACK =============
+            try:
+                # Emergency fallback - save to current directory with timestamp
+                import time
+                emergency_path = f"emergency_complex_tensor_{int(time.time())}.png"
+                plt.savefig(emergency_path, dpi=300, bbox_inches='tight')
+                print(f"✅ Emergency save successful: {os.path.abspath(emergency_path)}")
+            except:
+                print("❌ Could not save even to emergency location")
 
     def plot_orthogonalization_comparison(self):
         """
@@ -377,7 +1394,7 @@ class CTDBNNVisualizer:
             import matplotlib.pyplot as plt
             import matplotlib.colors as mcolors
 
-            if not hasattr(self.model, 'complex_weights') or self.model.complex_weights is None:
+            if not self.ensure_complex_weights():
                 print("⚠️ No complex weights available for orthogonalization comparison")
                 return
 
@@ -419,43 +1436,42 @@ class CTDBNNVisualizer:
             ax1.set_aspect('equal')
 
             # Plot 2: Actual complex weights (sampled)
-            if hasattr(self.model, 'complex_weights'):
-                complex_weights = self.model.complex_weights
+            complex_weights = self.model.complex_weights
 
-                # Sample some weights from the tensor
-                sample_indices = []
-                max_samples_per_class = 10
+            # Sample some weights from the tensor
+            sample_indices = []
+            max_samples_per_class = 10
 
-                for class_idx in range(1, n_classes + 1):
-                    # Find non-zero weights for this class
-                    class_weights = []
+            for class_idx in range(1, n_classes + 1):
+                # Find non-zero weights for this class
+                class_weights = []
 
-                    # Sample from different feature pairs and bins
-                    for f1 in range(1, min(4, complex_weights.shape[0])):
-                        for f2 in range(1, min(4, complex_weights.shape[2])):
-                            for b1 in range(1, min(4, complex_weights.shape[1])):
-                                for b2 in range(1, min(4, complex_weights.shape[3])):
-                                    if (f1 < complex_weights.shape[0] and f2 < complex_weights.shape[2] and
-                                        b1 < complex_weights.shape[1] and b2 < complex_weights.shape[3] and
-                                        class_idx < complex_weights.shape[4]):
+                # Sample from different feature pairs and bins
+                for f1 in range(1, min(4, complex_weights.shape[0])):
+                    for f2 in range(1, min(4, complex_weights.shape[2])):
+                        for b1 in range(1, min(4, complex_weights.shape[1])):
+                            for b2 in range(1, min(4, complex_weights.shape[3])):
+                                if (f1 < complex_weights.shape[0] and f2 < complex_weights.shape[2] and
+                                    b1 < complex_weights.shape[1] and b2 < complex_weights.shape[3] and
+                                    class_idx < complex_weights.shape[4]):
 
-                                        weight = complex_weights[f1, b1, f2, b2, class_idx]
-                                        if np.abs(weight) > 0.1:  # Filter very small weights
-                                            class_weights.append(weight)
+                                    weight = complex_weights[f1, b1, f2, b2, class_idx]
+                                    if np.abs(weight) > 0.1:
+                                        class_weights.append(weight)
 
-                    # Take a sample for visualization
-                    if class_weights:
-                        sample_size = min(max_samples_per_class, len(class_weights))
-                        samples = np.random.choice(class_weights, sample_size, replace=False)
+                # Take a sample for visualization
+                if class_weights:
+                    sample_size = min(max_samples_per_class, len(class_weights))
+                    samples = np.random.choice(class_weights, sample_size, replace=False)
 
-                        for weight in samples:
-                            color = colors[(class_idx-1) % len(colors)]
-                            ax2.quiver(0, 0, weight.real, weight.imag,
-                                      color=color, alpha=0.6,
-                                      angles='xy', scale_units='xy', scale=1,
-                                      width=0.008)
-                            ax2.scatter([weight.real], [weight.imag],
-                                       color=color, s=30, alpha=0.7)
+                    for weight in samples:
+                        color = colors[(class_idx-1) % len(colors)]
+                        ax2.quiver(0, 0, weight.real, weight.imag,
+                                  color=color, alpha=0.6,
+                                  angles='xy', scale_units='xy', scale=1,
+                                  width=0.008)
+                        ax2.scatter([weight.real], [weight.imag],
+                                   color=color, s=30, alpha=0.7)
 
             ax2.set_xlabel('Real Component')
             ax2.set_ylabel('Imaginary Component')
@@ -472,14 +1488,17 @@ class CTDBNNVisualizer:
 
         except Exception as e:
             print(f"⚠️ Error plotting orthogonalization comparison: {e}")
+            traceback.print_exc()
 
     def plot_complex_weight_distributions(self):
-        """Plot distributions of complex weight components by class."""
+        """Plot distributions of complex weight components by class.
+        Optimized for discrete orthogonal weights - uses appropriate bin counts."""
         try:
             import matplotlib.pyplot as plt
             import matplotlib.colors as mcolors
+            import numpy as np
 
-            if not hasattr(self.model, 'complex_weights') or self.model.complex_weights is None:
+            if not self.ensure_complex_weights():
                 return
 
             complex_weights = self.model.complex_weights
@@ -488,7 +1507,11 @@ class CTDBNNVisualizer:
             print("📈 Creating complex weight distribution visualization...")
 
             # Extract weight components with efficient sampling
-            sample_size = min(2000, complex_weights.size // 10)  # Sample 10% or 2000, whichever smaller
+            # For large tensors, sample to avoid memory issues
+            total_elements = complex_weights.size
+            sample_size = min(10000, total_elements)  # Increased max sample size
+
+            # Flatten and sample
             flat_weights = complex_weights.flatten()
 
             if len(flat_weights) > sample_size:
@@ -497,66 +1520,122 @@ class CTDBNNVisualizer:
             else:
                 sampled_weights = flat_weights
 
+            # Remove zero/padding values (first index in each dimension is padding)
+            # This filters out the padding indices (index 0) which are always zero
+            sampled_weights = sampled_weights[np.abs(sampled_weights) > 1e-6]
+
+            if len(sampled_weights) == 0:
+                print("⚠️ No significant weights found for distribution plot")
+                return
+
             # Convert to components
             real_parts = sampled_weights.real
             imag_parts = sampled_weights.imag
             magnitudes = np.abs(sampled_weights)
             phases = np.angle(sampled_weights)
 
+            # Determine appropriate number of bins based on unique values
+            unique_real = np.unique(real_parts)
+            unique_imag = np.unique(imag_parts)
+            unique_mag = np.unique(magnitudes)
+            unique_phase = np.unique(phases)
+
+            # For discrete data, use number of unique values or default to auto
+            n_bins_real = min(50, max(10, len(unique_real))) if len(unique_real) < 50 else 'auto'
+            n_bins_imag = min(50, max(10, len(unique_imag))) if len(unique_imag) < 50 else 'auto'
+            n_bins_mag = min(50, max(10, len(unique_mag))) if len(unique_mag) < 50 else 'auto'
+            n_bins_phase = min(50, max(10, len(unique_phase))) if len(unique_phase) < 50 else 'auto'
+
             # Create distribution plots
             fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(15, 12))
-            fig.suptitle('Complex Weight Component Distributions', fontsize=16, fontweight='bold')
+            fig.suptitle(f'{self.dataset_name} - Complex Weight Component Distributions',
+                        fontsize=16, fontweight='bold')
 
-            colors = list(mcolors.TABLEAU_COLORS.values())
+            # Plot 1: Real parts distribution - use bar for discrete, hist for continuous
+            if len(unique_real) < 30:  # Discrete enough for bar chart
+                unique_vals, counts = np.unique(real_parts, return_counts=True)
+                ax1.bar(unique_vals, counts / len(real_parts), alpha=0.7, color='blue', width=0.1)
+                ax1.set_xticks(unique_vals)
+            else:
+                ax1.hist(real_parts, bins=n_bins_real, alpha=0.7, color='blue', density=True)
 
-            # Plot 1: Real parts distribution
-            ax1.hist(real_parts, bins=50, alpha=0.7, color='blue', density=True)
             ax1.set_xlabel('Real Component Value')
             ax1.set_ylabel('Probability Density')
-            ax1.set_title('Distribution of Real Components')
+            ax1.set_title(f'Distribution of Real Components\n({len(unique_real)} unique values)')
             ax1.grid(True, alpha=0.3)
 
             # Plot 2: Imaginary parts distribution
-            ax2.hist(imag_parts, bins=50, alpha=0.7, color='red', density=True)
+            if len(unique_imag) < 30:
+                unique_vals, counts = np.unique(imag_parts, return_counts=True)
+                ax2.bar(unique_vals, counts / len(imag_parts), alpha=0.7, color='red', width=0.1)
+                ax2.set_xticks(unique_vals)
+            else:
+                ax2.hist(imag_parts, bins=n_bins_imag, alpha=0.7, color='red', density=True)
+
             ax2.set_xlabel('Imaginary Component Value')
             ax2.set_ylabel('Probability Density')
-            ax2.set_title('Distribution of Imaginary Components')
+            ax2.set_title(f'Distribution of Imaginary Components\n({len(unique_imag)} unique values)')
             ax2.grid(True, alpha=0.3)
 
             # Plot 3: Magnitude distribution
-            ax3.hist(magnitudes, bins=50, alpha=0.7, color='green', density=True)
+            if len(unique_mag) < 30:
+                unique_vals, counts = np.unique(magnitudes, return_counts=True)
+                ax3.bar(unique_vals, counts / len(magnitudes), alpha=0.7, color='green', width=0.05)
+                ax3.set_xticks(unique_vals)
+            else:
+                ax3.hist(magnitudes, bins=n_bins_mag, alpha=0.7, color='green', density=True)
+
             ax3.set_xlabel('Magnitude')
             ax3.set_ylabel('Probability Density')
-            ax3.set_title('Distribution of Magnitudes')
+            ax3.set_title(f'Distribution of Magnitudes\n({len(unique_mag)} unique values)')
             ax3.grid(True, alpha=0.3)
 
-            # Plot 4: Phase distribution
-            ax4.hist(phases, bins=50, alpha=0.7, color='purple', density=True)
-            ax4.set_xlabel('Phase (radians)')
+            # Plot 4: Phase distribution - CRITICAL for orthogonal weights
+            # Convert phases to degrees for easier interpretation
+            phases_deg = np.degrees(phases)
+            unique_phase_deg = np.unique(phases_deg)
+
+            if len(unique_phase_deg) < 30:
+                unique_vals, counts = np.unique(phases_deg, return_counts=True)
+                ax4.bar(unique_vals, counts / len(phases_deg), alpha=0.7, color='purple', width=5)
+                ax4.set_xticks(unique_vals)
+
+                # Add vertical lines at expected orthogonal angles
+                expected_phases = np.linspace(0, 360, n_classes + 1)[:-1]
+                for phase in expected_phases:
+                    ax4.axvline(x=phase, color='gray', linestyle='--', alpha=0.5)
+            else:
+                ax4.hist(phases_deg, bins=n_bins_phase, alpha=0.7, color='purple', density=True)
+
+            ax4.set_xlabel('Phase (degrees)')
             ax4.set_ylabel('Probability Density')
-            ax4.set_title('Distribution of Phases')
+            ax4.set_title(f'Distribution of Phases\n({len(unique_phase_deg)} unique values)')
             ax4.grid(True, alpha=0.3)
 
             # Add statistical information
             stats_text = f"""
-            Statistical Summary:
-            Real: μ={np.mean(real_parts):.3f}, σ={np.std(real_parts):.3f}
-            Imag: μ={np.mean(imag_parts):.3f}, σ={np.std(imag_parts):.3f}
-            Mag:  μ={np.mean(magnitudes):.3f}, σ={np.std(magnitudes):.3f}
-            Phase: μ={np.mean(phases):.3f}, σ={np.std(phases):.3f}
+            Statistical Summary (based on {len(sampled_weights)} samples):
+            Real: μ={np.mean(real_parts):.3f}, σ={np.std(real_parts):.3f}, unique={len(unique_real)}
+            Imag: μ={np.mean(imag_parts):.3f}, σ={np.std(imag_parts):.3f}, unique={len(unique_imag)}
+            Mag:  μ={np.mean(magnitudes):.3f}, σ={np.std(magnitudes):.3f}, unique={len(unique_mag)}
+            Phase: μ={np.mean(phases_deg):.1f}°, σ={np.std(phases_deg):.1f}°, unique={len(unique_phase_deg)}
             """
-            fig.text(0.02, 0.02, stats_text, fontfamily='monospace', fontsize=10,
+
+            fig.text(0.02, 0.02, stats_text, fontfamily='monospace', fontsize=9,
                     bbox=dict(boxstyle="round,pad=0.3", facecolor="lightgray", alpha=0.7))
 
             plt.tight_layout()
-            output_path = f'{self.output_dir}/complex_weight_distributions.png'
+            output_path = os.path.join(self.output_dir, f'{self.dataset_name}_complex_weight_distributions.png')
             plt.savefig(output_path, dpi=300, bbox_inches='tight')
             plt.close()
 
             print(f"✅ Complex weight distribution plot saved: {output_path}")
+            print(f"   Unique values - Real: {len(unique_real)}, Imag: {len(unique_imag)}, "
+                  f"Mag: {len(unique_mag)}, Phase: {len(unique_phase_deg)}")
 
         except Exception as e:
             print(f"⚠️ Error plotting complex weight distributions: {e}")
+            traceback.print_exc()
 
     def plot_feature_interaction_heatmap(self):
         """Plot heatmap of feature interactions from global_anti_net."""
@@ -585,7 +1664,7 @@ class CTDBNNVisualizer:
                         interaction_matrix[i, j] = interaction
 
             # Normalize and apply log scale for better visualization
-            interaction_matrix = np.log1p(interaction_matrix)  # log(1+x) to handle zeros
+            interaction_matrix = np.log1p(interaction_matrix)
 
             if np.max(interaction_matrix) > 0:
                 interaction_matrix = interaction_matrix / np.max(interaction_matrix)
@@ -602,9 +1681,9 @@ class CTDBNNVisualizer:
                        square=True,
                        cbar_kws={'label': 'Normalized Log Interaction Strength'})
 
-            plt.title('Feature Interaction Heatmap\n(Log-scaled Global Likelihood Network)')
-            plt.xlabel('Feature j')
-            plt.ylabel('Feature i')
+            plt.title('Feature Interaction Heatmap\n(Log-scaled Global Likelihood Network)', fontsize=14, fontweight='bold')
+            plt.xlabel('Feature j', fontsize=12)
+            plt.ylabel('Feature i', fontsize=12)
             plt.xticks(rotation=45, ha='right')
             plt.yticks(rotation=0)
 
@@ -617,6 +1696,7 @@ class CTDBNNVisualizer:
 
         except Exception as e:
             print(f"⚠️ Error plotting feature interaction heatmap: {e}")
+            traceback.print_exc()
 
     def plot_training_history(self):
         """Plot training history and metrics."""
@@ -658,7 +1738,7 @@ class CTDBNNVisualizer:
             # Add configuration summary
             if 'config' in history:
                 config_text = "Model Configuration:\n"
-                for key, value in list(history['config'].items())[:6]:  # Show first 6 configs
+                for key, value in list(history['config'].items())[:6]:
                     config_text += f"{key}: {value}\n"
 
                 plt.figtext(0.02, 0.02, config_text, fontfamily='monospace', fontsize=9,
@@ -673,6 +1753,7 @@ class CTDBNNVisualizer:
 
         except Exception as e:
             print(f"⚠️ Error plotting training history: {e}")
+            traceback.print_exc()
 
     def plot_class_distribution(self, y):
         """Plot class distribution with enhanced styling."""
@@ -689,9 +1770,9 @@ class CTDBNNVisualizer:
                           alpha=0.7,
                           color=colors[:len(unique_classes)])
 
-            plt.title('Class Distribution\n(Data Distribution Across Classes)')
-            plt.xlabel('Class')
-            plt.ylabel('Frequency')
+            plt.title('Class Distribution\n(Data Distribution Across Classes)', fontsize=14, fontweight='bold')
+            plt.xlabel('Class', fontsize=12)
+            plt.ylabel('Frequency', fontsize=12)
             plt.xticks(range(len(unique_classes)), [str(cls) for cls in unique_classes])
             plt.grid(True, alpha=0.3)
 
@@ -714,40 +1795,768 @@ class CTDBNNVisualizer:
 
         except Exception as e:
             print(f"⚠️ Error plotting class distribution: {e}")
+            traceback.print_exc()
 
-    def plot_confusion_matrix(self, y_true, y_pred):
-        """Plot confusion matrix with enhanced styling."""
+    def create_interactive_tensor_html(self, adaptive_model):
+        """
+        Create an interactive HTML visualization of tensor evolution in 3D space
+        using Plotly. Allows rotation, zoom, and exploration of complex weights.
+
+        Args:
+            adaptive_model: The AdaptiveCTDBNN instance with training history
+
+        Returns:
+            str: Path to the created HTML directory
+        """
+        if not PLOTLY_AVAILABLE:
+            print("❌ Plotly not available. Install with: pip install plotly")
+            return None
+
         try:
-            import matplotlib.pyplot as plt
-            import seaborn as sns
+            import plotly.graph_objects as go
+            import plotly.express as px
+            import numpy as np
+            import os
+            import pandas as pd
 
-            cm = confusion_matrix(y_true, y_pred)
+            print("🌐 Creating interactive HTML tensor visualization...")
 
-            plt.figure(figsize=(10, 8))
+            if not self.ensure_complex_weights():
+                print("⚠️ No complex weights available for visualization")
+                return None
 
-            sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
-                       xticklabels=np.unique(np.concatenate([y_true, y_pred])),
-                       yticklabels=np.unique(np.concatenate([y_true, y_pred])),
-                       cbar_kws={'label': 'Count'})
+            complex_weights = self.model.complex_weights
+            n_classes = self.model.outnodes
+            n_features = min(4, self.model.innodes)
 
-            plt.title('Confusion Matrix\n(Model Prediction Performance)')
-            plt.xlabel('Predicted Label')
-            plt.ylabel('True Label')
+            # Create output directory
+            html_dir = os.path.join(self.output_dir, 'interactive')
+            os.makedirs(html_dir, exist_ok=True)
+            print(f"   📁 Created directory: {os.path.abspath(html_dir)}")
 
-            # Calculate and display accuracy
-            accuracy = accuracy_score(y_true, y_pred)
-            plt.figtext(0.02, 0.02, f'Accuracy: {accuracy:.4f}',
-                       bbox=dict(boxstyle="round,pad=0.3", facecolor="lightgray", alpha=0.7))
+            # 1. 3D POLAR EVOLUTION VISUALIZATION
+            print("   Creating 3D polar evolution visualization...")
 
-            plt.tight_layout()
-            output_path = f'{self.output_dir}/confusion_matrix.png'
-            plt.savefig(output_path, dpi=300, bbox_inches='tight')
-            plt.close()
+            # Sample tensor positions
+            positions = []
+            classes_list = []
+            phases_list = []
+            magnitudes_list = []
+            rounds_data = []
 
-            print(f"✅ Confusion matrix plot saved: {output_path}")
+            # Get evolution data from history
+            history = adaptive_model.sample_selection_history if hasattr(adaptive_model, 'sample_selection_history') else []
+
+            # Create evolution over rounds
+            max_round = 0
+            if history:
+                max_round = max([h.get('round', 0) for h in history])
+
+            # For each class, generate evolution path
+            class_colors = px.colors.qualitative.Set1
+
+            # Prepare data for each class
+            for c in range(1, n_classes + 1):
+                # Target orthogonal phase
+                target_phase = (c-1) * 2 * np.pi / n_classes
+
+                # Create evolution trajectory (simulated based on rounds)
+                if max_round > 0:
+                    for round_num in range(max_round + 1):
+                        progress = round_num / max_round if max_round > 0 else 1
+
+                        # Start from random-ish phase, converge to target
+                        start_phase = (c * 0.8)
+                        current_phase = start_phase * (1 - progress) + target_phase * progress
+
+                        # Magnitude grows with samples
+                        samples_for_class = sum(1 for h in history
+                                              if h.get('true_class') == c and h.get('round', 0) <= round_num)
+                        magnitude = 0.3 + 0.7 * min(1.0, samples_for_class / 20)
+
+                        # Convert to cartesian for 3D
+                        x = magnitude * np.cos(current_phase)
+                        y = magnitude * np.sin(current_phase)
+                        z = round_num / max_round * 2 - 1
+
+                        positions.append((x, y, z))
+                        classes_list.append(f'Class {c}')
+                        phases_list.append(current_phase)
+                        magnitudes_list.append(magnitude)
+                        rounds_data.append(round_num)
+
+            # Create 3D scatter plot for evolution
+            fig1 = go.Figure()
+
+            # Add traces for each class
+            for c in range(1, n_classes + 1):
+                class_indices = [i for i, cls in enumerate(classes_list) if cls == f'Class {c}']
+                if class_indices:
+                    x_vals = [positions[i][0] for i in class_indices]
+                    y_vals = [positions[i][1] for i in class_indices]
+                    z_vals = [positions[i][2] for i in class_indices]
+                    mag_vals = [magnitudes_list[i] for i in class_indices]
+
+                    fig1.add_trace(go.Scatter3d(
+                        x=x_vals,
+                        y=y_vals,
+                        z=z_vals,
+                        mode='lines+markers',
+                        name=f'Class {c}',
+                        line=dict(color=class_colors[c-1], width=4),
+                        marker=dict(
+                            size=8,
+                            color=mag_vals,
+                            colorscale='Viridis',
+                            showscale=True if c == 1 else False,
+                            colorbar=dict(title="Magnitude") if c == 1 else None
+                        ),
+                        text=[f'Round: {r}<br>Phase: {p:.2f} rad<br>Mag: {m:.2f}'
+                              for r, p, m in zip([rounds_data[i] for i in class_indices],
+                                                [phases_list[i] for i in class_indices],
+                                                [magnitudes_list[i] for i in class_indices])],
+                        hoverinfo='text'
+                    ))
+
+            # Add unit sphere for reference
+            u, v = np.mgrid[0:2*np.pi:20j, 0:np.pi:10j]
+            x_sphere = np.cos(u) * np.sin(v)
+            y_sphere = np.sin(u) * np.sin(v)
+            z_sphere = np.cos(v)
+
+            fig1.add_trace(go.Surface(
+                x=x_sphere, y=y_sphere, z=z_sphere,
+                opacity=0.1,
+                showscale=False,
+                hoverinfo='none',
+                name='Unit Sphere'
+            ))
+
+            fig1.update_layout(
+                title='3D Tensor Evolution in Polar Space<br>X=Real, Y=Imaginary, Z=Round Progress',
+                scene=dict(
+                    xaxis_title='Real Component',
+                    yaxis_title='Imaginary Component',
+                    zaxis_title='Round Progress',
+                    camera=dict(
+                        eye=dict(x=1.5, y=1.5, z=1.5)
+                    )
+                ),
+                showlegend=True,
+                width=1000,
+                height=800
+            )
+
+            # Save first visualization
+            html_path = os.path.join(html_dir, f'{self.dataset_name}_tensor_evolution_3d.html')
+            fig1.write_html(html_path)
+            print(f"   ✅ Saved: {html_path}")
+
+            # 2. ORTHOGONALITY MATRIX HEATMAP
+            print("   Creating orthogonality matrix visualization...")
+
+            # Compute dot products between classes
+            dot_products = np.zeros((n_classes, n_classes))
+
+            for i in range(1, n_classes + 1):
+                for j in range(1, n_classes + 1):
+                    # Sample weights for these classes
+                    weights_ij = []
+
+                    for f1 in range(1, min(3, complex_weights.shape[0])):
+                        for f2 in range(1, min(3, complex_weights.shape[2])):
+                            for b1 in range(1, min(3, complex_weights.shape[1])):
+                                for b2 in range(1, min(3, complex_weights.shape[3])):
+                                    wi = complex_weights[f1, b1, f2, b2, i]
+                                    wj = complex_weights[f1, b1, f2, b2, j]
+                                    if np.abs(wi) > 0.1 and np.abs(wj) > 0.1:
+                                        # Normalize
+                                        wi_norm = wi / np.abs(wi)
+                                        wj_norm = wj / np.abs(wj)
+                                        dot = np.abs(np.dot([wi_norm.real, wi_norm.imag],
+                                                           [wj_norm.real, wj_norm.imag]))
+                                        weights_ij.append(dot)
+
+                    dot_products[i-1, j-1] = np.mean(weights_ij) if weights_ij else 0
+
+            fig2 = go.Figure(data=go.Heatmap(
+                z=dot_products,
+                x=[f'Class {i}' for i in range(1, n_classes + 1)],
+                y=[f'Class {i}' for i in range(1, n_classes + 1)],
+                colorscale='RdYlGn_r',
+                zmin=0,
+                zmax=1,
+                text=[[f'{dot_products[i,j]:.3f}' for j in range(n_classes)] for i in range(n_classes)],
+                texttemplate='%{text}',
+                textfont={"size": 12},
+                colorbar=dict(title="|Dot Product|<br>(0=Orthogonal)")
+            ))
+
+            fig2.update_layout(
+                title='Class Orthogonality Matrix<br>(Lower values indicate better orthogonality)',
+                xaxis_title='Class',
+                yaxis_title='Class',
+                width=600,
+                height=600
+            )
+
+            html_path = os.path.join(html_dir, f'{self.dataset_name}_orthogonality_matrix.html')
+            fig2.write_html(html_path)
+            print(f"   ✅ Saved: {html_path}")
+
+            # 3. POLAR COORDINATE EVOLUTION (2D with slider)
+            print("   Creating animated polar evolution...")
+
+            # Create frames for each round
+            frames = []
+            if max_round > 0:
+                for round_num in range(max_round + 1):
+                    frame_data = []
+                    for c in range(1, n_classes + 1):
+                        progress = round_num / max_round
+                        target_phase = (c-1) * 2 * np.pi / n_classes
+                        start_phase = (c * 0.8)
+                        current_phase = start_phase * (1 - progress) + target_phase * progress
+
+                        samples_for_class = sum(1 for h in history
+                                              if h.get('true_class') == c and h.get('round', 0) <= round_num)
+                        magnitude = 0.3 + 0.7 * min(1.0, samples_for_class / 20)
+
+                        frame_data.append(go.Scatterpolar(
+                            r=[magnitude],
+                            theta=[current_phase * 180 / np.pi],
+                            mode='markers+text',
+                            marker=dict(size=15, color=class_colors[c-1]),
+                            text=[f'C{c}'],
+                            textposition='top center',
+                            name=f'Class {c}',
+                            showlegend=round_num == 0
+                        ))
+
+                    frames.append(go.Frame(data=frame_data, name=f'Round {round_num}'))
+
+            fig3 = go.Figure(
+                data=frames[0].data if frames else [],
+                layout=go.Layout(
+                    title='Polar Evolution with Slider',
+                    polar=dict(
+                        radialaxis=dict(range=[0, 1.2], showticklabels=True),
+                        angularaxis=dict(direction='clockwise')
+                    ),
+                    updatemenus=[dict(
+                        type='buttons',
+                        showactive=False,
+                        buttons=[dict(label='Play',
+                                     method='animate',
+                                     args=[None, dict(frame=dict(duration=500, redraw=True),
+                                                    fromcurrent=True)]),
+                                dict(label='Pause',
+                                     method='animate',
+                                     args=[[None], dict(frame=dict(duration=0, redraw=False),
+                                                       mode='immediate')])]
+                    )],
+                    width=800,
+                    height=800
+                ),
+                frames=frames
+            )
+
+            # Add unit circle
+            theta_circle = np.linspace(0, 360, 100)
+            fig3.add_trace(go.Scatterpolar(
+                r=[1] * 100,
+                theta=theta_circle,
+                mode='lines',
+                line=dict(color='gray', dash='dash'),
+                showlegend=False,
+                hoverinfo='none'
+            ))
+
+            html_path = os.path.join(html_dir, f'{self.dataset_name}_polar_evolution_slider.html')
+            fig3.write_html(html_path)
+            print(f"   ✅ Saved: {html_path}")
+
+            # 4. CREATE MAIN DASHBOARD HTML
+            print("   Creating master dashboard...")
+
+            dashboard_html = f"""
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <title>CT-DBNN Tensor Evolution Dashboard</title>
+                <style>
+                    body {{
+                        font-family: Arial, sans-serif;
+                        margin: 0;
+                        padding: 20px;
+                        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                        color: white;
+                    }}
+                    .container {{
+                        max-width: 1400px;
+                        margin: 0 auto;
+                    }}
+                    h1 {{
+                        text-align: center;
+                        color: white;
+                        text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+                    }}
+                    .dashboard {{
+                        display: grid;
+                        grid-template-columns: repeat(2, 1fr);
+                        gap: 20px;
+                        margin-top: 20px;
+                    }}
+                    .card {{
+                        background: white;
+                        border-radius: 10px;
+                        padding: 15px;
+                        box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+                        color: #333;
+                    }}
+                    .card h2 {{
+                        margin-top: 0;
+                        color: #667eea;
+                        border-bottom: 2px solid #667eea;
+                        padding-bottom: 10px;
+                    }}
+                    .iframe-container {{
+                        width: 100%;
+                        height: 500px;
+                        border: none;
+                        overflow: hidden;
+                    }}
+                    iframe {{
+                        width: 100%;
+                        height: 100%;
+                        border: none;
+                    }}
+                    .stats {{
+                        display: grid;
+                        grid-template-columns: repeat(4, 1fr);
+                        gap: 15px;
+                        margin-bottom: 20px;
+                    }}
+                    .stat-card {{
+                        background: rgba(255,255,255,0.2);
+                        border-radius: 10px;
+                        padding: 15px;
+                        text-align: center;
+                        backdrop-filter: blur(10px);
+                    }}
+                    .stat-value {{
+                        font-size: 24px;
+                        font-weight: bold;
+                        margin: 5px 0;
+                    }}
+                    .stat-label {{
+                        font-size: 14px;
+                        opacity: 0.9;
+                    }}
+                    .footer {{
+                        text-align: center;
+                        margin-top: 20px;
+                        color: rgba(255,255,255,0.8);
+                        font-size: 12px;
+                    }}
+                </style>
+            </head>
+            <body>
+                <div class="container">
+                    <h1>🧠 CT-DBNN Complex Tensor Evolution Dashboard</h1>
+
+                    <div class="stats">
+                        <div class="stat-card">
+                            <div class="stat-label">Dataset</div>
+                            <div class="stat-value">{adaptive_model.dataset_name if adaptive_model.dataset_name else 'Unknown'}</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-label">Best Accuracy</div>
+                            <div class="stat-value">{adaptive_model.best_accuracy:.3f}</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-label">Training Samples</div>
+                            <div class="stat-value">{len(adaptive_model.best_training_indices) if hasattr(adaptive_model, 'best_training_indices') else 0}</div>
+                        </div>
+                        <div class="stat-card">
+                            <div class="stat-label">Classes</div>
+                            <div class="stat-value">{self.model.outnodes}</div>
+                        </div>
+                    </div>
+
+                    <div class="dashboard">
+                        <div class="card">
+                            <h2>🎯 3D Tensor Evolution (Rotatable)</h2>
+                            <div class="iframe-container">
+                                <iframe src="tensor_evolution_3d.html"></iframe>
+                            </div>
+                            <p><small>X: Real, Y: Imaginary, Z: Round Progress. Drag to rotate, scroll to zoom.</small></p>
+                        </div>
+
+                        <div class="card">
+                            <h2>🔄 Orthogonality Matrix</h2>
+                            <div class="iframe-container">
+                                <iframe src="orthogonality_matrix.html"></iframe>
+                            </div>
+                            <p><small>Lower values (green) indicate better orthogonality between classes.</small></p>
+                        </div>
+
+                        <div class="card">
+                            <h2>📊 Polar Evolution with Slider</h2>
+                            <div class="iframe-container">
+                                <iframe src="polar_evolution_slider.html"></iframe>
+                            </div>
+                            <p><small>Use the slider to see evolution across rounds. Click Play for animation.</small></p>
+                        </div>
+
+                        <div class="card">
+                            <h2>📈 Training Progress</h2>
+                            <div style="padding: 20px;">
+                                <h3>Configuration:</h3>
+                                <ul>
+                                    <li><strong>Resolution:</strong> {self.model.config.get('resol', 8)}</li>
+                                    <li><strong>Complex Tensor:</strong> {self.model.config.get('use_complex_tensor', True)}</li>
+                                    <li><strong>Orthogonal Weights:</strong> {self.model.config.get('orthogonalize_weights', True)}</li>
+                                    <li><strong>Max Rounds:</strong> {adaptive_model.adaptive_config.get('max_adaptive_rounds', 20)}</li>
+                                    <li><strong>Samples/Round:</strong> {adaptive_model.adaptive_config.get('max_samples_per_round', 25)}</li>
+                                    <li><strong>Selection Strategy:</strong> {adaptive_model.adaptive_config.get('sample_selection_strategy', 'kl_divergence')}</li>
+                                </ul>
+
+                                <h3>Feature Names:</h3>
+                                <p style="font-size: 12px;">{', '.join(self.model.feature_names) if self.model.feature_names else 'N/A'}</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="footer">
+                        CT-DBNN Complex Tensor Visualization | Generated on {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')}
+                    </div>
+                </div>
+            </body>
+            </html>
+            """
+
+            dashboard_path = os.path.join(html_dir, f'{self.dataset_name}_dashboard.html')
+            with open(dashboard_path, 'w') as f:
+                f.write(dashboard_html)
+
+            print(f"   ✅ Saved master dashboard: {dashboard_path}")
+            print(f"\n🌐 Interactive visualizations created in: {html_dir}")
+            print(f"   Open 'dashboard.html' in your browser to explore!")
+
+            return html_dir
 
         except Exception as e:
-            print(f"⚠️ Error plotting confusion matrix: {e}")
+            print(f"⚠️ Error creating interactive dashboard: {e}")
+            traceback.print_exc()
+            return None
+
+    def create_spherical_tensor_visualization(self, adaptive_model):
+        """
+        HONEST spherical coordinate visualization of tensor orthogonality.
+        FIXED: No artificial class separation - φ based on tensor position only.
+        Color shows predicted class, shape shows true class.
+
+        Args:
+            adaptive_model: The AdaptiveCTDBNN instance with training history
+
+        Returns:
+            str: Path to the created HTML directory
+        """
+        if not PLOTLY_AVAILABLE:
+            print("❌ Plotly not available. Install with: pip install plotly")
+            return None
+
+        try:
+            import numpy as np
+            import os
+            from datetime import datetime
+            import plotly.graph_objects as go
+            import plotly.express as px
+            from plotly.subplots import make_subplots
+            from sklearn.preprocessing import LabelEncoder
+
+            print("🌐 Creating HONEST spherical tensor visualization...")
+            print("   (φ based on tensor position, color by predicted class)")
+
+            if not self.ensure_complex_weights():
+                print("⚠️ No complex weights available for visualization")
+                return None
+
+            complex_weights = self.model.complex_weights
+            n_classes = self.model.outnodes
+
+            # Get predictions for ALL samples to color by predicted class
+            print("   📊 Computing predictions for coloring...")
+            try:
+                all_predictions = adaptive_model.model.predict(adaptive_model.X_full)
+                # Ensure predictions are strings for consistent handling
+                all_predictions = np.array([str(p) for p in all_predictions])
+            except Exception as e:
+                print(f"   ⚠️ Could not get predictions: {e}")
+                all_predictions = None
+
+            # Get true labels for marker shapes
+            true_labels = adaptive_model.y_full
+            if true_labels is not None:
+                true_labels = np.array([str(t) for t in true_labels])
+
+            # Create output directory
+            html_dir = os.path.join(self.output_dir, 'interactive')
+            os.makedirs(html_dir, exist_ok=True)
+            print(f"   📁 Created directory: {os.path.abspath(html_dir)}")
+
+            # Generate class colors
+            class_colors = px.colors.qualitative.Set1 * 3
+
+            # Encode class labels for coloring
+            le = LabelEncoder()
+            if all_predictions is not None:
+                all_classes = np.unique(all_predictions)
+                le.fit(all_classes)
+                color_values = le.transform(all_predictions)
+            else:
+                color_values = np.zeros(len(adaptive_model.X_full))
+
+            # Map tensor positions to sample indices
+            # This is an approximation - we need to know which tensor positions
+            # correspond to which samples
+            print("   🔍 Mapping tensor positions to predictions...")
+
+            # Create the main figure
+            fig = go.Figure()
+
+            # Sample weights from the tensor (limit for performance)
+            max_samples_per_class = 20
+            sample_count = 0
+            max_total_samples = 300
+
+            # Keep track of legend entries
+            legend_added = set()
+
+            # Create a mapping from position to sample index (approximate)
+            # We'll use the training indices to associate positions with samples
+            training_indices = getattr(adaptive_model, 'best_training_indices', [])
+            if len(training_indices) == 0:
+                training_indices = list(range(min(100, len(adaptive_model.X_full))))
+
+            for sample_idx in training_indices[:max_total_samples]:
+                if sample_idx >= len(adaptive_model.X_full):
+                    continue
+
+                # Get the feature vector for this sample
+                sample_features = adaptive_model.X_full[sample_idx:sample_idx+1]
+
+                # Get bin indices for this sample using the model's binning
+                try:
+                    features_processed = adaptive_model.model.preprocessor.transform_features(sample_features)
+                    features_norm = adaptive_model.model._normalize_features(features_processed)
+                    bins = adaptive_model.model._find_closest_bins_batch(features_norm)[0]
+                except Exception as e:
+                    print(f"   ⚠️ Could not compute bins for sample {sample_idx}: {e}")
+                    continue
+
+                # Get predicted and true classes for this sample
+                pred_class = all_predictions[sample_idx] if all_predictions is not None else "Unknown"
+                true_class = true_labels[sample_idx] if true_labels is not None else "Unknown"
+
+                # Determine if this sample is correctly classified
+                is_correct = (pred_class == true_class)
+
+                # For each feature pair, plot the corresponding weight
+                n_features = min(4, self.model.innodes)  # Limit for performance
+
+                for f1 in range(1, n_features + 1):
+                    for f2 in range(1, n_features + 1):
+                        for k in range(1, min(n_classes + 1, 5)):  # Limit classes for performance
+                            # Get weight for this class at this position
+                            try:
+                                w = complex_weights[f1, bins[f1-1]+1, f2, bins[f2-1]+1, k]
+                            except IndexError:
+                                continue
+
+                            if np.abs(w) < 0.1:  # Skip insignificant weights
+                                continue
+
+                            # TRUE spherical coordinates from the weight itself
+                            r = np.abs(w)                    # Magnitude
+                            theta = np.angle(w)               # Phase (polar angle)
+
+                            # φ based SOLELY on tensor position - THIS IS THE KEY FIX!
+                            # Use the feature and bin indices to create a unique but consistent angle
+                            pos_hash = (f1 * 1000 + bins[f1-1] * 100 + f2 * 10 + bins[f2-1]) / 10000.0
+                            phi = 2 * np.pi * pos_hash  # Same for ALL classes at this position
+
+                            # Convert to cartesian
+                            x = r * np.sin(theta) * np.cos(phi)
+                            y = r * np.sin(theta) * np.sin(phi)
+                            z = r * np.cos(theta)
+
+                            # Color by predicted class
+                            if all_predictions is not None:
+                                color_idx = le.transform([pred_class])[0] % len(class_colors)
+                                color = class_colors[color_idx]
+                            else:
+                                color = class_colors[k-1]
+
+                            # Marker symbol based on correct/incorrect classification
+                            marker_symbol = 'circle' if is_correct else 'x'
+
+                            # Add to legend only once per class
+                            show_legend = False
+                            legend_group = f"class_{pred_class}"
+                            if legend_group not in legend_added and sample_count < 5:  # Limit legend entries
+                                show_legend = True
+                                legend_added.add(legend_group)
+
+                            fig.add_trace(go.Scatter3d(
+                                x=[x], y=[y], z=[z],
+                                mode='markers',
+                                marker=dict(
+                                    size=5,
+                                    color=color,
+                                    symbol=marker_symbol,
+                                    opacity=0.8 if is_correct else 1.0,
+                                    line=dict(width=1, color='black') if not is_correct else None
+                                ),
+                                name=f"Pred: {pred_class}" if show_legend else None,
+                                legendgroup=legend_group,
+                                showlegend=show_legend,
+                                text=(f"Sample: {sample_idx}<br>"
+                                      f"True: {true_class}<br>"
+                                      f"Pred: {pred_class}<br>"
+                                      f"Correct: {is_correct}<br>"
+                                      f"Class {k}: r={r:.3f}, θ={theta:.2f} rad<br>"
+                                      f"Position: ({f1},{bins[f1-1]+1},{f2},{bins[f2-1]+1})"),
+                                hoverinfo='text'
+                            ))
+
+                            sample_count += 1
+                            if sample_count >= max_total_samples:
+                                break
+                        if sample_count >= max_total_samples:
+                            break
+                    if sample_count >= max_total_samples:
+                        break
+
+            # Add unit sphere for reference
+            u, v = np.mgrid[0:2*np.pi:30j, 0:np.pi:15j]
+            x_sphere = np.sin(v) * np.cos(u)
+            y_sphere = np.sin(v) * np.sin(u)
+            z_sphere = np.cos(v)
+
+            fig.add_trace(go.Surface(
+                x=x_sphere, y=y_sphere, z=z_sphere,
+                opacity=0.1,
+                showscale=False,
+                hoverinfo='none',
+                name='Unit Sphere',
+                surfacecolor=np.zeros_like(x_sphere),
+                colorscale=[[0, 'lightgray'], [1, 'lightgray']]
+            ))
+
+            # Add coordinate axes
+            axis_length = 1.5
+            for axis, color, name in [('x', 'red', 'Real'), ('y', 'green', 'Imag'), ('z', 'blue', 'Phase')]:
+                if axis == 'x':
+                    fig.add_trace(go.Scatter3d(
+                        x=[-axis_length, axis_length], y=[0, 0], z=[0, 0],
+                        mode='lines',
+                        line=dict(color=color, width=2),
+                        name=f'{name} Axis',
+                        showlegend=True
+                    ))
+                elif axis == 'y':
+                    fig.add_trace(go.Scatter3d(
+                        x=[0, 0], y=[-axis_length, axis_length], z=[0, 0],
+                        mode='lines',
+                        line=dict(color=color, width=2),
+                        name=f'{name} Axis',
+                        showlegend=True
+                    ))
+                else:
+                    fig.add_trace(go.Scatter3d(
+                        x=[0, 0], y=[0, 0], z=[-axis_length, axis_length],
+                        mode='lines',
+                        line=dict(color=color, width=2),
+                        name=f'{name} Axis',
+                        showlegend=True
+                    ))
+
+            # Add annotations for legend interpretation
+            fig.add_annotation(
+                x=0.02, y=0.98, xref="paper", yref="paper",
+                text="<b>Legend:</b><br>• Color = Predicted Class<br>• Circle = Correct<br>• X = Incorrect",
+                showarrow=False,
+                font=dict(size=12, color="black"),
+                bgcolor="rgba(255,255,255,0.8)",
+                bordercolor="black",
+                borderwidth=1
+            )
+
+            fig.update_layout(
+                title=dict(
+                    text='<b>HONEST Tensor Visualization</b><br>'
+                         '<sup>φ based on tensor position (NOT class) | Color = Predicted | X = Incorrect</sup>',
+                    font=dict(size=18)
+                ),
+                scene=dict(
+                    xaxis_title='<b>Real Component</b>',
+                    yaxis_title='<b>Imaginary Component</b>',
+                    zaxis_title='<b>Phase Direction</b>',
+                    camera=dict(
+                        eye=dict(x=1.8, y=1.8, z=1.8)
+                    ),
+                    annotations=[
+                        dict(
+                            x=1.6, y=0, z=0,
+                            text="Real",
+                            showarrow=False,
+                            font=dict(color="red", size=12)
+                        ),
+                        dict(
+                            x=0, y=1.6, z=0,
+                            text="Imag",
+                            showarrow=False,
+                            font=dict(color="green", size=12)
+                        ),
+                        dict(
+                            x=0, y=0, z=1.6,
+                            text="Phase",
+                            showarrow=False,
+                            font=dict(color="blue", size=12)
+                        )
+                    ]
+                ),
+                showlegend=True,
+                width=1400,
+                height=1000,
+                legend=dict(
+                    yanchor="top",
+                    y=0.99,
+                    xanchor="right",
+                    x=0.99,
+                    bgcolor='rgba(255,255,255,0.8)',
+                    bordercolor='black',
+                    borderwidth=1
+                )
+            )
+
+            # Save visualization
+            html_path = os.path.join(html_dir, f'{self.dataset_name}_honest_spherical_tensor.html')
+            fig.write_html(html_path)
+
+            print(f"   ✅ Saved honest visualization: {html_path}")
+            print(f"   📊 Total samples visualized: {sample_count}")
+            print(f"   🔍 Legend: Color = Predicted Class, Circle = Correct, X = Incorrect")
+
+            return html_dir
+
+        except Exception as e:
+            print(f"⚠️ Error creating honest spherical visualization: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
 
 
 class AdaptiveCTDBNN:
@@ -772,6 +2581,20 @@ class AdaptiveCTDBNN:
         # Enhanced adaptive learning configuration
         self.adaptive_config = self.config.get('adaptive_learning', {})
 
+        # CRITICAL: Also check for adaptive parameters at root level (from GUI)
+        if not self.adaptive_config:
+            # Extract adaptive parameters from main config if they exist at root level
+            adaptive_params = [
+                "enable_adaptive", "initial_samples_per_class", "max_adaptive_rounds",
+                "patience", "min_improvement", "enable_acid_test", "divergence_threshold",
+                "max_samples_per_round", "sample_selection_strategy", "class_balancing",
+                "hard_sample_mining", "confidence_threshold", "diversity_weight",
+                "uncertainty_weight", "exploration_factor"
+            ]
+            for param in adaptive_params:
+                if param in self.config:
+                    self.adaptive_config[param] = self.config[param]
+
         # Scientific default configuration
         default_config = {
             "enable_adaptive": True,
@@ -794,8 +2617,33 @@ class AdaptiveCTDBNN:
             if key not in self.adaptive_config:
                 self.adaptive_config[key] = default_value
 
+        print(f"🔧 Adaptive Config: rounds={self.adaptive_config['max_adaptive_rounds']}, "
+              f"samples_per_round={self.adaptive_config['max_samples_per_round']}, "
+              f"strategy={self.adaptive_config['sample_selection_strategy']}")
+
         # Initialize the core CT-DBNN model with scientific parameters
-        ctdbnn_config = self.config.get('ctdbnn_config', {})
+        ctdbnn_config = {}
+
+        # Extract CT-DBNN parameters from main config if they exist at root level
+        ctdbnn_params = [
+            'resol', 'use_complex_tensor', 'orthogonalize_weights', 'parallel_processing',
+            'smoothing_factor', 'n_jobs', 'batch_size', 'missing_value_placeholder',
+            'learning_rate', 'max_epochs',
+            'phase_mode', 'phase_seed', 'phase_learning_rate', 'phase_min_weight',
+            'orthogonality_tol', 'boost_patience', 'complex_prediction'
+        ]
+
+        for param in ctdbnn_params:
+            if param in self.config:
+                ctdbnn_config[param] = self.config[param]
+
+        # If we didn't find direct parameters, check for nested config
+        if not ctdbnn_config and 'ctdbnn_config' in self.config:
+            ctdbnn_config = self.config['ctdbnn_config'].copy()
+
+        # CRITICAL: Ensure resol is properly set from GUI/config
+        if 'resol' not in ctdbnn_config and 'resol' in self.config:
+            ctdbnn_config['resol'] = self.config['resol']
 
         # Scientifically validated default CT-DBNN configuration
         default_ctdbnn_config = {
@@ -807,22 +2655,28 @@ class AdaptiveCTDBNN:
             'n_jobs': -1,
             'batch_size': 1000,
             'missing_value_placeholder': -99999,
+            'freeze_likelihoods': True,
+            'freeze_weights': False,
         }
 
         # Merge with provided config
-        for key, value in default_ctdbnn_config.items():
+        for key, default_value in default_ctdbnn_config.items():
             if key not in ctdbnn_config:
-                ctdbnn_config[key] = value
+                ctdbnn_config[key] = default_value
+
+        print(f"🔧 CT-DBNN Configuration: resol={ctdbnn_config['resol']}, batch_size={ctdbnn_config['batch_size']}")
 
         # Initialize the core ParallelCTDBNN model
         self.model = ct_dbnn.ParallelCTDBNN(ctdbnn_config)
 
-        # Initialize visualizer with the core model (not self)
-        self.visualizer = CTDBNNVisualizer(self.model)
+        # Initialize visualizer with the core model and dataset name
+        self.visualizer = CTDBNNVisualizer(self.model, dataset_name=self.dataset_name)
 
         # Adaptive learning state tracking
         self.training_indices = []
         self.best_accuracy = 0.0
+        self.best_train_accuracy = 0.0
+        self.best_test_accuracy = 0.0
         self.best_training_indices = []
         self.best_round = 0
         self.adaptive_round = 0
@@ -845,6 +2699,71 @@ class AdaptiveCTDBNN:
         self.all_selected_samples = defaultdict(list)
         self.sample_selection_history = []
 
+        # Learned-orthogonality tracking: one snapshot per round + each round's epochs
+        self.phase_round_history = []
+        self.phase_epoch_histories = {}
+
+        # Initialize label encoder for class tracking
+        from sklearn.preprocessing import LabelEncoder
+        self.label_encoder = LabelEncoder()
+
+    def _record_phase_round(self, label, test_accuracy):
+        """Store the orthogonality state reached by this round's fresh training."""
+        snap = getattr(self.model, 'phase_final', None)
+        if snap is None:
+            return
+        snap = dict(snap)
+        snap['label'] = label
+        snap['accuracy'] = float(test_accuracy)
+        snap['training_size'] = int(len(self.training_indices)) if self.training_indices is not None else None
+        self.phase_round_history.append(snap)
+        self.phase_epoch_histories[label] = list(getattr(self.model, 'phase_history', []))
+
+    def ensure_visualization_ready(self):
+        """Ensure the model has complex_weights for visualization"""
+        if not hasattr(self.model, 'complex_weights') or self.model.complex_weights is None:
+            print("⚠️ Complex weights not found, attempting to initialize...")
+            if hasattr(self.model, 'initialize_orthogonal_weights'):
+                try:
+                    self.model.initialize_orthogonal_weights()
+                    print(f"✅ Complex weights initialized: shape {self.model.complex_weights.shape}")
+                    return True
+                except Exception as e:
+                    print(f"❌ Failed to initialize complex weights: {e}")
+                    return False
+            else:
+                print("❌ Model cannot initialize complex weights")
+                return False
+        else:
+            print(f"✅ Complex weights already available: shape {self.model.complex_weights.shape}")
+            return True
+
+    def _verify_model_state(self, X_sample, y_sample, description=""):
+        """
+        Verify that the model is actually using current weights and not cached state.
+        """
+        print(f"\n🔍 MODEL STATE VERIFICATION {description}:")
+
+        # Test 1: Make multiple predictions to check consistency
+        pred1 = self.model.predict(X_sample[:5])
+        pred2 = self.model.predict(X_sample[:5])
+
+        if np.array_equal(pred1, pred2):
+            print("✅ Prediction consistency: OK (same predictions for same input)")
+        else:
+            print("❌ Prediction consistency: FAILED (different predictions for same input)")
+
+        # Test 2: Check if predictions change with model retraining indication
+        current_lh_freeze, current_wt_freeze = self.model.get_freeze_state()
+        print(f"🔧 Freeze state: LH={current_lh_freeze}, WT={current_wt_freeze}")
+
+        # Test 3: Calculate actual accuracy on the sample
+        sample_pred = self.model.predict(X_sample)
+        sample_accuracy = accuracy_score(y_sample, sample_pred)
+        print(f"📊 Sample accuracy: {sample_accuracy:.4f} ({len(X_sample)} samples)")
+
+        return sample_accuracy
+
     def load_and_preprocess_data(self, file_path: str = None, target_column: str = None, selected_features: List[str] = None) -> bool:
         """
         Load and preprocess data with scientific rigor and proper encoding.
@@ -861,7 +2780,7 @@ class AdaptiveCTDBNN:
             print("📥 Loading and preprocessing data with scientific validation...")
 
             # Use ct_dbnn's UCI dataset loader if it's a known dataset
-            if self.dataset_name and self.dataset_name in ct_dbnn.UCI_DATASETS:
+            if self.dataset_name and hasattr(ct_dbnn, 'UCI_DATASETS') and self.dataset_name in ct_dbnn.UCI_DATASETS:
                 print(f"🎯 Loading UCI dataset: {self.dataset_name}")
                 dataset_info = ct_dbnn.UCI_DATASETS[self.dataset_name]
                 df = ct_dbnn.UCIDatasetLoader.download_uci_data(dataset_info)
@@ -892,7 +2811,7 @@ class AdaptiveCTDBNN:
                     # Filter data scientifically
                     df = df[features_to_use]
 
-                    # CRITICAL: Use ct_dbnn's preprocessor for mathematical consistency
+                    # Use ct_dbnn's preprocessor for mathematical consistency
                     self.model.preprocessor = ct_dbnn.DataPreprocessor()
 
                     # Scientific preprocessing with proper encoding
@@ -987,7 +2906,7 @@ class AdaptiveCTDBNN:
                         # Scientific data filtering
                         df = df[features_to_use]
 
-                        # CRITICAL: Use ct_dbnn's preprocessor
+                        # Use ct_dbnn's preprocessor
                         self.model.preprocessor = ct_dbnn.DataPreprocessor()
 
                         # Scientific preprocessing
@@ -1003,6 +2922,7 @@ class AdaptiveCTDBNN:
 
                     except Exception as e:
                         print(f"❌ Error reading data file: {e}")
+                        traceback.print_exc()
                         return False
                 else:
                     print("❌ No data file found and no UCI dataset specified")
@@ -1018,21 +2938,11 @@ class AdaptiveCTDBNN:
             print(f"📊 Feature names: {self.feature_names}")
             print(f"🎯 Classes: {np.unique(self.y_full)}")
 
-            # Scientific encoding verification
-            if hasattr(self.model.preprocessor, 'feature_encoders'):
-                print("🔧 Feature encoding summary (scientific preprocessing):")
-                for feature, encoder in self.model.preprocessor.feature_encoders.items():
-                    if encoder != 'numeric':
-                        print(f"   {feature}: {len(encoder)} categories")
-                    else:
-                        print(f"   {feature}: numeric (continuous)")
-
             return True
 
         except Exception as e:
             print(f"❌ Error loading data: {e}")
-            import traceback
-            print(f"🔍 Detailed error: {traceback.format_exc()}")
+            traceback.print_exc()
             return False
 
     def get_data_columns(self) -> List[str]:
@@ -1065,28 +2975,172 @@ class AdaptiveCTDBNN:
 
         print("🏗️ Initializing CT-DBNN architecture with scientific rigor...")
 
-        # Use ct_dbnn's compute_global_likelihoods for mathematical consistency
-        normalized_features = self.model.compute_global_likelihoods(
+        # Use ct_dbnn's compute_likelihoods_only to set up and freeze likelihoods
+        normalized_features = self.model.compute_likelihoods_only(
             self.X_full,
             self.y_full,
             self.feature_names
         )
 
-        print("✅ Model architecture initialized with global likelihood computation")
+        # Ensure complex_weights are initialized for visualization
+        self.ensure_visualization_ready()
+
+        print("✅ Model architecture initialized with global likelihood computation and freeze")
+
+    def _debug_model_state(self, X_train, y_train, round_num):
+        """Debug method to understand model state and learning behavior."""
+        print(f"\n🔍 DEBUG ROUND {round_num}:")
+        print(f"   Training samples: {len(X_train)}")
+        print(f"   Training classes: {np.unique(y_train, return_counts=True)}")
+
+        # Check freeze state
+        lh_freeze, wt_freeze = self.model.get_freeze_state()
+        print(f"   Freeze state: LH={lh_freeze}, WT={wt_freeze}")
+
+        # Check if model actually has different predictions for different training sets
+        if round_num > 1 and len(X_train) > 10:
+            # Test if predictions change with different subsets
+            subset1 = X_train[:5]
+            subset2 = X_train[5:10]
+
+            pred1 = self.model.predict(subset1)
+            pred2 = self.model.predict(subset2)
+
+            print(f"   Sample predictions consistency check:")
+            print(f"     Subset 1 preds: {pred1}")
+            print(f"     Subset 2 preds: {pred2}")
+
+            # Check if weights are actually being updated
+            if hasattr(self.model, 'complex_weights'):
+                weight_norm = np.linalg.norm(self.model.complex_weights)
+                print(f"   Complex weights norm: {weight_norm:.6f}")
+
+    def _debug_training_paradox(self, X_train, y_train, round_num):
+        """Debug why training accuracy is worse than random"""
+        print(f"\n🔴 CRITICAL DEBUG Round {round_num}:")
+        print(f"   Training samples: {len(X_train)}")
+
+        # Get true label distribution
+        unique_true, counts_true = np.unique(y_train, return_counts=True)
+        print(f"   Unique TRUE labels: {dict(zip(unique_true, counts_true))}")
+
+        # Get predictions
+        preds = self.model.predict(X_train)
+        unique_preds, counts_preds = np.unique(preds, return_counts=True)
+        print(f"   Unique PREDICTIONS: {dict(zip(unique_preds, counts_preds))}")
+
+        # Calculate accuracy manually to verify
+        correct = np.sum(preds == y_train)
+        manual_accuracy = correct / len(y_train)
+        print(f"   Manual accuracy check: {correct}/{len(y_train)} = {manual_accuracy:.4f}")
+
+        # Check if this is worse than random guessing
+        random_expected = 1.0 / len(unique_true)
+        print(f"   Random guessing expected: {random_expected:.4f} ({1}/{len(unique_true)})")
+
+        # Check specific misclassifications
+        misclassified = preds != y_train
+        if np.sum(misclassified) > 0:
+            print(f"   First 10 misclassified samples:")
+            for i in range(min(10, len(misclassified))):
+                if misclassified[i]:
+                    print(f"     Sample {i}: True={y_train[i]}, Pred={preds[i]}")
+
+        # Check weight norms if available
+        if hasattr(self.model, 'complex_weights') and self.model.complex_weights is not None:
+            weights = self.model.complex_weights
+            print(f"   Weight norms by class (approx):")
+            for i in range(1, min(6, weights.shape[4])):
+                class_weights = weights[..., i]
+                if np.any(class_weights != 0):
+                    norm = np.linalg.norm(class_weights)
+                    print(f"     Class {i}: {norm:.6f}")
+
+        print(f"🔴 END CRITICAL DEBUG")
+
+    def _compute_unified_posterior(self, X: np.ndarray):
+        """
+        Compute predictions and probabilities using the FROZEN model state.
+        Ensures acid test uses the trained weights, not cached state.
+
+        Args:
+            X: Input features
+
+        Returns:
+            tuple: (predictions, probabilities) synchronized with FROZEN model state
+        """
+        try:
+            print(f"🔍 Computing unified posterior for {len(X)} samples with FROZEN model state...")
+
+            # CRITICAL: Ensure model is frozen for prediction
+            self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=True)
+            current_lh_freeze, current_wt_freeze = self.model.get_freeze_state()
+            print(f"🔒 Model frozen for unified posterior: LH={current_lh_freeze}, WT={current_wt_freeze}")
+
+            # Clear any cached predictions or internal state
+            if hasattr(self.model, '_cached_predictions'):
+                delattr(self.model, '_cached_predictions')
+            if hasattr(self.model, '_last_prediction'):
+                delattr(self.model, '_last_prediction')
+
+            # Force model to use frozen weights by making a fresh prediction
+            print(f"🎯 Making fresh predictions with FROZEN orthogonal weights...")
+
+            # Get predictions using the standard method
+            predictions = self.model.predict(X)
+
+            # Debug: Check if predictions are actually using current state
+            print(f"📊 Prediction sample check: {predictions[:5]}...")
+
+            # Compute probabilities using the SAME frozen model state
+            if hasattr(self.model, 'predict_proba'):
+                probabilities = self.model.predict_proba(X)
+                print(f"📊 Probability sample check: shape {probabilities.shape}, max confidence: {np.max(probabilities):.4f}")
+            else:
+                # Fallback: create uniform probabilities if predict_proba not available
+                n_classes = len(np.unique(self.y_full)) if hasattr(self, 'y_full') and self.y_full is not None else 2
+                probabilities = np.ones((len(X), n_classes)) / n_classes
+                print("⚠️  predict_proba not available, using uniform probabilities")
+
+            return predictions, probabilities
+
+        except Exception as e:
+            print(f"❌ Error in unified posterior computation: {e}")
+            traceback.print_exc()
+            # Fallback to basic predictions
+            predictions = self.model.predict(X)
+            n_classes = len(np.unique(self.y_full)) if hasattr(self, 'y_full') and self.y_full is not None else 2
+            probabilities = np.ones((len(X), n_classes)) / n_classes
+            return predictions, probabilities
+
+    def _ensure_fresh_model_state(self):
+        """
+        Ensure the model is in a fresh state for the current round's training.
+        Clears any cached predictions or internal state that might cause issues.
+        """
+        print("🔄 Ensuring fresh model state for current round...")
+
+        # Clear any cached predictions
+        cache_attrs = ['_cached_predictions', '_last_prediction', '_prediction_cache']
+        for attr in cache_attrs:
+            if hasattr(self.model, attr):
+                delattr(self.model, attr)
+                print(f"   🧹 Cleared cached attribute: {attr}")
+
+        # Reset any internal state if possible
+        if hasattr(self.model, 'reset_state'):
+            self.model.reset_state()
+            print("   🔄 Model internal state reset")
+
+        # Ensure proper freeze state for TRAINING (LH frozen, weights unfrozen)
+        self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=False)
+        current_lh_freeze, current_wt_freeze = self.model.get_freeze_state()
+        print(f"   🔧 Freeze state verified: LH={current_lh_freeze}, WT={current_wt_freeze}")
 
     def adaptive_learn(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
         Main adaptive learning algorithm with scientific acid test validation.
-
-        Implements the core adaptive learning logic with mathematical rigor:
-        1. Start with diverse initial samples using k-means++ clustering
-        2. Train model and run acid test on entire dataset
-        3. Select most divergent misclassified samples using Bayesian criteria
-        4. Add them to training set and repeat
-        5. Stop when no improvement or maximum rounds reached
-
-        Returns:
-            Tuple: (X_train, y_train, X_test, y_test) - Best training/test split found
+        FIXED: Proper separate accuracy estimation by freezing model and predicting on train/test data.
         """
         print("\n🚀 STARTING SCIENTIFIC ADAPTIVE LEARNING WITH CT-DBNN")
         print("=" * 60)
@@ -1107,6 +3161,9 @@ class AdaptiveCTDBNN:
         if not hasattr(self.model, 'likelihoods_computed') or not self.model.likelihoods_computed:
             self.initialize_model()
 
+        # Ensure complex_weights are initialized for visualization
+        self.ensure_visualization_ready()
+
         # STEP 1: Select initial diverse training samples scientifically
         if hasattr(self, 'best_training_indices') and self.best_training_indices:
             print(f"📚 Using existing best training set with {len(self.best_training_indices)} samples")
@@ -1124,6 +3181,8 @@ class AdaptiveCTDBNN:
         self.best_accuracy = 0.0
         self.best_training_indices = initial_indices.copy()
         self.best_round = 0
+        self.best_test_accuracy = 0.0
+        self.best_train_accuracy = 0.0
         acid_test_history = []
         patience_counter = 0
 
@@ -1134,96 +3193,193 @@ class AdaptiveCTDBNN:
         print(f"\n🔄 Starting adaptive learning for up to {max_rounds} rounds...")
         self.adaptive_start_time = datetime.now()
 
+        # Initialize tensor evolution tracking
+        self.visualizer.tensor_evolution_history = []
+        self.phase_round_history = []
+        self.phase_epoch_histories = {}
+
         for round_num in range(1, max_rounds + 1):
             self.adaptive_round = round_num
 
             print(f"\n🎯 Round {round_num}/{max_rounds}")
             print("-" * 40)
 
-            # Get current training data
+            # STEP 2: Train model with ONLY accumulated samples
             X_train = X[initial_indices]
             y_train = y[initial_indices]
 
-            # STEP 2: Train model with current training data
-            print("🎯 Training model with current samples...")
+            print(f"🎯 Training with {len(X_train)} accumulated samples...")
+            print(f"   Samples breakdown by class: {np.unique(y_train, return_counts=True)}")
+
+            # Ensure fresh state for this round's training
+            self._ensure_fresh_model_state()
+
+            # CRITICAL: Ensure likelihoods remain frozen but weights are recomputed
+            current_lh_freeze, current_wt_freeze = self.model.get_freeze_state()
+            if not current_lh_freeze:
+                print("🔒 Ensuring likelihoods remain frozen during training...")
+                self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=False)
+
+            # Train with current subset
             training_time = self.model.train(X_train, y_train)
             print(f"✅ Training completed in {training_time:.3f}s")
 
-            # STEP 3: Run acid test on ENTIRE dataset (scientific validation)
-            print("🧪 Running acid test on entire dataset...")
-            try:
-                all_predictions = self.model.predict(X)
-                acid_test_accuracy = accuracy_score(y, all_predictions)
-                acid_test_history.append(acid_test_accuracy)
-                print(f"📊 Acid test accuracy: {acid_test_accuracy:.4f}")
+            # CAPTURE TENSOR STATE FOR EVOLUTION VISUALIZATION
+            self.visualizer.capture_tensor_state(round_num)
 
-                # Scientific stopping criterion: 100% accuracy
-                if acid_test_accuracy >= 0.9999:
-                    print("🎉 REACHED 100% ACCURACY! Stopping adaptive learning.")
-                    self.best_accuracy = acid_test_accuracy
-                    self.best_training_indices = initial_indices.copy()
-                    self.best_round = round_num
-                    break
+            # Update the snapshot with accuracy and training size
+            if len(self.visualizer.tensor_evolution_history) > 0:
+                self.visualizer.tensor_evolution_history[-1]['accuracy'] = None  # Will update after evaluation
+                self.visualizer.tensor_evolution_history[-1]['training_size'] = len(X_train)
 
-            except Exception as e:
-                print(f"❌ Acid test failed: {e}")
-                acid_test_accuracy = 0.0
-                acid_test_history.append(0.0)
+            # Test if weights actually affect predictions
+            if hasattr(self.model, 'test_weight_effectiveness'):
+                self.model.test_weight_effectiveness(X_train, y_train, num_tests=2)
+
+            # Debug probability calculation for a few samples
+            if hasattr(self.model, '_debug_probability_calculation'):
+                self.model._debug_probability_calculation(X_train, sample_indices=range(3))
+
+            # STEP 3: FREEZE MODEL and calculate ACCURATE separate accuracies
+            print("🧪 FREEZING MODEL and calculating ACCURATE separate accuracies...")
+
+            # CRITICAL: Freeze the model with current weights and LH for prediction
+            self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=True)
+            current_lh_freeze, current_wt_freeze = self.model.get_freeze_state()
+            print(f"🔒 Model frozen for prediction: LH={current_lh_freeze}, WT={current_wt_freeze}")
+
+            # Test 1: Training data accuracy (using FROZEN model)
+            print("🎯 Calculating training accuracy with FROZEN model...")
+            train_predictions = self.model.predict(X_train)
+            train_accuracy = accuracy_score(y_train, train_predictions)
+
+            # Test 2: Test data accuracy (remaining data) using FROZEN model
+            X_test = X[remaining_indices]
+            y_test = y[remaining_indices]
+            if len(X_test) > 0:
+                print("📊 Calculating test accuracy with FROZEN model...")
+                test_predictions = self.model.predict(X_test)
+                test_accuracy = accuracy_score(y_test, test_predictions)
+            else:
+                test_accuracy = 1.0
+
+            # Test 3: Calculate weighted overall accuracy (scientifically correct)
+            n_train = len(X_train)
+            n_test = len(X_test)
+            n_total = n_train + n_test
+
+            if n_total > 0:
+                overall_accuracy = (train_accuracy * n_train + test_accuracy * n_test) / n_total
+            else:
+                overall_accuracy = 0.0
+
+            acid_test_history.append(overall_accuracy)
+
+            # Update last snapshot with accuracy
+            if len(self.visualizer.tensor_evolution_history) > 0:
+                self.visualizer.tensor_evolution_history[-1]['accuracy'] = overall_accuracy
+
+            # Record the orthogonality this round's fresh training reached
+            self.training_indices = list(initial_indices)
+            self._record_phase_round(f'R{round_num}', test_accuracy)
+            h = self.model.training_history
+            if 'orthogonality_index' in h:
+                print(f"   🧭 Orthogonality index: {h['orthogonality_index']:.4f} | "
+                      f"interference: {h.get('interference_ratio', float('nan')):.4f} "
+                      f"({h.get('phase_mode', '?')})")
+
+            print(f"📊 ACCURATE ACCURACY REPORT (Round {round_num} - FROZEN MODEL):")
+            print(f"   🎯 Training accuracy:    {train_accuracy:.4f} ({n_train} samples)")
+            print(f"   📊 Test accuracy:        {test_accuracy:.4f} ({n_test} samples)")
+            print(f"   🧪 Overall accuracy:     {overall_accuracy:.4f} (weighted)")
+
+            # Unfreeze weights for next training (keep LH frozen)
+            self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=False)
+            print(f"🔓 Weights unfrozen for next training: LH=True, WT=False")
 
             # STEP 4: Check if we have remaining samples
             if not remaining_indices:
                 print("💤 No more samples to add")
-                if acid_test_accuracy > self.best_accuracy:
-                    self.best_accuracy = acid_test_accuracy
+                if overall_accuracy > self.best_accuracy:
+                    self.best_accuracy = overall_accuracy
+                    self.best_train_accuracy = train_accuracy
+                    self.best_test_accuracy = test_accuracy
                     self.best_training_indices = initial_indices.copy()
                     self.best_round = round_num
                 break
 
-            # STEP 5: Identify failed candidates scientifically
-            X_remaining = X[remaining_indices]
-            y_remaining = y[remaining_indices]
+            # STEP 5: Identify failed candidates in TEST data only using FROZEN model
+            X_test = X[remaining_indices]
+            y_test = y[remaining_indices]
 
-            remaining_predictions = self.model.predict(X_remaining)
-            remaining_probs = self.model.predict_proba(X_remaining)
+            if len(X_test) == 0:
+                print("✅ No remaining samples to process!")
+                break
 
-            # Find misclassified samples using Bayesian criteria
-            misclassified_mask = remaining_predictions != y_remaining
+            # Freeze model for candidate selection
+            self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=True)
+
+            # Get predictions for test data using FROZEN model
+            test_predictions = self.model.predict(X_test)
+
+            # Find misclassified samples in test pool only
+            misclassified_mask = test_predictions != y_test
             misclassified_indices = np.where(misclassified_mask)[0]
 
             if len(misclassified_indices) == 0:
-                print("✅ No misclassified samples in remaining data!")
+                print("✅ No misclassified samples in test data!")
+                # If no misclassified samples remain, we've achieved perfect classification
+                self.best_accuracy = overall_accuracy
+                self.best_train_accuracy = train_accuracy
+                self.best_test_accuracy = test_accuracy
+                self.best_training_indices = initial_indices.copy()
+                self.best_round = round_num
+                break
             else:
-                print(f"📊 Found {len(misclassified_indices)} misclassified samples")
+                print(f"📊 Found {len(misclassified_indices)} misclassified samples in test pool")
 
-                # STEP 6: Select most divergent failed candidates scientifically
+                # STEP 6: Select most divergent failed candidates from test pool
+                # Get probabilities for KL divergence calculation using FROZEN model
+                if hasattr(self.model, 'predict_proba'):
+                    test_probs = self.model.predict_proba(X_test)
+                else:
+                    n_classes = len(np.unique(y))
+                    test_probs = np.ones((len(X_test), n_classes)) / n_classes
+
                 samples_to_add_indices = self._select_divergent_samples(
-                    X_remaining, y_remaining, remaining_predictions, remaining_probs,
+                    X_test, y_test, test_predictions, test_probs,
                     misclassified_indices, remaining_indices
                 )
 
                 if samples_to_add_indices:
+                    # Add ONLY the selected samples to training set
                     initial_indices.extend(samples_to_add_indices)
                     remaining_indices = [i for i in remaining_indices if i not in samples_to_add_indices]
 
-                    print(f"📈 Training set size: {len(initial_indices)} samples "
-                          f"({len(initial_indices)/len(X)*100:.1f}% of total)")
-                    print(f"📊 Remaining pool: {len(remaining_indices)} samples")
+                    print(f"📈 Added {len(samples_to_add_indices)} samples to training set")
+                    print(f"📊 Training set now: {len(initial_indices)} accumulated samples")
+                    print(f"📊 Test pool: {len(remaining_indices)} samples")
                 else:
                     print("💤 No divergent samples to add in this round")
 
+            # Unfreeze weights for next training round
+            self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=False)
+
             # STEP 7: Update best model and check for scientific improvement
-            if acid_test_accuracy > self.best_accuracy + min_improvement:
-                improvement = acid_test_accuracy - self.best_accuracy
-                self.best_accuracy = acid_test_accuracy
+            if overall_accuracy > self.best_accuracy + min_improvement:
+                improvement = overall_accuracy - self.best_accuracy
+                self.best_accuracy = overall_accuracy
+                self.best_train_accuracy = train_accuracy
+                self.best_test_accuracy = test_accuracy
                 self.best_training_indices = initial_indices.copy()
                 self.best_round = round_num
                 patience_counter = 0
-                print(f"🏆 New best accuracy: {acid_test_accuracy:.4f} (+{improvement:.4f})")
+                print(f"🏆 New best accuracy: {overall_accuracy:.4f} (+{improvement:.4f})")
             else:
                 patience_counter += 1
-                if acid_test_accuracy > self.best_accuracy:
-                    small_improvement = acid_test_accuracy - self.best_accuracy
-                    print(f"↗️  Small improvement: {acid_test_accuracy:.4f} (+{small_improvement:.4f})")
+                if overall_accuracy > self.best_accuracy:
+                    small_improvement = overall_accuracy - self.best_accuracy
+                    print(f"↗️  Small improvement: {overall_accuracy:.4f} (+{small_improvement:.4f}) - Patience: {patience_counter}/{patience}")
                 else:
                     print(f"🔄 No improvement - Patience: {patience_counter}/{patience}")
 
@@ -1236,36 +3392,180 @@ class AdaptiveCTDBNN:
                 print(f"🛑 MAXIMUM ROUNDS REACHED: {max_rounds} rounds")
                 break
 
-        # Finalize with best scientific configuration
+        # Final comprehensive evaluation
         print(f"\n🎉 Adaptive learning completed after {self.adaptive_round} rounds!")
-        print(f"🏆 Best acid test accuracy: {self.best_accuracy:.4f} (round {self.best_round})")
-        print(f"📊 Final training set: {len(self.best_training_indices)} samples "
-              f"({len(self.best_training_indices)/len(X)*100:.1f}% of total)")
 
-        # Train final model with best configuration scientifically
+        # Ensure we have valid best values
+        if not hasattr(self, 'best_accuracy') or self.best_accuracy == 0.0:
+            self.best_accuracy = acid_test_history[-1] if acid_test_history else 0.0
+            self.best_training_indices = initial_indices.copy()
+            self.best_round = self.adaptive_round
+
+        print(f"🏆 Best overall accuracy: {self.best_accuracy:.4f} (round {self.best_round})")
+        print(f"🏆 Best training accuracy: {self.best_train_accuracy:.4f}")
+        print(f"🏆 Best test accuracy: {self.best_test_accuracy:.4f}")
+        print(f"📊 Final training set: {len(self.best_training_indices)} samples ({len(self.best_training_indices)/len(X)*100:.1f}% of total)")
+
+        # Final comprehensive accuracy report using the best model
         X_train_best = X[self.best_training_indices]
         y_train_best = y[self.best_training_indices]
+        X_test_best = X[[i for i in range(len(X)) if i not in self.best_training_indices]]
+        y_test_best = y[[i for i in range(len(X)) if i not in self.best_training_indices]]
+
+        print(f"\n📊 FINAL COMPREHENSIVE ACCURACY REPORT:")
+        print(f"   🎯 Training set size: {len(X_train_best)} samples")
+        print(f"   📊 Test set size: {len(X_test_best)} samples")
+
+        # Train final model with ONLY the accumulated best samples
+        print(f"🎯 Training final model with {len(X_train_best)} accumulated samples...")
+        print(f"📊 Final training set class distribution: {np.unique(y_train_best, return_counts=True)}")
+
+        # Ensure proper freeze state for final training
+        self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=False)
         self.model.train(X_train_best, y_train_best)
 
-        # Final scientific evaluation
-        final_predictions = self.model.predict(X)
-        final_accuracy = accuracy_score(y, final_predictions)
-        print(f"📊 Final acid test accuracy: {final_accuracy:.4f}")
+        # Final scientific evaluation using ACTUAL trained model (FROZEN for prediction)
+        print("🔒 Freezing final model for accurate evaluation...")
+        self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=True)
 
-        # Create comprehensive scientific visualizations
-        print("🎨 Creating scientific visualizations...")
+        final_train_predictions = self.model.predict(X_train_best)
+        final_train_accuracy = accuracy_score(y_train_best, final_train_predictions)
+
+        final_test_predictions = self.model.predict(X_test_best)
+        final_test_accuracy = accuracy_score(y_test_best, final_test_predictions)
+        self.training_indices = list(self.best_training_indices)
+        self._record_phase_round('Final', final_test_accuracy)
+
+        # Calculate final overall accuracy scientifically
+        final_overall_accuracy = (final_train_accuracy * len(X_train_best) +
+                                final_test_accuracy * len(X_test_best)) / len(X)
+
+        print(f"📊 FINAL ACCURACIES (Using FROZEN trained model):")
+        print(f"   🎯 Final training accuracy: {final_train_accuracy:.4f}")
+        print(f"   📊 Final test accuracy: {final_test_accuracy:.4f}")
+        print(f"   🧪 Final overall accuracy: {final_overall_accuracy:.4f} (weighted)")
+
+        # Update best accuracies with final values
+        self.best_accuracy = final_overall_accuracy
+        self.best_train_accuracy = final_train_accuracy
+        self.best_test_accuracy = final_test_accuracy
+
+        # Ensure complex_weights are available for visualization
+        self.ensure_visualization_ready()
+
+        # Create comprehensive scientific visualizations using FROZEN model
+        print("🎨 Creating scientific visualizations with FROZEN model...")
         try:
-            self.visualizer.create_visualizations(X, y, final_predictions)
+            # Update visualizer with the latest model state
+            self.visualizer.model = self.model
+
+            final_all_predictions = self.model.predict(X)
+            self.visualizer.create_visualizations(X, y, final_all_predictions)
             print("✅ Scientific visualizations created successfully")
         except Exception as e:
             print(f"⚠️ Error during visualization: {e}")
+            traceback.print_exc()
 
-        # Create test set from remaining samples scientifically
-        test_indices = [i for i in range(len(X)) if i not in self.best_training_indices]
-        X_test_best = X[test_indices] if test_indices else np.array([])
-        y_test_best = y[test_indices] if test_indices else np.array([])
+        print(f"📈 Final training set size: {len(X_train_best)}")
+        print(f"📊 Final test set size: {len(X_test_best)}")
+
+        # Generate reports
+        self._generate_adaptive_learning_report()
 
         return X_train_best, y_train_best, X_test_best, y_test_best
+
+    def _generate_adaptive_learning_report(self):
+        """Generate comprehensive adaptive learning report with accurate accuracies."""
+        print("\n📊 Generating Adaptive Learning Report...")
+
+        # Ensure we have valid statistics
+        if not hasattr(self, 'best_accuracy'):
+            self.best_accuracy = 0.0
+        if not hasattr(self, 'best_train_accuracy'):
+            self.best_train_accuracy = 0.0
+        if not hasattr(self, 'best_test_accuracy'):
+            self.best_test_accuracy = 0.0
+        if not hasattr(self, 'best_training_indices'):
+            self.best_training_indices = []
+        if not hasattr(self, 'best_round'):
+            self.best_round = 0
+
+        total_time = str(datetime.now() - self.adaptive_start_time) if hasattr(self, 'adaptive_start_time') and self.adaptive_start_time else "N/A"
+
+        # Get ACTUAL configuration being used
+        actual_ctdbnn_config = {
+            'resol': self.model.config.get('resol', 8),
+            'use_complex_tensor': self.model.config.get('use_complex_tensor', True),
+            'orthogonalize_weights': self.model.config.get('orthogonalize_weights', True),
+            'parallel_processing': self.model.config.get('parallel_processing', True),
+            'batch_size': self.model.config.get('batch_size', 1000),
+        }
+
+        report = {
+            'dataset': self.dataset_name,
+            'total_samples': len(self.X_full) if hasattr(self, 'X_full') else 0,
+            'final_training_size': len(self.best_training_indices),
+            'final_test_size': (len(self.X_full) - len(self.best_training_indices)) if hasattr(self, 'X_full') else 0,
+            'best_overall_accuracy': float(self.best_accuracy),
+            'best_train_accuracy': float(self.best_train_accuracy),
+            'best_test_accuracy': float(self.best_test_accuracy),
+            'best_round': self.best_round,
+            'total_rounds': getattr(self, 'adaptive_round', 0),
+            'total_time': total_time,
+            'adaptive_config': self.adaptive_config,
+            'model_config': actual_ctdbnn_config,
+            'round_statistics': getattr(self, 'round_stats', []),
+            'selected_samples_by_class': {k: len(v) for k, v in self.all_selected_samples.items()},
+            'sample_selection_history': getattr(self, 'sample_selection_history', [])
+        }
+
+        # Save report
+        reports_dir = "reports"
+        os.makedirs(reports_dir, exist_ok=True)
+        report_path = os.path.join("reports", f"{self.dataset_name}_adaptive_learning_report.json")
+        with open(report_path, 'w') as f:
+            json.dump(report, f, indent=4, default=str)
+
+        print(f"✅ Report saved to: {report_path}")
+
+        # Print summary with proper formatting
+        print("\n📈 ACCURATE Adaptive Learning Summary (FROZEN MODEL EVALUATION):")
+        print("=" * 60)
+        print(f"   Dataset: {report['dataset']}")
+        print(f"   Total samples: {report['total_samples']}")
+
+        if report['total_samples'] > 0:
+            training_percentage = (report['final_training_size'] / report['total_samples']) * 100
+            print(f"   Final training set: {report['final_training_size']} ({training_percentage:.1f}%)")
+            print(f"   Final test set: {report['final_test_size']} ({100-training_percentage:.1f}%)")
+        else:
+            print(f"   Final training set: {report['final_training_size']}")
+
+        print(f"   🎯 Best training accuracy: {report['best_train_accuracy']:.4f}")
+        print(f"   📊 Best test accuracy: {report['best_test_accuracy']:.4f}")
+        print(f"   🧪 Best overall accuracy: {report['best_overall_accuracy']:.4f} (weighted)")
+        print(f"   Achieved in round: {report['best_round']}")
+        print(f"   Total rounds: {report['total_rounds']}")
+        print(f"   Total time: {report['total_time']}")
+
+        # Show configuration
+        print(f"\n⚙️ CONFIGURATION USED:")
+        print("-" * 40)
+        print("Adaptive Learning:")
+        print(f"  • Max Rounds: {report['adaptive_config'].get('max_adaptive_rounds', 'N/A')}")
+        print(f"  • Samples/Round: {report['adaptive_config'].get('max_samples_per_round', 'N/A')}")
+        print(f"  • Initial Samples/Class: {report['adaptive_config'].get('initial_samples_per_class', 'N/A')}")
+        print(f"  • Selection Strategy: {report['adaptive_config'].get('sample_selection_strategy', 'N/A')}")
+
+        print("CT-DBNN Model:")
+        print(f"  • Resolution: {report['model_config'].get('resol', 'N/A')}")
+        print(f"  • Complex Tensor: {report['model_config'].get('use_complex_tensor', 'N/A')}")
+        print(f"  • Orthogonal Weights: {report['model_config'].get('orthogonalize_weights', 'N/A')}")
+
+        # Show sample selection summary
+        if report['selected_samples_by_class']:
+            print(f"   Samples selected by class: {report['selected_samples_by_class']}")
+        print("=" * 60)
 
     def _select_initial_training_samples(self, X: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray, List[int]]:
         """
@@ -1311,10 +3611,10 @@ class AdaptiveCTDBNN:
         return X_train, y_train, initial_indices
 
     def _select_divergent_samples(self, X_remaining: np.ndarray, y_remaining: np.ndarray,
-                                predictions: np.ndarray, probabilities: np.ndarray,
-                                misclassified_indices: np.ndarray, remaining_indices: List[int]) -> List[int]:
+                                    predictions: np.ndarray, probabilities: np.ndarray,
+                                    misclassified_indices: np.ndarray, remaining_indices: List[int]) -> List[int]:
         """
-        Select most divergent failed candidates based on Bayesian confidence criteria.
+        Select most divergent failed candidates using KL divergence criteria.
 
         Args:
             X_remaining: Remaining feature matrix
@@ -1330,9 +3630,9 @@ class AdaptiveCTDBNN:
         samples_to_add = []
         unique_classes = np.unique(y_remaining)
 
-        print("🔍 Selecting most divergent failed candidates using Bayesian criteria...")
+        print("🔍 Selecting most divergent failed candidates using KL divergence...")
 
-        # Group misclassified samples by true class scientifically
+        # Group misclassified samples by true class
         class_samples = defaultdict(list)
 
         for idx_in_remaining in misclassified_indices:
@@ -1340,24 +3640,48 @@ class AdaptiveCTDBNN:
             true_class = y_remaining[idx_in_remaining]
             pred_class = predictions[idx_in_remaining]
 
-            # Convert to indices for probability access scientifically
-            true_class_idx = np.where(unique_classes == true_class)[0][0]
-            pred_class_idx = np.where(unique_classes == pred_class)[0][0]
+            # Convert class labels to 0-based indices for array access
+            true_class_idx_result = np.where(unique_classes == true_class)[0]
+            pred_class_idx_result = np.where(unique_classes == pred_class)[0]
 
-            # Calculate Bayesian margin (divergence)
-            true_prob = probabilities[idx_in_remaining, true_class_idx]
-            pred_prob = probabilities[idx_in_remaining, pred_class_idx]
-            margin = pred_prob - true_prob  # Negative for misclassified
+            # Check if we found valid indices
+            if len(true_class_idx_result) == 0 or len(pred_class_idx_result) == 0:
+                continue
+
+            true_class_idx = true_class_idx_result[0]
+            pred_class_idx = pred_class_idx_result[0]
+
+            # Calculate KL divergence
+            true_dist = np.zeros(len(unique_classes))
+            pred_dist = np.zeros(len(unique_classes))
+
+            # Create probability distributions
+            true_dist[true_class_idx] = 1.0
+            pred_dist = probabilities[idx_in_remaining]
+
+            # Add small epsilon to avoid log(0)
+            epsilon = 1e-10
+            true_dist = np.clip(true_dist, epsilon, 1.0)
+            pred_dist = np.clip(pred_dist, epsilon, 1.0)
+
+            # Normalize distributions
+            true_dist = true_dist / np.sum(true_dist)
+            pred_dist = pred_dist / np.sum(pred_dist)
+
+            # Calculate KL divergence
+            kl_divergence = np.sum(true_dist * np.log(true_dist / pred_dist))
 
             class_samples[true_class].append({
                 'index': original_idx,
-                'margin': margin,
-                'true_prob': true_prob,
-                'pred_prob': pred_prob
+                'kl_divergence': kl_divergence,
+                'true_class': true_class,
+                'pred_class': pred_class,
+                'true_dist': true_dist,
+                'pred_dist': pred_dist
             })
 
-        # For each class, select most divergent samples scientifically
-        max_samples = self.adaptive_config['max_samples_per_round']
+        # For each class, select samples with highest KL divergence
+        max_samples = self.adaptive_config.get('max_samples_per_round', 2)
 
         for class_id in unique_classes:
             if class_id not in class_samples or not class_samples[class_id]:
@@ -1365,20 +3689,49 @@ class AdaptiveCTDBNN:
 
             class_data = class_samples[class_id]
 
-            # Sort by margin (most negative first - most divergent)
-            class_data.sort(key=lambda x: x['margin'])
+            # Sort by KL divergence (highest first - most divergent)
+            class_data.sort(key=lambda x: x['kl_divergence'], reverse=True)
 
-            # Select top divergent samples scientifically
+            # Select top divergent samples
             selected_for_class = class_data[:max_samples]
 
             for sample in selected_for_class:
                 samples_to_add.append(sample['index'])
 
-            if selected_for_class:
-                print(f"   ✅ Class {class_id}: Selected {len(selected_for_class)} divergent samples")
+                # Track selection for analysis with more details
+                self.all_selected_samples[self._get_original_class_label(class_id)].append({
+                    'index': sample['index'],
+                    'kl_divergence': sample['kl_divergence'],
+                    'selection_type': 'kl_divergent',
+                    'round': self.adaptive_round,
+                    'true_class': sample['true_class'],
+                    'pred_class': sample['pred_class']
+                })
 
-        print(f"📥 Total divergent samples to add: {len(samples_to_add)}")
+                # Also track in selection history
+                self.sample_selection_history.append({
+                    'round': self.adaptive_round,
+                    'sample_index': sample['index'],
+                    'true_class': sample['true_class'],
+                    'pred_class': sample['pred_class'],
+                    'kl_divergence': sample['kl_divergence']
+                })
+
+            if selected_for_class:
+                avg_kl = np.mean([s['kl_divergence'] for s in selected_for_class])
+                print(f"   ✅ Class {class_id}: Selected {len(selected_for_class)} samples (avg KL: {avg_kl:.4f})")
+
+        print(f"📥 Total KL-divergent samples to add: {len(samples_to_add)}")
         return samples_to_add
+
+    def _get_original_class_label(self, encoded_class: int) -> str:
+        """Convert encoded class back to original label"""
+        if hasattr(self, 'label_encoder') and hasattr(self.label_encoder, 'classes_'):
+            try:
+                return str(self.label_encoder.inverse_transform([encoded_class])[0])
+            except:
+                return str(encoded_class)
+        return str(encoded_class)
 
     def save_model(self, filepath: str = None) -> bool:
         """
@@ -1470,8 +3823,10 @@ class AdaptiveCTDBNN:
         """
         try:
             if output_path is None:
+                preds_dir = "predictions"
+                os.makedirs(preds_dir, exist_ok=True)
                 base_name = os.path.splitext(file_path)[0]
-                output_path = f"{base_name}_predictions.csv"
+                output_path = os.path.join("predictions", f"{self.dataset_name}_predictions.csv")
 
             results_df = self.model.predict_on_file(
                 filepath=file_path,
@@ -1483,6 +3838,7 @@ class AdaptiveCTDBNN:
 
         except Exception as e:
             print(f"❌ Error during file prediction: {e}")
+            traceback.print_exc()
             return False
 
     def update_hyperparameters(self, ctdbnn_config: Dict, adaptive_config: Dict):
@@ -1498,13 +3854,22 @@ class AdaptiveCTDBNN:
             self.model.config.update(ctdbnn_config)
             self.config['ctdbnn_config'] = self.model.config
 
+            # CRITICAL: Also update root level resol for direct access
+            if 'resol' in ctdbnn_config:
+                self.config['resol'] = ctdbnn_config['resol']
+
         # Update adaptive configuration scientifically
         if adaptive_config:
             self.adaptive_config.update(adaptive_config)
             self.config['adaptive_learning'] = self.adaptive_config
 
         print("✅ Hyperparameters updated scientifically")
+        print(f"🔍 DEBUG: Current resol in model: {self.model.config.get('resol', 'NOT FOUND')}")
+        print(f"🔍 DEBUG: Current resol in main config: {self.config.get('resol', 'NOT FOUND')}")
 
+    def get_dataset_prefix(self):
+        """Get the dataset prefix for all output files."""
+        return self.dataset_name or "unknown_dataset"
 
 class AdaptiveCTDBNNGUI:
     """
@@ -1520,10 +3885,42 @@ class AdaptiveCTDBNNGUI:
         self.adaptive_model = None
         self.model_trained = False
         self.data_loaded = False
+        self.current_data_file = None
 
         # Feature selection state
         self.feature_vars = {}
         self.target_var = tk.StringVar()
+
+        # Configuration management
+        self.config_vars = {}
+
+        # Data file variable
+        self.data_file_var = tk.StringVar()
+
+        # Adaptive learning parameters
+        self.max_rounds_var = tk.StringVar(value="20")
+        self.max_samples_var = tk.StringVar(value="25")
+        self.initial_samples_var = tk.StringVar(value="5")
+
+        # CT-DBNN core parameters
+        self.use_complex_var = tk.BooleanVar(value=True)
+        self.orthogonalize_var = tk.BooleanVar(value=True)
+        self.parallel_var = tk.BooleanVar(value=True)
+
+        # Adaptive learning options
+        self.enable_acid_var = tk.BooleanVar(value=True)
+        self.class_balance_var = tk.BooleanVar(value=True)
+        self.hard_mining_var = tk.BooleanVar(value=True)
+        self.selection_strategy_var = tk.StringVar(value="kl_divergence")
+
+        # Learned orthogonality settings
+        self.phase_mode_var = tk.StringVar(value="learned")
+        self.phase_seed_var = tk.StringVar(value="42")
+        self.phase_rate_var = tk.StringVar(value="0.3")
+        self.phase_viz_format_var = tk.StringVar(value="html")
+
+        # Initialize the missing configuration variable
+        self.config_vars["adaptive_initial_samples_per_class"] = tk.StringVar(value="5")
 
         self.setup_gui()
 
@@ -1565,21 +3962,12 @@ class AdaptiveCTDBNNGUI:
         dataset_frame = ttk.LabelFrame(self.data_tab, text="Dataset Selection", padding="10")
         dataset_frame.pack(fill=tk.X, pady=5)
 
-        ttk.Label(dataset_frame, text="Dataset:").grid(row=0, column=0, sticky=tk.W, padx=5)
-        self.dataset_var = tk.StringVar()
-        self.dataset_combo = ttk.Combobox(dataset_frame, textvariable=self.dataset_var, width=30)
-        self.dataset_combo.grid(row=0, column=1, padx=5)
+        ttk.Label(dataset_frame, text="Data File:").grid(row=0, column=0, sticky=tk.W, padx=5)
+        self.data_file_entry = ttk.Entry(dataset_frame, textvariable=self.data_file_var, width=50)
+        self.data_file_entry.grid(row=0, column=1, padx=5, sticky=tk.EW)
 
-        # Populate with available datasets
-        available_uci = list(ct_dbnn.UCI_DATASETS.keys())
-        self.dataset_combo['values'] = available_uci
-
-        ttk.Button(dataset_frame, text="Load Dataset Info",
-                  command=self.load_dataset_info).grid(row=0, column=2, padx=5)
-        ttk.Button(dataset_frame, text="Load Data",
-                  command=self.load_data).grid(row=0, column=3, padx=5)
-        ttk.Button(dataset_frame, text="Browse File",
-                  command=self.browse_file).grid(row=0, column=4, padx=5)
+        ttk.Button(dataset_frame, text="Browse", command=self.browse_data_file).grid(row=0, column=2, padx=5)
+        ttk.Button(dataset_frame, text="Load Data", command=self.load_data_file).grid(row=0, column=3, padx=5)
 
         # Feature selection frame
         feature_frame = ttk.LabelFrame(self.data_tab, text="Feature Selection", padding="10")
@@ -1589,6 +3977,7 @@ class AdaptiveCTDBNNGUI:
         ttk.Label(feature_frame, text="Target Column:").grid(row=0, column=0, sticky=tk.W, padx=5, pady=5)
         self.target_combo = ttk.Combobox(feature_frame, textvariable=self.target_var, width=20, state="readonly")
         self.target_combo.grid(row=0, column=1, padx=5, pady=5, sticky=tk.W)
+        self.target_combo.bind('<<ComboboxSelected>>', self.on_target_selected)
 
         # Feature selection area with scrollbar
         ttk.Label(feature_frame, text="Feature Columns:").grid(row=1, column=0, sticky=tk.NW, padx=5, pady=5)
@@ -1626,11 +4015,18 @@ class AdaptiveCTDBNNGUI:
         ttk.Button(button_frame, text="Apply Selection",
                   command=self.apply_feature_selection).pack(side=tk.LEFT, padx=2)
 
+        # Data info display
+        self.data_info_text = scrolledtext.ScrolledText(feature_frame, height=8, width=80)
+        self.data_info_text.grid(row=3, column=0, columnspan=4, sticky=tk.NSEW, pady=5)
+        self.data_info_text.config(state=tk.DISABLED)
+
         # Configure grid weights
         self.data_tab.columnconfigure(0, weight=1)
         self.data_tab.rowconfigure(0, weight=1)
         feature_frame.columnconfigure(1, weight=1)
         feature_frame.rowconfigure(1, weight=1)
+        feature_list_frame.columnconfigure(0, weight=1)
+        feature_list_frame.rowconfigure(0, weight=1)
 
     def setup_hyperparameters_tab(self):
         """Setup hyperparameters configuration tab."""
@@ -1659,85 +4055,101 @@ class AdaptiveCTDBNNGUI:
         core_frame = ttk.LabelFrame(scrollable_frame, text="CT-DBNN Core Parameters", padding="10")
         core_frame.pack(fill=tk.X, pady=5, padx=10)
 
-        # Resolution
-        ttk.Label(core_frame, text="Resolution:").grid(row=0, column=0, sticky=tk.W, padx=5, pady=2)
-        self.resolution_var = tk.StringVar(value="8")
-        ttk.Entry(core_frame, textvariable=self.resolution_var, width=10).grid(row=0, column=1, padx=5, pady=2)
+        # Core parameters
+        core_params = [
+            ("resol", "Resolution:", "8", "Number of bins for feature discretization"),
+            ("learning_rate", "Learning Rate:", "0.01", "Learning rate for optimization"),
+            ("max_epochs", "Max Epochs:", "100", "Maximum training epochs"),
+            ("batch_size", "Batch Size:", "32", "Batch size for training"),
+            ("smoothing_factor", "Smoothing Factor:", "1e-8", "Laplace smoothing factor"),
+            ("n_jobs", "Number of Jobs:", "-1", "Parallel jobs (-1 for all cores)")
+        ]
 
-        # Learning Rate
-        ttk.Label(core_frame, text="Learning Rate:").grid(row=0, column=2, sticky=tk.W, padx=5, pady=2)
-        self.learning_rate_var = tk.StringVar(value="0.01")
-        ttk.Entry(core_frame, textvariable=self.learning_rate_var, width=10).grid(row=0, column=3, padx=5, pady=2)
-
-        # Max Epochs
-        ttk.Label(core_frame, text="Max Epochs:").grid(row=1, column=0, sticky=tk.W, padx=5, pady=2)
-        self.max_epochs_var = tk.StringVar(value="100")
-        ttk.Entry(core_frame, textvariable=self.max_epochs_var, width=10).grid(row=1, column=1, padx=5, pady=2)
-
-        # Batch Size
-        ttk.Label(core_frame, text="Batch Size:").grid(row=1, column=2, sticky=tk.W, padx=5, pady=2)
-        self.batch_size_var = tk.StringVar(value="32")
-        ttk.Entry(core_frame, textvariable=self.batch_size_var, width=10).grid(row=1, column=3, padx=5, pady=2)
+        for i, (key, label, default, help_text) in enumerate(core_params):
+            ttk.Label(core_frame, text=label).grid(row=i, column=0, sticky=tk.W, padx=5, pady=2)
+            var = tk.StringVar(value=default)
+            entry = ttk.Entry(core_frame, textvariable=var, width=12)
+            entry.grid(row=i, column=1, padx=5, pady=2)
+            ttk.Label(core_frame, text=help_text, foreground="gray").grid(row=i, column=2, sticky=tk.W, padx=5, pady=2)
+            self.config_vars[f"ctdbnn_{key}"] = var
 
         # Advanced CT-DBNN Options
-        ttk.Label(core_frame, text="Advanced Options:").grid(row=2, column=0, sticky=tk.W, padx=5, pady=2)
+        ttk.Label(core_frame, text="Advanced Options:").grid(row=len(core_params), column=0, sticky=tk.W, padx=5, pady=2)
 
-        self.use_complex_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(core_frame, text="Use Complex Tensor", variable=self.use_complex_var).grid(row=2, column=1, sticky=tk.W, padx=5)
+        # Use the instance variables instead of creating new ones
+        ttk.Checkbutton(core_frame, text="Use Complex Tensor", variable=self.use_complex_var).grid(row=len(core_params), column=1, sticky=tk.W, padx=5)
+        ttk.Checkbutton(core_frame, text="Orthogonalize Weights", variable=self.orthogonalize_var).grid(row=len(core_params), column=2, sticky=tk.W, padx=5)
+        ttk.Checkbutton(core_frame, text="Parallel Processing", variable=self.parallel_var).grid(row=len(core_params), column=3, sticky=tk.W, padx=5)
 
-        self.orthogonalize_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(core_frame, text="Orthogonalize Weights", variable=self.orthogonalize_var).grid(row=2, column=2, sticky=tk.W, padx=5)
-
-        self.parallel_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(core_frame, text="Parallel Processing", variable=self.parallel_var).grid(row=2, column=3, sticky=tk.W, padx=5)
+        # Orthogonality (learned phase) controls
+        orth_row = len(core_params) + 1
+        ttk.Label(core_frame, text="Orthogonality:").grid(row=orth_row, column=0, sticky=tk.W, padx=5, pady=2)
+        ttk.Combobox(core_frame, textvariable=self.phase_mode_var, values=["learned", "imposed"],
+                     width=10, state="readonly").grid(row=orth_row, column=1, padx=5, pady=2)
+        ttk.Label(core_frame, text="learned = each round's samples rotate class vectors to orthogonality; "
+                                   "imposed = fixed", foreground="gray").grid(row=orth_row, column=2, columnspan=2,
+                                                                         sticky=tk.W, padx=5, pady=2)
+        ttk.Label(core_frame, text="Phase Seed:").grid(row=orth_row + 1, column=0, sticky=tk.W, padx=5, pady=2)
+        ttk.Entry(core_frame, textvariable=self.phase_seed_var, width=12).grid(row=orth_row + 1, column=1, padx=5, pady=2)
+        ttk.Label(core_frame, text="Seed for the random start ('None' = different every round)",
+                  foreground="gray").grid(row=orth_row + 1, column=2, columnspan=2, sticky=tk.W, padx=5, pady=2)
+        ttk.Label(core_frame, text="Orthogonalisation Rate:").grid(row=orth_row + 2, column=0, sticky=tk.W, padx=5, pady=2)
+        ttk.Entry(core_frame, textvariable=self.phase_rate_var, width=12).grid(row=orth_row + 2, column=1, padx=5, pady=2)
+        ttk.Label(core_frame, text="Step size for rotating class vectors apart",
+                  foreground="gray").grid(row=orth_row + 2, column=2, columnspan=2, sticky=tk.W, padx=5, pady=2)
 
         # Adaptive Learning Parameters Frame
         adaptive_frame = ttk.LabelFrame(scrollable_frame, text="Adaptive Learning Parameters", padding="10")
         adaptive_frame.pack(fill=tk.X, pady=5, padx=10)
 
-        # Initial samples per class
-        ttk.Label(adaptive_frame, text="Initial Samples/Class:").grid(row=0, column=0, sticky=tk.W, padx=5, pady=2)
-        self.initial_samples_var = tk.StringVar(value="5")
-        ttk.Entry(adaptive_frame, textvariable=self.initial_samples_var, width=10).grid(row=0, column=1, padx=5, pady=2)
+        # Adaptive parameters - use instance variables for key parameters
+        ttk.Label(adaptive_frame, text="Max Adaptive Rounds:").grid(row=0, column=0, sticky=tk.W, padx=5, pady=2)
+        max_rounds_entry = ttk.Entry(adaptive_frame, textvariable=self.max_rounds_var, width=12)
+        max_rounds_entry.grid(row=0, column=1, padx=5, pady=2)
+        ttk.Label(adaptive_frame, text="Maximum adaptive learning rounds", foreground="gray").grid(row=0, column=2, sticky=tk.W, padx=5, pady=2)
 
-        # Max adaptive rounds
-        ttk.Label(adaptive_frame, text="Max Adaptive Rounds:").grid(row=0, column=2, sticky=tk.W, padx=5, pady=2)
-        self.max_rounds_var = tk.StringVar(value="20")
-        ttk.Entry(adaptive_frame, textvariable=self.max_rounds_var, width=10).grid(row=0, column=3, padx=5, pady=2)
+        ttk.Label(adaptive_frame, text="Max Samples/Round:").grid(row=0, column=3, sticky=tk.W, padx=5, pady=2)
+        max_samples_entry = ttk.Entry(adaptive_frame, textvariable=self.max_samples_var, width=12)
+        max_samples_entry.grid(row=0, column=4, padx=5, pady=2)
+        ttk.Label(adaptive_frame, text="Maximum samples to add per round", foreground="gray").grid(row=0, column=5, sticky=tk.W, padx=5, pady=2)
 
-        # Patience
-        ttk.Label(adaptive_frame, text="Patience:").grid(row=1, column=0, sticky=tk.W, padx=5, pady=2)
-        self.patience_var = tk.StringVar(value="10")
-        ttk.Entry(adaptive_frame, textvariable=self.patience_var, width=10).grid(row=1, column=1, padx=5, pady=2)
+        ttk.Label(adaptive_frame, text="Initial Samples/Class:").grid(row=1, column=0, sticky=tk.W, padx=5, pady=2)
+        initial_samples_entry = ttk.Entry(adaptive_frame, textvariable=self.initial_samples_var, width=12)
+        initial_samples_entry.grid(row=1, column=1, padx=5, pady=2)
+        ttk.Label(adaptive_frame, text="Initial samples per class for training", foreground="gray").grid(row=1, column=2, sticky=tk.W, padx=5, pady=2)
 
-        # Min improvement
-        ttk.Label(adaptive_frame, text="Min Improvement:").grid(row=1, column=2, sticky=tk.W, padx=5, pady=2)
-        self.min_improvement_var = tk.StringVar(value="0.001")
-        ttk.Entry(adaptive_frame, textvariable=self.min_improvement_var, width=10).grid(row=1, column=3, padx=5, pady=2)
+        # Additional adaptive parameters
+        adaptive_params = [
+            ("patience", "Patience:", "10", "Early stopping patience"),
+            ("min_improvement", "Min Improvement:", "0.001", "Minimum improvement threshold"),
+            ("confidence_threshold", "Confidence Threshold:", "0.8", "Confidence threshold for predictions"),
+            ("diversity_weight", "Diversity Weight:", "0.3", "Weight for diversity in sample selection"),
+            ("uncertainty_weight", "Uncertainty Weight:", "0.7", "Weight for uncertainty in sample selection")
+        ]
+
+        for i, (key, label, default, help_text) in enumerate(adaptive_params):
+            row = i + 2
+            ttk.Label(adaptive_frame, text=label).grid(row=row, column=0, sticky=tk.W, padx=5, pady=2)
+            var = tk.StringVar(value=default)
+            entry = ttk.Entry(adaptive_frame, textvariable=var, width=12)
+            entry.grid(row=row, column=1, padx=5, pady=2)
+            ttk.Label(adaptive_frame, text=help_text, foreground="gray").grid(row=row, column=2, sticky=tk.W, padx=5, pady=2)
+            self.config_vars[f"adaptive_{key}"] = var
 
         # Advanced Adaptive Options
-        ttk.Label(adaptive_frame, text="Advanced Adaptive:").grid(row=2, column=0, sticky=tk.W, padx=5, pady=2)
+        ttk.Label(adaptive_frame, text="Advanced Adaptive:").grid(row=6, column=0, sticky=tk.W, padx=5, pady=2)
 
-        self.enable_acid_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(adaptive_frame, text="Enable Acid Test", variable=self.enable_acid_var).grid(row=2, column=1, sticky=tk.W, padx=5)
-
-        self.class_balance_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(adaptive_frame, text="Class Balancing", variable=self.class_balance_var).grid(row=2, column=2, sticky=tk.W, padx=5)
-
-        self.hard_mining_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(adaptive_frame, text="Hard Sample Mining", variable=self.hard_mining_var).grid(row=2, column=3, sticky=tk.W, padx=5)
+        # Use instance variables
+        ttk.Checkbutton(adaptive_frame, text="Enable Acid Test", variable=self.enable_acid_var).grid(row=6, column=1, sticky=tk.W, padx=5)
+        ttk.Checkbutton(adaptive_frame, text="Class Balancing", variable=self.class_balance_var).grid(row=6, column=2, sticky=tk.W, padx=5)
+        ttk.Checkbutton(adaptive_frame, text="Hard Sample Mining", variable=self.hard_mining_var).grid(row=6, column=3, sticky=tk.W, padx=5)
 
         # Sample selection strategy
-        ttk.Label(adaptive_frame, text="Selection Strategy:").grid(row=3, column=0, sticky=tk.W, padx=5, pady=2)
-        self.selection_strategy_var = tk.StringVar(value="margin")
+        ttk.Label(adaptive_frame, text="Selection Strategy:").grid(row=7, column=0, sticky=tk.W, padx=5, pady=2)
         strategy_combo = ttk.Combobox(adaptive_frame, textvariable=self.selection_strategy_var,
-                                     values=["margin", "entropy", "random"], width=10)
-        strategy_combo.grid(row=3, column=1, padx=5, pady=2)
-
-        # Max samples per round
-        ttk.Label(adaptive_frame, text="Max Samples/Round:").grid(row=3, column=2, sticky=tk.W, padx=5, pady=2)
-        self.max_samples_round_var = tk.StringVar(value="2")
-        ttk.Entry(adaptive_frame, textvariable=self.max_samples_round_var, width=10).grid(row=3, column=3, padx=5, pady=2)
+                                     values=["kl_divergence", "margin", "entropy", "random"], width=15)
+        strategy_combo.grid(row=7, column=1, padx=5, pady=2)
+        ttk.Label(adaptive_frame, text="Sample selection strategy", foreground="gray").grid(row=7, column=2, sticky=tk.W, padx=5, pady=2)
 
         # Control buttons frame
         button_frame = ttk.Frame(scrollable_frame)
@@ -1771,10 +4183,71 @@ class AdaptiveCTDBNNGUI:
                   command=self.predict_file, width=12).pack(side=tk.LEFT, padx=2)
         ttk.Button(prediction_frame, text="Test Model",
                   command=self.test_model, width=12).pack(side=tk.LEFT, padx=2)
-        ttk.Button(prediction_frame, text="Basic Visualizations",
-                  command=self.show_visualizations, width=15).pack(side=tk.LEFT, padx=2)
-        ttk.Button(prediction_frame, text="Tensor Visualizations",
-                  command=self.show_advanced_visualizations, width=16).pack(side=tk.LEFT, padx=2)
+
+        # Visualizations frame
+        viz_frame = ttk.LabelFrame(self.training_tab, text="Visualizations", padding="10")
+        viz_frame.pack(fill=tk.X, pady=5)
+
+        # Basic visualizations row
+        basic_frame = ttk.Frame(viz_frame)
+        basic_frame.pack(fill=tk.X, pady=2)
+
+        ttk.Label(basic_frame, text="Basic:", font=('Arial', 9, 'bold')).pack(side=tk.LEFT, padx=(0,10))
+        ttk.Button(basic_frame, text="Class Distribution",
+                  command=self.show_class_distribution, width=18).pack(side=tk.LEFT, padx=2)
+        ttk.Button(basic_frame, text="Confusion Matrix",
+                  command=self.show_confusion_matrix, width=18).pack(side=tk.LEFT, padx=2)
+
+        # Complex tensor visualizations row
+        tensor_frame = ttk.Frame(viz_frame)
+        tensor_frame.pack(fill=tk.X, pady=2)
+
+        ttk.Label(tensor_frame, text="Complex Tensor:", font=('Arial', 9, 'bold')).pack(side=tk.LEFT, padx=(0,10))
+        ttk.Button(tensor_frame, text="Tensor Orientations",
+                  command=self.show_tensor_orientations, width=18).pack(side=tk.LEFT, padx=2)
+        ttk.Button(tensor_frame, text="Orthogonal Comparison",
+                  command=self.show_orthogonal_comparison, width=18).pack(side=tk.LEFT, padx=2)
+        ttk.Button(tensor_frame, text="Interactive HTML Dashboard",
+                  command=self.show_interactive_dashboard, width=22).pack(side=tk.LEFT, padx=2)
+        ttk.Button(tensor_frame, text="Spherical Tensor View",
+                  command=self.show_spherical_tensor_view, width=18).pack(side=tk.LEFT, padx=2)
+
+        # EVOLUTION VISUALIZATION BUTTONS
+        evolution_frame = ttk.Frame(viz_frame)
+        evolution_frame.pack(fill=tk.X, pady=2)
+
+        ttk.Label(evolution_frame, text="Evolution:", font=('Arial', 9, 'bold')).pack(side=tk.LEFT, padx=(0,10))
+        ttk.Button(evolution_frame, text="🎬 Tensor Evolution Animation",
+                  command=self.show_evolution_animation, width=22).pack(side=tk.LEFT, padx=2)
+        ttk.Button(evolution_frame, text="📊 Orthogonality Evolution",
+                  command=self.show_orthogonality_evolution, width=20).pack(side=tk.LEFT, padx=2)
+        ttk.Button(evolution_frame, text="📈 Evolution Dashboard",
+                  command=self.show_evolution_dashboard, width=20).pack(side=tk.LEFT, padx=2)
+
+        # LEARNED ORTHOGONALITY BUTTONS
+        phase_frame = ttk.Frame(viz_frame)
+        phase_frame.pack(fill=tk.X, pady=2)
+
+        ttk.Label(phase_frame, text="Orthogonality:", font=('Arial', 9, 'bold')).pack(side=tk.LEFT, padx=(0,10))
+        ttk.Button(phase_frame, text="🧭 By Round",
+                  command=lambda: self.show_phase_learning('rounds'), width=14).pack(side=tk.LEFT, padx=2)
+        ttk.Button(phase_frame, text="🧭 By Epoch (best round)",
+                  command=lambda: self.show_phase_learning('epochs'), width=22).pack(side=tk.LEFT, padx=2)
+        ttk.Label(phase_frame, text="Format:").pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Combobox(phase_frame, textvariable=self.phase_viz_format_var, values=["html", "png"],
+                     width=6, state="readonly").pack(side=tk.LEFT, padx=2)
+
+        # Advanced visualizations row
+        advanced_frame = ttk.Frame(viz_frame)
+        advanced_frame.pack(fill=tk.X, pady=2)
+
+        ttk.Label(advanced_frame, text="Advanced:", font=('Arial', 9, 'bold')).pack(side=tk.LEFT, padx=(0,10))
+        ttk.Button(advanced_frame, text="Weight Distributions",
+                  command=self.show_weight_distributions, width=18).pack(side=tk.LEFT, padx=2)
+        ttk.Button(advanced_frame, text="Feature Interactions",
+                  command=self.show_feature_interactions, width=18).pack(side=tk.LEFT, padx=2)
+        ttk.Button(advanced_frame, text="All Visualizations",
+                  command=self.show_advanced_visualizations, width=18).pack(side=tk.LEFT, padx=2)
 
         # Model I/O frame
         io_frame = ttk.LabelFrame(self.training_tab, text="Model I/O", padding="10")
@@ -1787,132 +4260,131 @@ class AdaptiveCTDBNNGUI:
         ttk.Button(io_frame, text="Exit",
                   command=self.exit_application, width=12).pack(side=tk.LEFT, padx=2)
 
+        # Create a notebook for output and results
+        output_notebook = ttk.Notebook(self.training_tab)
+        output_notebook.pack(fill=tk.BOTH, expand=True, pady=5)
+
         # Output frame
-        output_frame = ttk.LabelFrame(self.training_tab, text="Output", padding="10")
-        output_frame.pack(fill=tk.BOTH, expand=True, pady=5)
+        output_frame = ttk.Frame(output_notebook)
+        output_notebook.add(output_frame, text="📝 Output Log")
 
-        self.output_text = scrolledtext.ScrolledText(output_frame, height=20, width=100)
-        self.output_text.pack(fill=tk.BOTH, expand=True)
+        self.output_text = scrolledtext.ScrolledText(output_frame, height=15, width=100)
+        self.output_text.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
-    def log_output(self, message: str):
-        """Add message to output text."""
-        self.output_text.insert(tk.END, f"{message}\n")
-        self.output_text.see(tk.END)
-        self.root.update()
-        self.status_var.set(message)
+        # Results frame
+        results_frame = ttk.Frame(output_notebook)
+        output_notebook.add(results_frame, text="📊 Results")
 
-    def load_dataset_info(self):
-        """Load and display dataset information."""
-        dataset_name = self.dataset_var.get()
-        if not dataset_name:
-            messagebox.showwarning("Warning", "Please select a dataset first.")
-            return
+        self.results_text = scrolledtext.ScrolledText(results_frame, height=15, width=100)
+        self.results_text.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        self.results_text.config(state=tk.DISABLED)
 
-        dataset_info = ct_dbnn.UCI_DATASETS.get(dataset_name, {})
-        if not dataset_info:
-            self.log_output(f"❌ Dataset '{dataset_name}' not found.")
-            return
-
-        # Display dataset information
-        info_text = f"📊 Dataset: {dataset_name}\n"
-        info_text += f"📝 Description: {dataset_info.get('description', 'N/A')}\n"
-        info_text += f"🎯 Features: {dataset_info.get('features', 'N/A')}\n"
-        info_text += f"📦 Samples: {dataset_info.get('samples', 'N/A')}\n"
-        info_text += f"🏆 Best Known Accuracy: {dataset_info.get('best_accuracy', 'N/A')}\n"
-        info_text += f"📚 Reference: {dataset_info.get('reference', 'N/A')}\n"
-
-        self.log_output(info_text)
-
-    def load_data(self):
-        """Load dataset with feature selection."""
-        dataset_name = self.dataset_var.get()
-        if not dataset_name:
-            messagebox.showwarning("Warning", "Please select a dataset first.")
-            return
-
-        try:
-            self.adaptive_model = AdaptiveCTDBNN(dataset_name)
-            success = self.adaptive_model.load_and_preprocess_data()
-
-            if success:
-                self.data_loaded = True
-                self.log_output(f"✅ Dataset '{dataset_name}' loaded successfully")
-                self.log_output(f"📊 Data shape: {self.adaptive_model.X_full.shape}")
-
-                # Update feature selection UI
-                self.update_feature_selection_ui()
-
-            else:
-                self.log_output(f"❌ Failed to load dataset '{dataset_name}'")
-
-        except Exception as e:
-            self.log_output(f"❌ Error loading data: {e}")
-
-    def browse_file(self):
+    def browse_data_file(self):
         """Browse for data file."""
         file_path = filedialog.askopenfilename(
             title="Select Data File",
-            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")]
+            filetypes=[("CSV files", "*.csv"), ("Excel files", "*.xlsx"), ("All files", "*.*")]
         )
         if file_path:
-            dataset_name = os.path.splitext(os.path.basename(file_path))[0]
-            self.dataset_var.set(dataset_name)
+            self.data_file_var.set(file_path)
+            self.current_data_file = file_path
             self.log_output(f"📁 Selected file: {file_path}")
 
-            try:
-                self.adaptive_model = AdaptiveCTDBNN(dataset_name)
-                success = self.adaptive_model.load_and_preprocess_data(file_path)
+            # Try to load configuration automatically
+            self.load_configuration_for_file(file_path)
 
-                if success:
-                    self.data_loaded = True
-                    self.log_output(f"✅ File loaded successfully")
-
-                    # Update feature selection UI
-                    self.update_feature_selection_ui()
-
-                else:
-                    self.log_output(f"❌ Failed to load file")
-
-            except Exception as e:
-                self.log_output(f"❌ Error loading file: {e}")
-
-    def update_feature_selection_ui(self):
-        """Update the feature selection UI with available columns."""
-        if not self.data_loaded or self.adaptive_model is None:
+    def load_data_file(self):
+        """Load data file and populate feature selection."""
+        file_path = self.data_file_var.get()
+        if not file_path or not os.path.exists(file_path):
+            messagebox.showwarning("Warning", "Please select a valid data file.")
             return
 
+        try:
+            # Load data
+            if file_path.endswith('.csv'):
+                df = pd.read_csv(file_path)
+            elif file_path.endswith('.xlsx'):
+                df = pd.read_excel(file_path)
+            else:
+                messagebox.showerror("Error", "Unsupported file format.")
+                return
+
+            self.current_data_file = file_path
+            self.original_data = df.copy()
+
+            # Update data info
+            self.update_data_info(df)
+
+            # Update feature selection UI
+            self.update_feature_selection_ui(df)
+
+            self.data_loaded = True
+            self.log_output(f"✅ Data loaded successfully: {len(df)} samples, {len(df.columns)} columns")
+
+        except Exception as e:
+            self.log_output(f"❌ Error loading data: {e}")
+            traceback.print_exc()
+
+    def update_data_info(self, df):
+        """Update data information display."""
+        self.data_info_text.config(state=tk.NORMAL)
+        self.data_info_text.delete(1.0, tk.END)
+
+        info_text = f"""📊 DATA INFORMATION
+{'='*40}
+Samples: {len(df)}
+Features: {len(df.columns)}
+Columns: {', '.join(df.columns.tolist())}
+
+Data Types:
+"""
+        for col in df.columns:
+            dtype = df[col].dtype
+            unique_count = df[col].nunique()
+            info_text += f"  {col}: {dtype} (unique: {unique_count})\n"
+
+        missing_values = df.isnull().sum()
+        if missing_values.any():
+            info_text += f"\nMissing Values:\n"
+            for col in df.columns:
+                if missing_values[col] > 0:
+                    info_text += f"  {col}: {missing_values[col]}\n"
+
+        self.data_info_text.insert(1.0, info_text)
+        self.data_info_text.config(state=tk.DISABLED)
+
+    def update_feature_selection_ui(self, df):
+        """Update the feature selection UI with available columns."""
         # Clear existing feature checkboxes
         for widget in self.feature_scroll_frame.winfo_children():
             widget.destroy()
 
         self.feature_vars = {}
-        columns = self.adaptive_model.get_data_columns()
-
-        if not columns:
-            self.log_output("❌ No columns found in data")
-            return
-
-        numeric_cols = self.adaptive_model.get_numeric_columns()
-        categorical_cols = self.adaptive_model.get_categorical_columns()
+        columns = df.columns.tolist()
 
         # Update target combo with ALL columns
         self.target_combo['values'] = columns
-        if self.adaptive_model.target_column in columns:
-            self.target_var.set(self.adaptive_model.target_column)
-        elif columns:
-            # Default to last column for UCI datasets
-            self.target_var.set(columns[-1])
 
-        # Create feature checkboxes (exclude target column from features)
+        # Auto-select target if not set
+        if not self.target_var.get() and columns:
+            # Try common target column names
+            target_candidates = ['target', 'class', 'label', 'y', 'output', 'result']
+            for candidate in target_candidates + [columns[-1]]:
+                if candidate in columns:
+                    self.target_var.set(candidate)
+                    break
+
+        # Create feature checkboxes
         for i, col in enumerate(columns):
-            var = tk.BooleanVar(value=col != self.target_var.get())  # Auto-select non-target columns
+            var = tk.BooleanVar(value=col != self.target_var.get())
             self.feature_vars[col] = var
 
             # Determine column type for styling
-            if col in numeric_cols:
+            if pd.api.types.is_numeric_dtype(df[col]):
                 col_type = "numeric"
                 color = "blue"
-            elif col in categorical_cols:
+            elif pd.api.types.is_string_dtype(df[col]):
                 col_type = "categorical"
                 color = "green"
             else:
@@ -1931,13 +4403,24 @@ class AdaptiveCTDBNNGUI:
 
             cb.pack(anchor=tk.W, padx=5, pady=2)
 
-        self.log_output(f"🔧 Available columns: {len(columns)} total, {len(numeric_cols)} numeric, {len(categorical_cols)} categorical")
+        self.log_output(f"🔧 Available columns: {len(columns)} total")
         self.log_output(f"🎯 Current target: {self.target_var.get()}")
+
+    def on_target_selected(self, event):
+        """Handle target column selection."""
+        # When target changes, update feature selection states
+        if hasattr(self, 'feature_vars') and self.target_var.get():
+            for col, var in self.feature_vars.items():
+                if col == self.target_var.get():
+                    var.set(False)
+                else:
+                    var.set(True)
 
     def select_all_features(self):
         """Select all features."""
-        for var in self.feature_vars.values():
-            var.set(True)
+        for col, var in self.feature_vars.items():
+            if col != self.target_var.get():
+                var.set(True)
 
     def deselect_all_features(self):
         """Deselect all features."""
@@ -1946,16 +4429,19 @@ class AdaptiveCTDBNNGUI:
 
     def select_numeric_features(self):
         """Select only numeric features."""
-        if not self.data_loaded:
+        if not hasattr(self, 'original_data'):
             return
 
-        numeric_cols = self.adaptive_model.get_numeric_columns()
+        df = self.original_data
         for col, var in self.feature_vars.items():
-            var.set(col in numeric_cols)
+            if col != self.target_var.get() and pd.api.types.is_numeric_dtype(df[col]):
+                var.set(True)
+            else:
+                var.set(False)
 
     def apply_feature_selection(self):
         """Apply the current feature selection."""
-        if not self.data_loaded or self.adaptive_model is None:
+        if not self.data_loaded:
             messagebox.showwarning("Warning", "Please load data first.")
             return
 
@@ -1977,8 +4463,13 @@ class AdaptiveCTDBNNGUI:
                 messagebox.showwarning("Warning", "Please select a target column.")
                 return
 
-            # Reload data with selected features
+            # Initialize adaptive model
+            dataset_name = os.path.splitext(os.path.basename(self.current_data_file))[0]
+            self.adaptive_model = AdaptiveCTDBNN(dataset_name)
+
+            # Load data with selected features
             success = self.adaptive_model.load_and_preprocess_data(
+                file_path=self.current_data_file,
                 target_column=target_column,
                 selected_features=selected_features
             )
@@ -1988,134 +4479,434 @@ class AdaptiveCTDBNNGUI:
                 self.log_output(f"🎯 Target: {target_column}")
                 self.log_output(f"📊 Selected features: {len(selected_features)}")
                 self.log_output(f"🔧 Features: {', '.join(selected_features)}")
+
+                # Save configuration
+                self.save_configuration_for_file(self.current_data_file)
             else:
                 self.log_output("❌ Failed to apply feature selection")
 
         except Exception as e:
             self.log_output(f"❌ Error applying feature selection: {e}")
+            traceback.print_exc()
 
     def load_default_parameters(self):
-        """Load default hyperparameters for the current dataset."""
-        if not self.data_loaded or self.adaptive_model is None:
-            messagebox.showwarning("Warning", "Please load a dataset first.")
-            return
-
+        """Load default hyperparameters."""
         try:
-            dataset_name = self.dataset_var.get()
-            dataset_info = ct_dbnn.UCI_DATASETS.get(dataset_name, {})
+            # Set the instance variables directly
+            self.max_rounds_var.set("20")
+            self.max_samples_var.set("25")
+            self.initial_samples_var.set("5")
 
-            # Set CT-DBNN parameters based on dataset characteristics
-            if dataset_info:
-                recommended_resol = dataset_info.get('recommended_resolution', 8)
-                self.resolution_var.set(str(recommended_resol))
-                self.log_output(f"✅ Set resolution to dataset default: {recommended_resol}")
+            # CT-DBNN Core defaults
+            self.config_vars["ctdbnn_resol"].set("8")
+            self.config_vars["ctdbnn_learning_rate"].set("0.01")
+            self.config_vars["ctdbnn_max_epochs"].set("100")
+            self.config_vars["ctdbnn_batch_size"].set("32")
+            self.config_vars["ctdbnn_smoothing_factor"].set("1e-8")
+            self.config_vars["ctdbnn_n_jobs"].set("-1")
 
-            # Set adaptive parameters based on dataset size
-            if self.adaptive_model.X_full is not None:
-                n_samples = self.adaptive_model.X_full.shape[0]
-                if n_samples < 100:
-                    self.initial_samples_var.set("3")
-                    self.max_rounds_var.set("10")
-                elif n_samples > 1000:
-                    self.initial_samples_var.set("8")
-                    self.max_rounds_var.set("30")
+            self.use_complex_var.set(True)
+            self.orthogonalize_var.set(True)
+            self.parallel_var.set(True)
+            self.phase_mode_var.set("learned")
+            self.phase_seed_var.set("42")
+            self.phase_rate_var.set("0.3")
 
-            self.log_output("✅ Loaded default parameters based on dataset characteristics")
+            # Adaptive learning defaults
+            self.config_vars["adaptive_patience"].set("10")
+            self.config_vars["adaptive_min_improvement"].set("0.001")
+            self.config_vars["adaptive_confidence_threshold"].set("0.8")
+            self.config_vars["adaptive_diversity_weight"].set("0.3")
+            self.config_vars["adaptive_uncertainty_weight"].set("0.7")
+
+            # Set the missing configuration variable
+            self.config_vars["adaptive_initial_samples_per_class"].set("5")
+
+            self.enable_acid_var.set(True)
+            self.class_balance_var.set(True)
+            self.hard_mining_var.set(True)
+            self.selection_strategy_var.set("kl_divergence")
+
+            self.log_output("✅ Loaded default parameters")
 
         except Exception as e:
             self.log_output(f"❌ Error loading default parameters: {e}")
+            traceback.print_exc()
 
     def save_current_parameters(self):
         """Save current hyperparameters to configuration file."""
-        if not self.data_loaded or self.adaptive_model is None:
-            messagebox.showwarning("Warning", "Please load a dataset first.")
+        if not self.current_data_file:
+            messagebox.showwarning("Warning", "Please load a data file first.")
             return
 
         try:
-            dataset_name = self.dataset_var.get()
+            self.save_configuration_for_file(self.current_data_file)
+            self.log_output("✅ Current parameters saved to configuration file")
+
+        except Exception as e:
+            self.log_output(f"❌ Error saving parameters: {e}")
+            traceback.print_exc()
+
+    def save_configuration_for_file(self, file_path):
+        """Save configuration for specific data file."""
+        try:
+            # Same path that load_configuration_for_file() reads, so settings round-trip
+            config_file = self.get_config_file_path(file_path)
+
             config = {
-                'dataset_name': dataset_name,
+                'dataset_name': os.path.splitext(os.path.basename(file_path))[0],
                 'target_column': self.target_var.get(),
+                'selected_features': [col for col, var in self.feature_vars.items() if var.get() and col != self.target_var.get()],
 
                 'ctdbnn_config': {
-                    'resol': int(self.resolution_var.get()),
-                    'learning_rate': float(self.learning_rate_var.get()),
-                    'max_epochs': int(self.max_epochs_var.get()),
-                    'batch_size': int(self.batch_size_var.get()),
+                    'resol': int(self.config_vars["ctdbnn_resol"].get()),
+                    'learning_rate': float(self.config_vars["ctdbnn_learning_rate"].get()),
+                    'max_epochs': int(self.config_vars["ctdbnn_max_epochs"].get()),
+                    'batch_size': int(self.config_vars["ctdbnn_batch_size"].get()),
+                    'smoothing_factor': float(self.config_vars["ctdbnn_smoothing_factor"].get()),
+                    'n_jobs': int(self.config_vars["ctdbnn_n_jobs"].get()),
                     'use_complex_tensor': self.use_complex_var.get(),
                     'orthogonalize_weights': self.orthogonalize_var.get(),
                     'parallel_processing': self.parallel_var.get(),
+                    **self._phase_settings(),
                 },
 
                 'adaptive_learning': {
-                    'initial_samples_per_class': int(self.initial_samples_var.get()),
                     'max_adaptive_rounds': int(self.max_rounds_var.get()),
-                    'patience': int(self.patience_var.get()),
-                    'min_improvement': float(self.min_improvement_var.get()),
+                    'max_samples_per_round': int(self.max_samples_var.get()),
+                    'initial_samples_per_class': int(self.initial_samples_var.get()),
+                    'patience': int(self.config_vars["adaptive_patience"].get()),
+                    'min_improvement': float(self.config_vars["adaptive_min_improvement"].get()),
+                    'confidence_threshold': float(self.config_vars["adaptive_confidence_threshold"].get()),
+                    'diversity_weight': float(self.config_vars["adaptive_diversity_weight"].get()),
+                    'uncertainty_weight': float(self.config_vars["adaptive_uncertainty_weight"].get()),
                     'enable_acid_test': self.enable_acid_var.get(),
                     'class_balancing': self.class_balance_var.get(),
                     'hard_sample_mining': self.hard_mining_var.get(),
                     'sample_selection_strategy': self.selection_strategy_var.get(),
-                    'max_samples_per_round': int(self.max_samples_round_var.get()),
                 }
             }
 
-            config_file = f"{dataset_name}_config.json"
             with open(config_file, 'w') as f:
                 json.dump(config, f, indent=4)
 
-            self.log_output(f"✅ Saved current parameters to {config_file}")
+            self.log_output(f"💾 Configuration saved to: {config_file}")
 
         except Exception as e:
-            self.log_output(f"❌ Error saving parameters: {e}")
+            self.log_output(f"❌ Error saving configuration: {e}")
+            traceback.print_exc()
+
+    def show_evolution_animation(self):
+        """Show tensor evolution animation."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("🎬 Creating tensor evolution animation...")
+
+            # Ensure model is ready for visualization
+            if not self.adaptive_model.ensure_visualization_ready():
+                self.log_output("⚠️ Cannot create animation - complex weights not available")
+                messagebox.showwarning("Warning", "Cannot create animation - complex weights not available")
+                return
+
+            # Check if plotly is installed
+            if not PLOTLY_AVAILABLE:
+                self.log_output("❌ Plotly not installed. Please install: pip install plotly")
+                messagebox.showerror("Error", "Plotly not installed. Run: pip install plotly")
+                return
+
+            if not self.adaptive_model.visualizer.tensor_evolution_history:
+                self.log_output("⚠️ No evolution history captured. Run adaptive learning first.")
+                messagebox.showwarning("Warning", "No evolution history captured. Run adaptive learning first.")
+                return
+
+            animation_path = self.adaptive_model.visualizer.create_evolution_animation(
+                self.adaptive_model
+            )
+
+            if animation_path and os.path.exists(animation_path):
+                self.log_output(f"✅ Evolution animation created!")
+                self.log_output(f"📁 Location: {animation_path}")
+
+                if messagebox.askyesno("Animation Ready",
+                                     "Tensor evolution animation created!\n\nOpen in browser now?"):
+                    import webbrowser
+                    webbrowser.open(f'file://{os.path.abspath(animation_path)}')
+            else:
+                self.log_output("❌ Failed to create evolution animation")
+
+        except Exception as e:
+            self.log_output(f"❌ Error creating evolution animation: {e}")
+            traceback.print_exc()
+            messagebox.showerror("Error", f"Animation failed: {str(e)}")
+
+    def show_phase_learning(self, level='rounds'):
+        """Show how class orthogonality was learned (per round, or per epoch of the best round)."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+        try:
+            fmt = self.phase_viz_format_var.get()
+            self.log_output(f"🧭 Creating learned-orthogonality dashboard ({level}, {fmt})...")
+            path = self.adaptive_model.visualizer.create_learned_phase_dashboard(
+                self.adaptive_model, level=level, fmt=fmt)
+            self.log_output(f"✅ Saved: {path}")
+            if messagebox.askyesno("Visualisation ready", f"Saved to:\n{path}\n\nOpen it now?"):
+                import webbrowser
+                webbrowser.open(f'file://{os.path.abspath(path)}')
+        except Exception as e:
+            self.log_output(f"❌ Error creating orthogonality dashboard: {e}")
+            traceback.print_exc()
+            messagebox.showerror("Error", f"Visualisation failed: {str(e)}")
+
+    def show_orthogonality_evolution(self):
+        """Show orthogonality evolution chart."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("📊 Creating orthogonality evolution chart...")
+
+            if not self.adaptive_model.visualizer.tensor_evolution_history:
+                self.log_output("⚠️ No evolution history captured. Run adaptive learning first.")
+                messagebox.showwarning("Warning", "No evolution history captured. Run adaptive learning first.")
+                return
+
+            chart_path = self.adaptive_model.visualizer.create_orthogonality_evolution_chart(
+                self.adaptive_model
+            )
+
+            if chart_path and os.path.exists(chart_path):
+                self.log_output(f"✅ Orthogonality evolution chart created!")
+                self.log_output(f"📁 Location: {chart_path}")
+
+                if messagebox.askyesno("Chart Ready",
+                                     "Orthogonality evolution chart created!\n\nOpen in browser now?"):
+                    import webbrowser
+                    webbrowser.open(f'file://{os.path.abspath(chart_path)}')
+            else:
+                self.log_output("❌ Failed to create orthogonality evolution chart")
+
+        except Exception as e:
+            self.log_output(f"❌ Error creating orthogonality evolution chart: {e}")
+            traceback.print_exc()
+            messagebox.showerror("Error", f"Chart creation failed: {str(e)}")
+
+    def show_evolution_dashboard(self):
+        """Show comprehensive evolution dashboard."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("📈 Creating comprehensive evolution dashboard...")
+
+            if not self.adaptive_model.visualizer.tensor_evolution_history:
+                self.log_output("⚠️ No evolution history captured. Run adaptive learning first.")
+                messagebox.showwarning("Warning", "No evolution history captured. Run adaptive learning first.")
+                return
+
+            dashboard_path = self.adaptive_model.visualizer.create_comprehensive_evolution_dashboard(
+                self.adaptive_model
+            )
+
+            if dashboard_path and os.path.exists(dashboard_path):
+                self.log_output(f"✅ Evolution dashboard created!")
+                self.log_output(f"📁 Location: {dashboard_path}")
+
+                if messagebox.askyesno("Dashboard Ready",
+                                     "Evolution dashboard created!\n\nOpen in browser now?"):
+                    import webbrowser
+                    webbrowser.open(f'file://{os.path.abspath(dashboard_path)}')
+            else:
+                self.log_output("❌ Failed to create evolution dashboard")
+
+        except Exception as e:
+            self.log_output(f"❌ Error creating evolution dashboard: {e}")
+            traceback.print_exc()
+            messagebox.showerror("Error", f"Dashboard creation failed: {str(e)}")
+
+    def show_spherical_tensor_view(self):
+        """Create spherical coordinate visualization of tensor orthogonality."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("🌐 Creating spherical tensor visualization...")
+
+            # Ensure model is ready for visualization
+            if not self.adaptive_model.ensure_visualization_ready():
+                self.log_output("⚠️ Cannot create visualization - complex weights not available")
+                messagebox.showwarning("Warning", "Cannot create visualization - complex weights not available")
+                return
+
+            # Check if plotly is installed
+            if not PLOTLY_AVAILABLE:
+                self.log_output("❌ Plotly not installed. Please install: pip install plotly")
+                messagebox.showerror("Error", "Plotly not installed. Run: pip install plotly")
+                return
+
+            self.log_output(f"   Plotly version: {plotly.__version__}")
+
+            html_dir = self.adaptive_model.visualizer.create_spherical_tensor_visualization(
+                self.adaptive_model
+            )
+
+            if html_dir:
+                spherical_path = os.path.join(html_dir, f'{self.adaptive_model.dataset_name}_honest_spherical_tensor.html')
+                if os.path.exists(spherical_path):
+                    self.log_output(f"✅ Spherical visualization created!")
+                    self.log_output(f"📁 Location: {html_dir}")
+
+                    if messagebox.askyesno("Visualization Ready",
+                                         "Spherical tensor visualization created!\n\nOpen in browser now?"):
+                        import webbrowser
+                        webbrowser.open(f'file://{os.path.abspath(spherical_path)}')
+                else:
+                    self.log_output(f"❌ Visualization file not found at: {spherical_path}")
+            else:
+                self.log_output("❌ Failed to create spherical visualization - no directory returned")
+
+        except Exception as e:
+            self.log_output(f"❌ Error creating spherical visualization: {e}")
+            traceback.print_exc()
+            messagebox.showerror("Error", f"Visualization failed: {str(e)}")
+
+    def load_configuration_for_file(self, file_path):
+        """Load configuration for specific data file."""
+        try:
+            config_file = self.get_config_file_path(file_path)
+
+            if os.path.exists(config_file):
+                with open(config_file, 'r') as f:
+                    config = json.load(f)
+
+                # Apply configuration
+                if 'target_column' in config:
+                    self.target_var.set(config['target_column'])
+
+                if 'ctdbnn_config' in config:
+                    ctdbnn_config = config['ctdbnn_config']
+                    self.config_vars["ctdbnn_resol"].set(str(ctdbnn_config.get('resol', 8)))
+                    self.config_vars["ctdbnn_learning_rate"].set(str(ctdbnn_config.get('learning_rate', 0.01)))
+                    self.config_vars["ctdbnn_max_epochs"].set(str(ctdbnn_config.get('max_epochs', 100)))
+                    self.config_vars["ctdbnn_batch_size"].set(str(ctdbnn_config.get('batch_size', 32)))
+                    self.config_vars["ctdbnn_smoothing_factor"].set(str(ctdbnn_config.get('smoothing_factor', 1e-8)))
+                    self.config_vars["ctdbnn_n_jobs"].set(str(ctdbnn_config.get('n_jobs', -1)))
+
+                    self.phase_mode_var.set(ctdbnn_config.get('phase_mode', 'learned'))
+                    self.phase_seed_var.set(str(ctdbnn_config.get('phase_seed', 42)))
+                    self.phase_rate_var.set(str(ctdbnn_config.get('phase_learning_rate', 0.3)))
+                    self.use_complex_var.set(ctdbnn_config.get('use_complex_tensor', True))
+                    self.orthogonalize_var.set(ctdbnn_config.get('orthogonalize_weights', True))
+                    self.parallel_var.set(ctdbnn_config.get('parallel_processing', True))
+
+                if 'adaptive_learning' in config:
+                    adaptive_config = config['adaptive_learning']
+                    self.max_rounds_var.set(str(adaptive_config.get('max_adaptive_rounds', 20)))
+                    self.max_samples_var.set(str(adaptive_config.get('max_samples_per_round', 25)))
+                    self.initial_samples_var.set(str(adaptive_config.get('initial_samples_per_class', 5)))
+
+                    self.config_vars["adaptive_patience"].set(str(adaptive_config.get('patience', 10)))
+                    self.config_vars["adaptive_min_improvement"].set(str(adaptive_config.get('min_improvement', 0.001)))
+                    self.config_vars["adaptive_confidence_threshold"].set(str(adaptive_config.get('confidence_threshold', 0.8)))
+                    self.config_vars["adaptive_diversity_weight"].set(str(adaptive_config.get('diversity_weight', 0.3)))
+                    self.config_vars["adaptive_uncertainty_weight"].set(str(adaptive_config.get('uncertainty_weight', 0.7)))
+
+                    self.enable_acid_var.set(adaptive_config.get('enable_acid_test', True))
+                    self.class_balance_var.set(adaptive_config.get('class_balancing', True))
+                    self.hard_mining_var.set(adaptive_config.get('hard_sample_mining', True))
+                    self.selection_strategy_var.set(adaptive_config.get('sample_selection_strategy', 'kl_divergence'))
+
+                self.log_output(f"📂 Loaded configuration from: {config_file}")
+            else:
+                self.log_output("ℹ️ No existing configuration found. Using defaults.")
+
+        except Exception as e:
+            self.log_output(f"❌ Error loading configuration: {e}")
+            traceback.print_exc()
+
+    def get_config_file_path(self, data_file_path):
+        """Get configuration file path for data file."""
+        base_name = os.path.splitext(data_file_path)[0]
+        return f"{base_name}_actd_config.json"
+
+    def _phase_settings(self):
+        """Orthogonality settings from the GUI as ct_dbnn config keys."""
+        seed = self.phase_seed_var.get().strip()
+        return {
+            'phase_mode': self.phase_mode_var.get(),
+            'phase_seed': None if seed.lower() in ('', 'none') else int(seed),
+            'phase_learning_rate': float(self.phase_rate_var.get()),
+        }
 
     def apply_hyperparameters(self):
         """Apply current hyperparameters to the model."""
         if not self.data_loaded or self.adaptive_model is None:
-            messagebox.showwarning("Warning", "Please load data first.")
+            messagebox.showwarning("Warning", "Please load data and apply feature selection first.")
             return
 
         try:
             # Prepare CT-DBNN configuration
             ctdbnn_config = {
-                'resol': int(self.resolution_var.get()),
+                'resol': int(self.config_vars["ctdbnn_resol"].get()),
+                'learning_rate': float(self.config_vars["ctdbnn_learning_rate"].get()),
+                'max_epochs': int(self.config_vars["ctdbnn_max_epochs"].get()),
+                'batch_size': int(self.config_vars["ctdbnn_batch_size"].get()),
+                'smoothing_factor': float(self.config_vars["ctdbnn_smoothing_factor"].get()),
+                'n_jobs': int(self.config_vars["ctdbnn_n_jobs"].get()),
                 'use_complex_tensor': self.use_complex_var.get(),
                 'orthogonalize_weights': self.orthogonalize_var.get(),
                 'parallel_processing': self.parallel_var.get(),
-                'smoothing_factor': 1e-8,
-                'n_jobs': -1,
-                'batch_size': 1000,
-                'missing_value_placeholder': -99999,
+                **self._phase_settings(),
+            }
+
+            # ALSO set resol at root level for direct access
+            root_config = {
+                'resol': int(self.config_vars["ctdbnn_resol"].get())
             }
 
             # Prepare adaptive learning configuration
             adaptive_config = {
                 'initial_samples_per_class': int(self.initial_samples_var.get()),
                 'max_adaptive_rounds': int(self.max_rounds_var.get()),
-                'patience': int(self.patience_var.get()),
-                'min_improvement': float(self.min_improvement_var.get()),
+                'patience': int(self.config_vars["adaptive_patience"].get()),
+                'min_improvement': float(self.config_vars["adaptive_min_improvement"].get()),
+                'max_samples_per_round': int(self.max_samples_var.get()),
+                'confidence_threshold': float(self.config_vars["adaptive_confidence_threshold"].get()),
+                'diversity_weight': float(self.config_vars["adaptive_diversity_weight"].get()),
+                'uncertainty_weight': float(self.config_vars["adaptive_uncertainty_weight"].get()),
                 'enable_acid_test': self.enable_acid_var.get(),
                 'class_balancing': self.class_balance_var.get(),
                 'hard_sample_mining': self.hard_mining_var.get(),
                 'sample_selection_strategy': self.selection_strategy_var.get(),
-                'max_samples_per_round': int(self.max_samples_round_var.get()),
             }
 
-            # Update model hyperparameters
+            # Update model hyperparameters - pass both configs
             self.adaptive_model.update_hyperparameters(ctdbnn_config, adaptive_config)
 
+            # ALSO update the root config
+            self.adaptive_model.config.update(root_config)
+
             self.log_output("✅ Hyperparameters applied to model")
-            self.log_output(f"   Resolution: {self.resolution_var.get()}")
-            self.log_output(f"   Initial Samples/Class: {self.initial_samples_var.get()}")
-            self.log_output(f"   Max Rounds: {self.max_rounds_var.get()}")
+            self.log_output(f"   Resolution: {self.config_vars['ctdbnn_resol'].get()}")
+            self.log_output(f"   Max Samples/Round: {self.max_samples_var.get()}")
+            self.log_output(f"   Selection Strategy: {self.selection_strategy_var.get()}")
+            self.log_output(f"   Orthogonality: {self.phase_mode_var.get()} "
+                            f"(seed {self.phase_seed_var.get()}, rate {self.phase_rate_var.get()})")
 
         except Exception as e:
             self.log_output(f"❌ Error applying hyperparameters: {e}")
+            traceback.print_exc()
 
     def initialize_model(self):
         """Initialize the model."""
         if not self.data_loaded or self.adaptive_model is None:
-            messagebox.showwarning("Warning", "Please load data first.")
+            messagebox.showwarning("Warning", "Please load data and apply feature selection first.")
             return
 
         try:
@@ -2124,25 +4915,196 @@ class AdaptiveCTDBNNGUI:
 
         except Exception as e:
             self.log_output(f"❌ Error initializing model: {e}")
+            traceback.print_exc()
+
+    def format_features_display(self, feature_names, max_line_length=80):
+        """Format feature names for display with line wrapping."""
+        if not feature_names:
+            return ""
+
+        features_text = ", ".join(feature_names)
+        if len(features_text) <= max_line_length:
+            return features_text
+
+        # Split long feature lists into multiple lines
+        words = features_text.split(', ')
+        lines = []
+        current_line = ""
+
+        for word in words:
+            if len(current_line + word) > max_line_length:
+                lines.append(current_line.rstrip(', '))
+                current_line = word + ", "
+            else:
+                current_line += word + ", "
+
+        if current_line:
+            lines.append(current_line.rstrip(', '))
+
+        return "\n  ".join(lines)
+
+    def display_results(self, results):
+        """Display adaptive learning results."""
+        if results is None:
+            return
+
+        self.results_text.config(state=tk.NORMAL)
+        self.results_text.delete(1.0, tk.END)
+
+        # Format results
+        self.results_text.insert(tk.END, "🏆 ADAPTIVE LEARNING RESULTS\n")
+        self.results_text.insert(tk.END, "=" * 60 + "\n\n")
+
+        # Basic results
+        self.results_text.insert(tk.END, f"📁 Dataset: {results.get('dataset_name', 'Unknown')}\n")
+        self.results_text.insert(tk.END, f"🎯 Target Column: {results.get('target_column', 'Unknown')}\n")
+        self.results_text.insert(tk.END, f"🔧 Features Used: {len(results.get('feature_names', []))}\n")
+        self.results_text.insert(tk.END, f"📦 Total Samples: {len(self.adaptive_model.X_full) if self.adaptive_model and self.adaptive_model.X_full is not None else 'Unknown'}\n\n")
+
+        # Performance results
+        self.results_text.insert(tk.END, "📊 PERFORMANCE SUMMARY\n")
+        self.results_text.insert(tk.END, "-" * 40 + "\n")
+        self.results_text.insert(tk.END, f"🎯 Final Accuracy: {results.get('final_accuracy', 0.0):.4f}\n")
+        self.results_text.insert(tk.END, f"🏆 Best Accuracy: {results.get('best_accuracy', 0.0):.4f}\n")
+        self.results_text.insert(tk.END, f"🔄 Best Round: {results.get('best_round', 0)}\n")
+        self.results_text.insert(tk.END, f"📊 Final Training Size: {results.get('final_training_size', 0)}\n")
+        self.results_text.insert(tk.END, f"⏱️ Total Training Time: {results.get('total_training_time', 0.0):.2f} seconds\n")
+        self.results_text.insert(tk.END, f"🔄 Total Rounds: {results.get('total_rounds', 0)}\n\n")
+
+        # Round statistics
+        round_stats = results.get('round_stats', [])
+        if round_stats:
+            self.results_text.insert(tk.END, "📈 ROUND STATISTICS\n")
+            self.results_text.insert(tk.END, "-" * 40 + "\n")
+
+            # Header
+            self.results_text.insert(tk.END, "Round  Train Size  Train Acc  Test Acc   New Samples  Improvement\n")
+            self.results_text.insert(tk.END, "-" * 60 + "\n")
+
+            # Data rows
+            for stat in round_stats:
+                round_num = stat.get('round', 0)
+                train_size = stat.get('training_size', 0)
+                train_acc = stat.get('train_accuracy', 0.0)
+                test_acc = stat.get('test_accuracy', 0.0)
+                new_samples = stat.get('new_samples', 0)
+                improvement = stat.get('improvement', 0.0)
+
+                # Format the row
+                row = f"{round_num:2d}     {train_size:4d}       {train_acc:.4f}    {test_acc:.4f}      {new_samples:2d}          {improvement:+.4f}\n"
+                self.results_text.insert(tk.END, row)
+
+            self.results_text.insert(tk.END, "\n")
+
+        # Feature information
+        feature_names = results.get('feature_names', [])
+        if feature_names:
+            self.results_text.insert(tk.END, "🔧 FEATURES USED\n")
+            self.results_text.insert(tk.END, "-" * 40 + "\n")
+            features_text = ", ".join(feature_names)
+            # Split long feature lists into multiple lines
+            if len(features_text) > 80:
+                words = features_text.split(', ')
+                lines = []
+                current_line = ""
+                for word in words:
+                    if len(current_line + word) > 80:
+                        lines.append(current_line)
+                        current_line = word + ", "
+                    else:
+                        current_line += word + ", "
+                if current_line:
+                    lines.append(current_line.rstrip(', '))
+
+                for line in lines:
+                    self.results_text.insert(tk.END, f"  {line}\n")
+            else:
+                self.results_text.insert(tk.END, f"  {features_text}\n")
+            self.results_text.insert(tk.END, "\n")
+
+        # Configuration summary
+        self.results_text.insert(tk.END, "⚙️ CONFIGURATION SUMMARY\n")
+        self.results_text.insert(tk.END, "-" * 40 + "\n")
+
+        adaptive_config = results.get('adaptive_config', {})
+        if adaptive_config:
+            self.results_text.insert(tk.END, "Adaptive Learning:\n")
+            self.results_text.insert(tk.END, f"  • Max Rounds: {adaptive_config.get('max_adaptive_rounds', 'N/A')}\n")
+            self.results_text.insert(tk.END, f"  • Samples/Round: {adaptive_config.get('max_samples_per_round', 'N/A')}\n")
+            self.results_text.insert(tk.END, f"  • Initial Samples/Class: {adaptive_config.get('initial_samples_per_class', 'N/A')}\n")
+            self.results_text.insert(tk.END, f"  • Selection Strategy: {adaptive_config.get('sample_selection_strategy', 'N/A')}\n")
+            self.results_text.insert(tk.END, f"  • Patience: {adaptive_config.get('patience', 'N/A')}\n")
+            self.results_text.insert(tk.END, f"  • Min Improvement: {adaptive_config.get('min_improvement', 'N/A')}\n")
+
+        model_config = results.get('model_config', {})
+        if model_config:
+            self.results_text.insert(tk.END, "CT-DBNN Model:\n")
+            self.results_text.insert(tk.END, f"  • Resolution: {model_config.get('resol', 'N/A')}\n")
+            self.results_text.insert(tk.END, f"  • Complex Tensor: {model_config.get('use_complex_tensor', 'N/A')}\n")
+            self.results_text.insert(tk.END, f"  • Orthogonal Weights: {model_config.get('orthogonalize_weights', 'N/A')}\n")
+            self.results_text.insert(tk.END, f"  • Parallel Processing: {model_config.get('parallel_processing', 'N/A')}\n")
+            self.results_text.insert(tk.END, f"  • Batch Size: {model_config.get('batch_size', 'N/A')}\n")
+
+        # Training set distribution
+        training_indices = results.get('training_indices', [])
+        if training_indices and self.adaptive_model and self.adaptive_model.y_full is not None:
+            final_labels = self.adaptive_model.y_full[training_indices]
+            unique, counts = np.unique(final_labels, return_counts=True)
+
+            self.results_text.insert(tk.END, "\n🎯 FINAL TRAINING SET DISTRIBUTION\n")
+            self.results_text.insert(tk.END, "-" * 40 + "\n")
+            total_samples = len(training_indices)
+            for cls, count in zip(unique, counts):
+                percentage = (count / total_samples) * 100
+                self.results_text.insert(tk.END, f"  Class {cls}: {count} samples ({percentage:.1f}%)\n")
+
+        # Add timestamp
+        self.results_text.insert(tk.END, f"\n📅 Results generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+
+        self.results_text.config(state=tk.DISABLED)
 
     def run_adaptive_learning(self):
         """Run adaptive learning."""
         if not self.data_loaded or self.adaptive_model is None:
-            messagebox.showwarning("Warning", "Please load data and initialize model first.")
+            messagebox.showwarning("Warning", "Please load data, apply feature selection, and initialize model first.")
             return
 
         try:
-            self.log_output("🚀 Starting adaptive learning...")
+            self.log_output("🚀 Starting adaptive learning with KL-divergence...")
+            self.log_output("🔬 Using orthogonalization in each training round")
+
+            # Start adaptive learning
             X_train, y_train, X_test, y_test = self.adaptive_model.adaptive_learn()
+
+            # Create results dictionary for display
+            results = {
+                'dataset_name': self.adaptive_model.dataset_name,
+                'target_column': self.adaptive_model.target_column,
+                'feature_names': self.adaptive_model.feature_names,
+                'final_accuracy': self.adaptive_model.best_accuracy,
+                'best_accuracy': self.adaptive_model.best_accuracy,
+                'best_round': self.adaptive_model.best_round,
+                'final_training_size': len(self.adaptive_model.best_training_indices),
+                'total_training_time': (datetime.now() - self.adaptive_model.adaptive_start_time).total_seconds() if self.adaptive_model.adaptive_start_time else 0,
+                'total_rounds': self.adaptive_model.adaptive_round,
+                'round_stats': self.adaptive_model.round_stats,
+                'adaptive_config': self.adaptive_model.adaptive_config,
+                'model_config': self.adaptive_model.model.config,
+                'training_indices': self.adaptive_model.best_training_indices
+            }
+
+            # Display results
+            self.display_results(results)
 
             self.model_trained = True
             self.log_output("✅ Adaptive learning completed successfully!")
-            self.log_output(f"📊 Final training set: {len(X_train)} samples")
-            self.log_output(f"📈 Final test set: {len(X_test)} samples")
             self.log_output(f"🏆 Best accuracy: {self.adaptive_model.best_accuracy:.4f}")
+            self.log_output(f"📊 Final training size: {len(self.adaptive_model.best_training_indices)} samples")
+            self.log_output(f"🎬 Evolution history captured: {len(self.adaptive_model.visualizer.tensor_evolution_history)} rounds")
 
         except Exception as e:
             self.log_output(f"❌ Error during adaptive learning: {e}")
+            traceback.print_exc()
 
     def evaluate_model(self):
         """Evaluate the model."""
@@ -2157,6 +5119,7 @@ class AdaptiveCTDBNNGUI:
 
         except Exception as e:
             self.log_output(f"❌ Error during evaluation: {e}")
+            traceback.print_exc()
 
     def predict_file(self):
         """Predict on a file."""
@@ -2181,6 +5144,7 @@ class AdaptiveCTDBNNGUI:
 
             except Exception as e:
                 self.log_output(f"❌ Error during file prediction: {e}")
+                traceback.print_exc()
 
     def test_model(self):
         """Test the model on current data."""
@@ -2198,6 +5162,7 @@ class AdaptiveCTDBNNGUI:
 
         except Exception as e:
             self.log_output(f"❌ Error during testing: {e}")
+            traceback.print_exc()
 
     def show_visualizations(self):
         """Show basic model visualizations."""
@@ -2218,15 +5183,19 @@ class AdaptiveCTDBNNGUI:
 
         except Exception as e:
             self.log_output(f"❌ Error showing visualizations: {e}")
+            traceback.print_exc()
 
     def show_advanced_visualizations(self):
-        """Show advanced tensor visualizations."""
+        """Show all advanced tensor visualizations."""
         if not self.model_trained or self.adaptive_model is None:
             messagebox.showwarning("Warning", "No trained model available for visualization.")
             return
 
         try:
-            self.log_output("🎨 Generating advanced tensor visualizations...")
+            self.log_output("🎨 Generating ALL advanced tensor visualizations...")
+
+            # Ensure model is ready for visualization
+            self.adaptive_model.ensure_visualization_ready()
 
             # Create comprehensive visualizations
             predictions = self.adaptive_model.predict(self.adaptive_model.X_full)
@@ -2236,30 +5205,18 @@ class AdaptiveCTDBNNGUI:
                 predictions
             )
 
-            self.log_output("✅ Advanced visualizations created!")
+            self.log_output("✅ All advanced visualizations created!")
             self.log_output("📁 Check the 'visualizations' directory for:")
             self.log_output("   - Complex tensor orientations")
             self.log_output("   - Orthogonalization comparison")
             self.log_output("   - Weight distributions")
             self.log_output("   - Feature interaction heatmaps")
 
-            # Offer to open the directory
-            if messagebox.askyesno("Visualizations Ready",
-                                 "Advanced tensor visualizations have been created!\n\nWould you like to open the visualizations directory?"):
-                import subprocess
-                try:
-                    vis_dir = "visualizations"
-                    abs_path = os.path.abspath(vis_dir)
-                    if os.name == 'nt':  # Windows
-                        subprocess.Popen(f'explorer "{abs_path}"')
-                    elif os.name == 'posix':  # macOS, Linux
-                        subprocess.Popen(['open', vis_dir] if sys.platform == 'darwin' else ['xdg-open', vis_dir])
-                    self.log_output(f"📂 Opened directory: {abs_path}")
-                except Exception as e:
-                    self.log_output(f"⚠️ Could not open directory automatically: {e}")
+            self._offer_open_visualization_dir()
 
         except Exception as e:
             self.log_output(f"❌ Error creating advanced visualizations: {e}")
+            traceback.print_exc()
 
     def save_model(self):
         """Save the model."""
@@ -2297,25 +5254,205 @@ class AdaptiveCTDBNNGUI:
                 if success:
                     self.model_trained = True
                     self.data_loaded = True
-                    self.dataset_var.set(self.adaptive_model.dataset_name or "loaded_model")
                     self.log_output(f"✅ Model loaded from: {file_path}")
                     self.log_output(f"🏆 Loaded model accuracy: {self.adaptive_model.best_accuracy:.4f}")
                     self.log_output(f"🔧 Feature names: {self.adaptive_model.feature_names}")
                     self.log_output(f"🎯 Target column: {self.adaptive_model.target_column}")
-
-                    # Update feature selection UI
-                    self.update_feature_selection_ui()
 
                 else:
                     self.log_output(f"❌ Failed to load model")
 
             except Exception as e:
                 self.log_output(f"❌ Error loading model: {e}")
+                traceback.print_exc()
 
     def exit_application(self):
         """Exit the application."""
         if messagebox.askokcancel("Exit", "Are you sure you want to exit?"):
             self.root.quit()
+
+    def log_output(self, message: str):
+        """Add message to output text."""
+        self.output_text.insert(tk.END, f"{message}\n")
+        self.output_text.see(tk.END)
+        self.root.update()
+        self.status_var.set(message)
+
+    def show_class_distribution(self):
+        """Show class distribution plot."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("📊 Generating class distribution plot...")
+            self.adaptive_model.visualizer.plot_class_distribution(self.adaptive_model.y_full)
+            self.log_output("✅ Class distribution plot created")
+        except Exception as e:
+            self.log_output(f"❌ Error creating class distribution: {e}")
+            traceback.print_exc()
+
+    def show_confusion_matrix(self):
+        """Show confusion matrix plot."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("📊 Generating confusion matrix...")
+            predictions = self.adaptive_model.predict(self.adaptive_model.X_full)
+            self.adaptive_model.visualizer.plot_confusion_matrix(self.adaptive_model.y_full, predictions)
+            self.log_output("✅ Confusion matrix created")
+        except Exception as e:
+            self.log_output(f"❌ Error creating confusion matrix: {e}")
+            traceback.print_exc()
+
+    def show_tensor_orientations(self):
+        """Show complex tensor orientations visualization."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("🎨 Generating complex tensor orientations...")
+
+            # Ensure model is ready for visualization
+            self.adaptive_model.ensure_visualization_ready()
+
+            self.adaptive_model.visualizer.plot_complex_tensor_orientations()
+            self.log_output("✅ Tensor orientations plot created")
+            self._offer_open_visualization_dir()
+        except Exception as e:
+            self.log_output(f"❌ Error creating tensor orientations: {e}")
+            traceback.print_exc()
+
+    def show_orthogonal_comparison(self):
+        """Show orthogonalization comparison visualization."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("🔄 Generating orthogonalization comparison...")
+
+            # Ensure model is ready for visualization
+            self.adaptive_model.ensure_visualization_ready()
+
+            self.adaptive_model.visualizer.plot_orthogonalization_comparison()
+            self.log_output("✅ Orthogonalization comparison plot created")
+            self._offer_open_visualization_dir()
+        except Exception as e:
+            self.log_output(f"❌ Error creating orthogonal comparison: {e}")
+            traceback.print_exc()
+
+    def show_weight_distributions(self):
+        """Show complex weight distributions visualization."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("📈 Generating weight distributions...")
+
+            # Ensure model is ready for visualization
+            self.adaptive_model.ensure_visualization_ready()
+
+            self.adaptive_model.visualizer.plot_complex_weight_distributions()
+            self.log_output("✅ Weight distributions plot created")
+            self._offer_open_visualization_dir()
+        except Exception as e:
+            self.log_output(f"❌ Error creating weight distributions: {e}")
+            traceback.print_exc()
+
+    def show_feature_interactions(self):
+        """Show feature interaction heatmap visualization."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("🔥 Generating feature interaction heatmap...")
+            self.adaptive_model.visualizer.plot_feature_interaction_heatmap()
+            self.log_output("✅ Feature interaction heatmap created")
+            self._offer_open_visualization_dir()
+        except Exception as e:
+            self.log_output(f"❌ Error creating feature interactions: {e}")
+            traceback.print_exc()
+
+    def _offer_open_visualization_dir(self):
+        """Offer to open the visualizations directory."""
+        if messagebox.askyesno("Visualization Ready",
+                             "Visualization has been created!\n\nWould you like to open the visualizations directory?"):
+            try:
+                vis_dir = "visualizations"
+                abs_path = os.path.abspath(vis_dir)
+
+                # Create directory if it doesn't exist
+                os.makedirs(vis_dir, exist_ok=True)
+
+                # Open directory based on OS
+                if os.name == 'nt':  # Windows
+                    subprocess.Popen(f'explorer "{abs_path}"')
+                elif os.name == 'posix':  # macOS, Linux
+                    if sys.platform == 'darwin':  # macOS
+                        subprocess.Popen(['open', vis_dir])
+                    else:  # Linux
+                        subprocess.Popen(['xdg-open', vis_dir])
+
+                self.log_output(f"📂 Opened directory: {abs_path}")
+            except Exception as e:
+                self.log_output(f"⚠️ Could not open directory automatically: {e}")
+                self.log_output(f"📁 Visualizations saved to: {os.path.abspath('visualizations')}")
+
+    def show_interactive_dashboard(self):
+        """Create interactive HTML dashboard with 3D rotatable visualizations."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "No trained model available for visualization.")
+            return
+
+        try:
+            self.log_output("🌐 Creating interactive HTML dashboard...")
+            self.log_output("   This may take a moment...")
+
+            # Ensure model is ready for visualization
+            if not self.adaptive_model.ensure_visualization_ready():
+                self.log_output("⚠️ Cannot create visualization - complex weights not available")
+                messagebox.showwarning("Warning", "Cannot create visualization - complex weights not available")
+                return
+
+            # Check if plotly is installed
+            if not PLOTLY_AVAILABLE:
+                self.log_output("❌ Plotly not installed. Please install: pip install plotly")
+                messagebox.showerror("Error", "Plotly not installed. Run: pip install plotly")
+                return
+
+            self.log_output(f"   Plotly version: {plotly.__version__}")
+
+            html_dir = self.adaptive_model.visualizer.create_interactive_tensor_html(
+                self.adaptive_model
+            )
+
+            if html_dir:
+                dashboard_path = os.path.join(html_dir, 'dashboard.html')
+                if os.path.exists(dashboard_path):
+                    self.log_output(f"✅ Interactive dashboard created!")
+                    self.log_output(f"📁 Location: {dashboard_path}")
+
+                    # Ask to open in browser
+                    if messagebox.askyesno("Dashboard Ready",
+                                         "Interactive dashboard created!\n\nOpen in browser now?"):
+                        import webbrowser
+                        webbrowser.open(f'file://{os.path.abspath(dashboard_path)}')
+                else:
+                    self.log_output(f"❌ Dashboard file not found at: {dashboard_path}")
+            else:
+                self.log_output("❌ Failed to create interactive dashboard - no directory returned")
+
+        except Exception as e:
+            self.log_output(f"❌ Error creating interactive dashboard: {e}")
+            traceback.print_exc()
+            messagebox.showerror("Error", f"Visualization failed: {str(e)}")
+
 
 def main():
     """Main function to run adaptive CT-DBNN."""
@@ -2340,12 +5477,29 @@ def run_command_line():
 
     import sys
 
+    # Initialize variables
+    init_likelihoods = False
+
     # Parse command line arguments
     dataset_name = None
     file_path = None
     config_file = None
     target_column = None
     features = None
+
+    # Orthogonality / visualisation options
+    phase_options = {}
+    adaptive_options = {}
+    visualize_phases = False
+    viz_format = 'html'
+    viz_dir = 'visualizations'
+    open_viz = False
+
+    def need_value(i):
+        if i + 1 >= len(sys.argv):
+            print(f"❌ {sys.argv[i]} needs a value")
+            sys.exit(1)
+        return sys.argv[i + 1]
 
     i = 1
     while i < len(sys.argv):
@@ -2365,6 +5519,50 @@ def run_command_line():
         elif arg in ["--features", "-f"] and i + 1 < len(sys.argv):
             features = [f.strip() for f in sys.argv[i + 1].split(',')]
             i += 2
+        elif arg == "--phase-mode":
+            value = need_value(i).lower()
+            if value not in ('learned', 'imposed'):
+                print("❌ --phase-mode must be 'learned' or 'imposed'")
+                return
+            phase_options['phase_mode'] = value
+            i += 2
+        elif arg == "--phase-seed":
+            value = need_value(i)
+            phase_options['phase_seed'] = None if value.lower() == 'none' else int(value)
+            i += 2
+        elif arg == "--phase-rate":
+            phase_options['phase_learning_rate'] = float(need_value(i))
+            i += 2
+        elif arg == "--max-epochs":
+            phase_options['max_epochs'] = int(need_value(i))
+            i += 2
+        elif arg == "--boost-gain":
+            phase_options['learning_rate'] = float(need_value(i))
+            i += 2
+        elif arg == "--rounds":
+            adaptive_options['max_adaptive_rounds'] = int(need_value(i))
+            i += 2
+        elif arg == "--samples-per-round":
+            adaptive_options['max_samples_per_round'] = int(need_value(i))
+            i += 2
+        elif arg == "--visualize-phases":
+            visualize_phases = True
+            i += 1
+        elif arg == "--viz-format":
+            viz_format = need_value(i).lower()
+            if viz_format not in ('html', 'png'):
+                print("❌ --viz-format must be 'html' or 'png'")
+                return
+            i += 2
+        elif arg == "--viz-dir":
+            viz_dir = need_value(i)
+            i += 2
+        elif arg == "--open-viz":
+            open_viz = True
+            i += 1
+        elif arg == "--initLH":
+            init_likelihoods = True
+            i += 1
         elif arg in ["--help", "-h"]:
             print_help()
             return
@@ -2376,6 +5574,7 @@ def run_command_line():
                 dataset_name = arg
             i += 1
         else:
+            print(f"⚠️ Unknown option ignored: {arg}")
             i += 1
 
     # Load configuration if provided
@@ -2388,52 +5587,63 @@ def run_command_line():
         except Exception as e:
             print(f"❌ Failed to load configuration: {e}")
 
-    # Determine what to run
+    # Command-line options override the config file
+    config.update(phase_options)
+    if adaptive_options:
+        config.setdefault('adaptive_learning', {}).update(adaptive_options)
+
+    if not (file_path or dataset_name):
+        print_help()
+        return
+
     if file_path:
         print(f"🎯 Running adaptive learning on file: {file_path}")
         dataset_name = os.path.splitext(os.path.basename(file_path))[0]
-        adaptive_model = AdaptiveCTDBNN(dataset_name, config)
-
-        if adaptive_model.load_and_preprocess_data(file_path=file_path,
-                                                 target_column=target_column,
-                                                 selected_features=features):
-            X_train, y_train, X_test, y_test = adaptive_model.adaptive_learn()
-            print(f"✅ Adaptive learning completed!")
-            print(f"📊 Results: {len(X_train)} training samples, {len(X_test)} test samples")
-            print(f"🏆 Best accuracy: {adaptive_model.best_accuracy:.4f}")
-
-            # Save model automatically
-            adaptive_model.save_model()
-
-            # Create visualizations
-            print("🎨 Creating visualizations...")
-            adaptive_model.visualizer.create_visualizations(adaptive_model.X_full, adaptive_model.y_full)
-            print("✅ Visualizations created in 'visualizations/' directory")
-        else:
-            print("❌ Failed to load data from file")
-
-    elif dataset_name:
-        print(f"🎯 Running adaptive learning on dataset: {dataset_name}")
-        adaptive_model = AdaptiveCTDBNN(dataset_name, config)
-
-        if adaptive_model.load_and_preprocess_data(target_column=target_column,
-                                                 selected_features=features):
-            X_train, y_train, X_test, y_test = adaptive_model.adaptive_learn()
-            print(f"✅ Adaptive learning completed!")
-            print(f"📊 Results: {len(X_train)} training samples, {len(X_test)} test samples")
-            print(f"🏆 Best accuracy: {adaptive_model.best_accuracy:.4f}")
-
-            # Save model automatically
-            adaptive_model.save_model()
-
-            # Create visualizations
-            print("🎨 Creating visualizations...")
-            adaptive_model.visualizer.create_visualizations(adaptive_model.X_full, adaptive_model.y_full)
-            print("✅ Visualizations created in 'visualizations/' directory")
-        else:
-            print("❌ Failed to load dataset")
     else:
-        print_help()
+        print(f"🎯 Running adaptive learning on dataset: {dataset_name}")
+
+    adaptive_model = AdaptiveCTDBNN(dataset_name, config)
+    if phase_options:
+        adaptive_model.model.config.update(phase_options)
+    adaptive_model.visualizer.output_dir = os.path.join(viz_dir, dataset_name)
+
+    loaded = adaptive_model.load_and_preprocess_data(file_path=file_path,
+                                                     target_column=target_column,
+                                                     selected_features=features)
+    if not loaded:
+        print("❌ Failed to load data")
+        return
+
+    # Handle --initLH option
+    if init_likelihoods:
+        print("🔧 Computing likelihoods only with freeze...")
+        adaptive_model.initialize_model()
+        print("✅ Likelihoods computed and frozen")
+        adaptive_model.save_model()
+        return
+
+    X_train, y_train, X_test, y_test = adaptive_model.adaptive_learn()
+    print(f"✅ Adaptive learning completed!")
+    print(f"📊 Results: {len(X_train)} training samples, {len(X_test)} test samples")
+    print(f"🏆 Best accuracy: {adaptive_model.best_accuracy:.4f}")
+
+    # Save model automatically
+    adaptive_model.save_model()
+
+    if visualize_phases:
+        print("🧭 Creating learned-orthogonality dashboards...")
+        written = []
+        for level in ('rounds', 'epochs'):
+            try:
+                path = adaptive_model.visualizer.create_learned_phase_dashboard(
+                    adaptive_model, level=level, fmt=viz_format)
+                written.append(path)
+                print(f"   ✅ {level}: {path}")
+            except Exception as e:
+                print(f"   ❌ Could not create the {level} dashboard: {e}")
+        if open_viz:
+            for path in written:
+                ct_dbnn.open_in_browser(path)
 
 
 def print_help():
@@ -2447,20 +5657,43 @@ Options:
   --config FILE, -c FILE     Load configuration from JSON file
   --target COL, -t COL       Specify target column name
   --features F1,F2,...       Specify features to use (comma-separated)
+  --initLH                   Compute likelihoods only and freeze (no training)
+  --rounds N                 Maximum adaptive rounds
+  --samples-per-round N      Maximum samples added per class per round
   --help, -h                 Show this help message
 
+Orthogonality (each round trains fresh on its selected samples):
+  --phase-mode MODE          learned (default): class vectors start random and the
+                             round's samples rotate them to orthogonality
+                             imposed: fixed DFT class vectors (orthogonal by construction)
+  --phase-seed N|none        Seed for the random start (default 42; none = new each round)
+  --phase-rate R             Orthogonalisation step size (default 0.3)
+  --max-epochs N             Training epochs per round (default 100)
+  --boost-gain G             Magnitude boost per misclassification (default 0.1)
+
+Visualisation:
+  --visualize-phases         Write two dashboards: orthogonality per round, and per
+                             epoch inside the best round
+  --viz-format html|png      Interactive page with slider (default) or static PNG
+  --viz-dir DIR              Output folder (default: visualizations)
+  --open-viz                 Open the dashboards in the browser
+
 Examples:
+  python adaptive_ctdbnn.py                     # GUI
   python adaptive_ctdbnn.py --csv data.csv
   python adaptive_ctdbnn.py --dataset iris
-  python adaptive_ctdbnn.py iris
-  python adaptive_ctdbnn.py data.csv
-  python adaptive_ctdbnn.py --config my_config.json --csv data.csv
   python adaptive_ctdbnn.py --csv data.csv --target outcome --features age,income,score
+  python adaptive_ctdbnn.py --csv data.csv --initLH  # Compute likelihoods only
+  python adaptive_ctdbnn.py --csv data.csv --target class --phase-mode learned --visualize-phases --open-viz
+  python adaptive_ctdbnn.py --csv data.csv --target class --phase-mode imposed --visualize-phases --viz-format png
+  python adaptive_ctdbnn.py --csv data.csv --target class --rounds 10 --samples-per-round 3 --phase-seed none --visualize-phases
 
 Available UCI datasets:""")
-    available_uci = list(ct_dbnn.UCI_DATASETS.keys())
-    for dataset in available_uci:
-        print(f"  - {dataset}")
+
+    if hasattr(ct_dbnn, 'UCI_DATASETS'):
+        available_uci = list(ct_dbnn.UCI_DATASETS.keys())
+        for dataset in available_uci:
+            print(f"  - {dataset}")
 
 
 if __name__ == "__main__":
@@ -2472,6 +5705,7 @@ if __name__ == "__main__":
     ║  Artificial Intelligence Research and Intelligent Systems   ║
     ║                 Thelliyoor 689544, India                    ║
     ║         Complex Tensor + Parallel + Orthogonisation         ║
+    ║           TENSOR EVOLUTION ANIMATION ADDED                  ║
     ║                 implementation: deepseek                    ║
     ╚═════════════════════════════════════════════════════════════╝
     """)

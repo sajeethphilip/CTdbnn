@@ -3,9 +3,11 @@
 ENHANCED CT-DBNN MODULE - Complete Prediction System with Feature Selection
 BEAUTIFIED INTERFACE WITH COMPREHENSIVE PREDICTION CAPABILITIES
 NOW WITH INCREMENTAL LEARNING AND FREEZE MECHANISM
+PREDICTION AND TRAINING RUN IN COMPLEX SPACE; CLASS ORTHOGONALITY IS LEARNED (OR IMPOSED)
 """
 
 import numpy as np
+import math
 import time
 import os
 import sys
@@ -139,6 +141,7 @@ class EnhancedGUI:
         try:
             self.update_status(f"Loading {dataset_name} dataset...")
             self.log_message(f"📥 Loading UCI dataset: {dataset_name}")
+            self.current_dataset_name = dataset_name
 
             # Reset everything for fresh start
             self.reset_everything()
@@ -478,8 +481,16 @@ class EnhancedGUI:
                 'parallel_processing': self.param_vars['parallel_processing'].get().lower() == 'true',
                 'n_jobs': int(self.param_vars['n_jobs'].get()),
                 'batch_size': int(self.param_vars['batch_size'].get()),
-                'missing_value_placeholder': float(self.param_vars['missing_value_placeholder'].get())
+                'missing_value_placeholder': float(self.param_vars['missing_value_placeholder'].get()),
+                'phase_mode': self.param_vars['phase_mode'].get().strip().lower(),
+                'phase_seed': (None if self.param_vars['phase_seed'].get().strip().lower() in ('none', '')
+                               else int(self.param_vars['phase_seed'].get())),
+                'max_epochs': int(self.param_vars['max_epochs'].get()),
+                'learning_rate': float(self.param_vars['learning_rate'].get()),
+                'phase_learning_rate': float(self.param_vars['phase_learning_rate'].get()),
             }
+            if self.model_config['phase_mode'] not in ('learned', 'imposed'):
+                raise ValueError("Orthogonality must be 'learned' or 'imposed'")
             self.log_message("✅ Hyperparameters applied successfully")
         except Exception as e:
             messagebox.showerror("Error", f"Invalid parameter values: {str(e)}")
@@ -495,7 +506,12 @@ class EnhancedGUI:
             'parallel_processing': 'True',
             'n_jobs': '-1',
             'batch_size': '1000',
-            'missing_value_placeholder': '-99999'
+            'missing_value_placeholder': '-99999',
+            'phase_mode': 'learned',
+            'phase_seed': '42',
+            'max_epochs': '100',
+            'learning_rate': '0.1',
+            'phase_learning_rate': '0.3'
         }
 
         for key, value in defaults.items():
@@ -640,6 +656,30 @@ class EnhancedGUI:
         except Exception as e:
             messagebox.showerror("Error", f"Failed to show feature importance: {str(e)}")
             self.log_message(f"❌ Error showing feature importance: {str(e)}")
+
+    def show_phase_learning(self, fmt='html'):
+        """Visualise how the class vectors became orthogonal during the last training run."""
+        if not self.model or not self.model.is_trained:
+            messagebox.showwarning("Warning", "Please train a model first")
+            return
+        if not getattr(self.model, 'phase_history', None):
+            messagebox.showwarning("Warning", "No orthogonality history. Train with the complex tensor "
+                                              "and orthogonal weights enabled.")
+            return
+        try:
+            name = getattr(self, 'current_dataset_name', None) or self.model.model_metadata.get('data_name', 'model')
+            self.model.model_metadata['data_name'] = name
+            path = self.model.visualize_phase_learning(os.path.join('visualizations', str(name)), fmt=fmt)
+            h = self.model.training_history
+            self.log_message(f"🧭 Phase-learning visualisation: {path}")
+            self.log_message(f"   Orthogonality index {h.get('orthogonality_index', float('nan')):.4f}, "
+                             f"interference {h.get('interference_ratio', float('nan')):.4f} "
+                             f"({h.get('phase_mode', '?')})")
+            if messagebox.askyesno("Visualisation ready", f"Saved to:\n{path}\n\nOpen it now?"):
+                open_in_browser(path)
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to create phase visualisation: {str(e)}")
+            self.log_message(f"❌ Error creating phase visualisation: {str(e)}")
 
     def show_confusion_matrix(self):
         """Show confusion matrix"""
@@ -997,7 +1037,12 @@ class EnhancedGUI:
             ('parallel_processing', 'Parallel Processing', 'True', 'Enable parallel computation'),
             ('n_jobs', 'Number of Jobs', '-1', 'Number of parallel workers (-1 for all)'),
             ('batch_size', 'Batch Size', '1000', 'Batch size for processing'),
-            ('missing_value_placeholder', 'Missing Value', '-99999', 'Placeholder for missing values')
+            ('missing_value_placeholder', 'Missing Value', '-99999', 'Placeholder for missing values'),
+            ('phase_mode', 'Orthogonality', 'learned', "learned = training samples rotate classes to orthogonality; imposed = fixed"),
+            ('phase_seed', 'Phase Seed', '42', 'Seed for the random initial class vectors (None = random)'),
+            ('max_epochs', 'Max Epochs', '100', 'Training epochs per train() call'),
+            ('learning_rate', 'Boost Gain', '0.1', 'Magnitude boost per misclassification'),
+            ('phase_learning_rate', 'Orthogonalisation Rate', '0.3', 'Step size for rotating class vectors apart')
         ]
 
         for i, (key, label, default, help_text) in enumerate(parameters):
@@ -1156,7 +1201,11 @@ class EnhancedGUI:
         ttk.Button(control_frame, text="Show Confusion Matrix",
                   command=self.show_confusion_matrix).pack(side='left', padx=(0, 10))
         ttk.Button(control_frame, text="Export Results",
-                  command=self.export_results).pack(side='left')
+                  command=self.export_results).pack(side='left', padx=(0, 10))
+        ttk.Button(control_frame, text="🧭 Phase Learning (interactive)",
+                  command=lambda: self.show_phase_learning('html')).pack(side='left', padx=(0, 10))
+        ttk.Button(control_frame, text="🧭 Phase Learning (PNG)",
+                  command=lambda: self.show_phase_learning('png')).pack(side='left')
 
         # Results display
         results_frame = ttk.LabelFrame(main_frame, text="Model Results", padding=10)
@@ -1356,6 +1405,7 @@ Top 5 Predictions (by confidence):
             data.name = os.path.basename(filepath).replace('.csv', '')
 
             self.current_dataset = data
+            self.current_dataset_name = data.name
 
             # Update data preview
             self.update_data_preview(df.values, None)
@@ -1922,6 +1972,168 @@ class DataPreprocessor:
         self.__dict__.update(state)
 
 
+
+# ============================================================================
+# Complex orthogonal class representations
+#
+# At every feature pair (i, l) each class k owns a unit vector u_ilk in C^K.
+# The weight of a cell (i, b_i, l, b_l) for class k is |W| * u_ilk.
+# Two classes interfere through their overlap  <u_j, u_k> = sum_n conj(u_j[n]) u_k[n].
+#
+#   score_j(x) = sum_cells sum_k  e_k * Re<u_j, u_k>,   e_k = log P(k|cell) + log|W_k|
+#
+# When the K vectors at every pair are orthonormal, Re<u_j,u_k> = delta_jk and
+# score_j = sum_cells e_j, i.e. P(j|x) is the normalised PRODUCT of the pairwise
+# probabilities. Any remaining overlap appears as cross-class interference.
+#
+# 'imposed' mode sets u_ilk to the DFT rows exp(i n theta_k)/sqrt(K) (orthogonal by
+# construction). 'learned' mode starts from random unit vectors and the training
+# samples rotate them apart. The overlap energy sum |<u_j,u_k>|^2 on unit vectors
+# has no spurious local minima (Benedetto & Fickus 2003), so it reaches orthogonality.
+# ============================================================================
+
+def overlap_table(class_vectors, K):
+    """Complex Gram tensor C[i, l, j, k] = <u_ilj, u_ilk> for classes j,k (0-based)."""
+    V = class_vectors[:, :, 1:K + 1, :]
+    return np.einsum('ilja,ilka->iljk', np.conj(V), V)
+
+
+@jit(nopython=True, parallel=True, nogil=True)
+def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
+                          n_features, K, missing_value):
+    """
+    Class probabilities in the complex orthogonal representation.
+    Gtab[i, l, j, k] = Re<u_ilj, u_ilk>.
+    Returns probabilities and per-sample |direct| and |cross-talk| totals.
+    """
+    n_samples = features_norm.shape[0]
+    probabilities = np.zeros((n_samples, K))
+    direct = np.zeros(n_samples)
+    cross = np.zeros(n_samples)
+
+    for s in prange(n_samples):
+        scores = np.zeros(K)
+        e = np.zeros(K)
+        d_acc = 0.0
+        c_acc = 0.0
+        for i in range(n_features):
+            if features_norm[s, i] == missing_value:
+                continue
+            fi = i + 1
+            bi = bins[s, i] + 1
+            for l in range(n_features):
+                if features_norm[s, l] == missing_value:
+                    continue
+                fl = l + 1
+                bl = bins[s, l] + 1
+                total = global_anti_net[fi, bi, fl, bl, 0]
+                for k in range(K):
+                    if total > 0:
+                        lik = global_anti_net[fi, bi, fl, bl, k + 1] / total
+                    else:
+                        lik = 1.0 / K
+                    m = mag[fi, bi, fl, bl, k + 1]
+                    if lik > 0.0 and m > 0.0:
+                        e[k] = math.log(lik) + math.log(m)
+                    else:
+                        e[k] = 0.0
+                for j in range(K):
+                    for k in range(K):
+                        contrib = e[k] * Gtab[fi, fl, j, k]
+                        scores[j] += contrib
+                        if k == j:
+                            d_acc += abs(contrib)
+                        else:
+                            c_acc += abs(contrib)
+        mx = scores[0]
+        for j in range(1, K):
+            if scores[j] > mx:
+                mx = scores[j]
+        tot = 0.0
+        for j in range(K):
+            v = math.exp(scores[j] - mx)
+            probabilities[s, j] = v
+            tot += v
+        for j in range(K):
+            probabilities[s, j] /= tot
+        direct[s] = d_acc
+        cross[s] = c_acc
+    return probabilities, direct, cross
+
+
+@jit(nopython=True, nogil=True)
+def _boost_and_orthogonalise_numba(mag, class_vectors, features_norm, bins, true_k, probs,
+                                   n_features, K, missing_value, gain, phase_rate,
+                                   learn_phase, min_w):
+    """
+    One epoch over THIS round's training samples (sequential: cells are shared).
+      * Magnitude (DBNN difference boosting), misclassified samples only:
+            |W_t| += gain * (1 - P_t / P_q)            at each active cell
+      * Orientation (learned orthogonalisation), every sample, weight
+            w = max(1 - P_t, min_w), at each active feature pair, for k != t:
+            a = <u_t, u_k>;  u_t -= rate*w*conj(a)*u_k;  u_k -= rate*w*a*u_t;  renormalise
+        (a gradient step on |<u_t, u_k>|^2 that keeps both vectors on the unit sphere)
+    """
+    n_samples = features_norm.shape[0]
+    n_boost = 0
+    ut = np.zeros(K, dtype=np.complex128)
+    uk = np.zeros(K, dtype=np.complex128)
+    for s in range(n_samples):
+        t = true_k[s]
+        if t < 1:
+            continue
+        q = 1
+        pq = probs[s, 0]
+        for k in range(2, K + 1):
+            if probs[s, k - 1] > pq:
+                pq = probs[s, k - 1]
+                q = k
+        pt = probs[s, t - 1]
+        misclassified = q != t
+        delta = 0.0
+        if misclassified:
+            delta = gain * (1.0 - pt / pq) if pq > 0 else gain
+            n_boost += 1
+        w = 1.0 - pt
+        if w < min_w:
+            w = min_w
+        step = phase_rate * w
+
+        for i in range(n_features):
+            if features_norm[s, i] == missing_value:
+                continue
+            fi = i + 1
+            bi = bins[s, i] + 1
+            for l in range(n_features):
+                if features_norm[s, l] == missing_value:
+                    continue
+                fl = l + 1
+                bl = bins[s, l] + 1
+                if misclassified:
+                    mag[fi, bi, fl, bl, t] += delta
+                if not learn_phase:
+                    continue
+                for k in range(1, K + 1):
+                    if k == t:
+                        continue
+                    a = 0j
+                    for n in range(K):
+                        a += class_vectors[fi, fl, t, n].conjugate() * class_vectors[fi, fl, k, n]
+                    nt = 0.0
+                    nk = 0.0
+                    for n in range(K):
+                        ut[n] = class_vectors[fi, fl, t, n] - step * a.conjugate() * class_vectors[fi, fl, k, n]
+                        uk[n] = class_vectors[fi, fl, k, n] - step * a * class_vectors[fi, fl, t, n]
+                        nt += ut[n].real * ut[n].real + ut[n].imag * ut[n].imag
+                        nk += uk[n].real * uk[n].real + uk[n].imag * uk[n].imag
+                    nt = math.sqrt(nt)
+                    nk = math.sqrt(nk)
+                    for n in range(K):
+                        class_vectors[fi, fl, t, n] = ut[n] / nt
+                        class_vectors[fi, fl, k, n] = uk[n] / nk
+    return n_boost
+
+
 class ParallelCTDBNN:
     """
     Optimized CT-DBNN with CONSISTENT label handling across all operations
@@ -1943,6 +2155,18 @@ class ParallelCTDBNN:
             'chunk_size': 1000,
             'freeze_likelihoods': True,  # NEW: Default freeze state
             'freeze_weights': False,      # NEW: Default weights un-freeze state
+            # Complex-space (orthogonal basis) prediction and training
+            'complex_prediction': True,   # predict through the complex orthogonal path
+            'phase_mode': 'learned',      # 'learned': class vectors start random and are rotated
+                                          #            to orthogonality by the round's samples
+                                          # 'imposed': DFT class vectors, orthogonal by construction
+            'phase_seed': 42,             # seed for the random initial vectors (None = new each call)
+            'phase_learning_rate': 0.3,   # step size of the orthogonalisation
+            'phase_min_weight': 0.1,      # floor on a sample's phase push (confident samples still push)
+            'max_epochs': 100,            # training epochs per train() call
+            'learning_rate': 0.1,         # magnitude boost gain per misclassification
+            'boost_patience': 15,         # stop after this many epochs without improvement
+            'orthogonality_tol': 1e-3,    # stop early once interference falls below this
         }
         if config:
             self.config.update(config)
@@ -1982,6 +2206,9 @@ class ParallelCTDBNN:
         # Weight structures
         self.anti_wts = None
         self.complex_weights = None
+        self.class_vectors = None    # class unit vectors per feature pair (n+2, n+2, K+2, K)
+        self.phase_history = []      # per-epoch orthogonality snapshots of the last train()
+        self.phase_final = None      # snapshot of the kept (best-epoch) state
 
         # State
         self.innodes = 0
@@ -2022,6 +2249,301 @@ class ParallelCTDBNN:
         self.selected_features = None
         self.target_column_name = None
 
+    def _enforce_prediction_freeze(self):
+        """
+        Enforce freeze during prediction/testing to ensure consistent results.
+        Sets both likelihoods and weights to frozen state for prediction.
+        """
+        if not self.config.get('freeze_likelihoods', True):
+            print("🔒 Auto-freezing likelihoods for prediction...")
+            self.config['freeze_likelihoods'] = True
+
+        if not self.config.get('freeze_weights', True):
+            print("🔒 Auto-freezing weights for prediction...")
+            self.config['freeze_weights'] = True
+
+        # Clear any cached predictions to ensure fresh computation
+        self._clear_prediction_cache()
+
+    def _clear_prediction_cache(self):
+        """Clear any cached prediction data to ensure fresh computations."""
+        cache_attrs = ['_cached_predictions', '_last_prediction', '_prediction_cache']
+        for attr in cache_attrs:
+            if hasattr(self, attr):
+                delattr(self, attr)
+
+    def reset_state(self):
+        """
+        Reset model's internal state while preserving learned parameters.
+        Clears caches and temporary state but keeps trained weights and likelihoods.
+        """
+        print("🔄 Resetting model internal state...")
+
+        # Clear prediction cache
+        self._clear_prediction_cache()
+
+        # Reset any temporary computation buffers if they exist
+        temp_attrs = ['_temp_bins', '_temp_probs', '_last_computation']
+        for attr in temp_attrs:
+            if hasattr(self, attr):
+                delattr(self, attr)
+
+        # Force garbage collection of temporary data
+        import gc
+        gc.collect()
+
+        print("✅ Model internal state reset")
+
+    def compute_likelihoods_only(self, features, targets, feature_names=None):
+        """
+        Compute likelihoods only without training - for initialization.
+        This sets up the model architecture and computes global likelihoods
+        but does not perform weight training.
+
+        Args:
+            features: Input features
+            targets: Target labels
+            feature_names: Names of features (optional)
+
+        Returns:
+            Normalized features
+        """
+        print("🔧 Computing likelihoods only (no training)...")
+        start_time = time.time()
+
+        # Store original freeze state
+        original_freeze_lh, original_freeze_wt = self.get_freeze_state()
+
+        # Temporarily unfreeze for likelihood computation
+        self.set_freeze_state(freeze_likelihoods=False, freeze_weights=True)
+
+        try:
+            # Compute global likelihoods (this will initialize all structures)
+            result = self.compute_global_likelihoods(features, targets, feature_names, incremental=False)
+
+            # After computation, freeze likelihoods by default
+            self.set_freeze_state(freeze_likelihoods=True, freeze_weights=original_freeze_wt)
+
+            computation_time = time.time() - start_time
+            print(f"✅ Likelihoods computed in {computation_time:.2f}s")
+            print(f"📊 Total training samples: {self.training_history['total_training_samples']}")
+            print(f"🔒 Likelihoods frozen: {self.config['freeze_likelihoods']}")
+
+            return result
+
+        except Exception as e:
+            # Restore original freeze state on error
+            self.set_freeze_state(freeze_likelihoods=original_freeze_lh,
+                                 freeze_weights=original_freeze_wt)
+            raise e
+
+    def test_weight_effectiveness(self, X_train, y_train, num_tests=2):
+        """
+        Test if weights actually affect predictions by making multiple predictions
+        with the same input to check consistency and weight influence.
+
+        Args:
+            X_train: Training features
+            y_train: Training labels
+            num_tests: Number of test iterations
+        """
+        print(f"\n🔬 Testing Weight Effectiveness:")
+
+        if not self.is_trained:
+            print("  ⚠️ Model not trained yet, skipping weight effectiveness test")
+            return
+
+        # Save original freeze state
+        original_lh_freeze, original_wt_freeze = self.get_freeze_state()
+
+        try:
+            # Ensure model is frozen for consistent testing
+            self.set_freeze_state(freeze_likelihoods=True, freeze_weights=True)
+
+            # Test 1: Check prediction consistency
+            print(f"  Test 1: Prediction Consistency")
+            predictions_list = []
+
+            test_samples = X_train[:min(5, len(X_train))]
+
+            for i in range(num_tests):
+                # Make predictions on test samples
+                preds = self.predict(test_samples)
+                predictions_list.append(preds)
+
+                if i > 0:
+                    is_consistent = np.array_equal(predictions_list[i], predictions_list[i-1])
+                    print(f"    Iteration {i}: Consistent with previous? {is_consistent}")
+
+            # Test 2: Check weight norms and statistics
+            if hasattr(self, 'complex_weights') and self.complex_weights is not None:
+                print(f"  Test 2: Weight Statistics")
+                weights = self.complex_weights
+
+                # Calculate overall weight statistics
+                total_norm = np.linalg.norm(weights)
+                mean_abs = np.mean(np.abs(weights))
+                std_abs = np.std(np.abs(weights))
+                print(f"    Overall: norm={total_norm:.6f}, mean={mean_abs:.6f}, std={std_abs:.6f}")
+
+                # Calculate weight norms by class
+                for k in range(1, min(6, self.outnodes + 1)):
+                    if k < weights.shape[4]:
+                        class_weights = weights[..., k]
+                        if np.any(class_weights != 0):
+                            norm = np.linalg.norm(class_weights)
+                            mean = np.mean(np.abs(class_weights))
+                            std = np.std(np.abs(class_weights))
+                            print(f"    Class {k}: norm={norm:.6f}, mean={mean:.6f}, std={std:.6f}")
+
+            # Test 3: Verify weights are being used in prediction
+            print(f"  Test 3: Weight Influence Check")
+
+            # Get predictions with current weights
+            test_samples = X_train[:min(3, len(X_train))]
+            preds_with_current = self.predict(test_samples)
+
+            # Get probabilities if available
+            if hasattr(self, 'predict_proba'):
+                probs = self.predict_proba(test_samples)
+                max_probs = np.max(probs, axis=1)
+                print(f"    Sample predictions: {preds_with_current}")
+                print(f"    Confidence scores: {max_probs}")
+
+            # Test 4: Check if weights are different from initial uniform weights
+            if hasattr(self, 'anti_wts') and self.anti_wts is not None:
+                uniform_weights = np.ones_like(self.anti_wts)
+                weight_diff = np.linalg.norm(self.anti_wts - uniform_weights)
+                print(f"  Test 4: Weight Evolution")
+                print(f"    Deviation from uniform: {weight_diff:.6f}")
+
+                if weight_diff < 1e-6:
+                    print(f"    ⚠️  WARNING: Weights appear to still be uniform!")
+                else:
+                    print(f"    ✅ Weights have been updated from uniform")
+
+            print(f"  ✅ Weight effectiveness test completed")
+
+        except Exception as e:
+            print(f"  ⚠️ Error in weight effectiveness test: {e}")
+            import traceback
+            print(f"  {traceback.format_exc()}")
+
+        finally:
+            # Restore original freeze state
+            self.set_freeze_state(freeze_likelihoods=original_lh_freeze,
+                                 freeze_weights=original_wt_freeze)
+
+    def _debug_probability_calculation(self, X_train, sample_indices=None):
+        """
+        Debug probability calculation for specific samples to verify
+        that the model is using current weights correctly.
+
+        Args:
+            X_train: Training features
+            sample_indices: Indices of samples to debug (default: first few)
+        """
+        print(f"\n🔍 Debugging Probability Calculation:")
+
+        if not self.is_trained:
+            print("  ⚠️ Model not trained yet, skipping probability debug")
+            return
+
+        if sample_indices is None:
+            sample_indices = range(min(3, len(X_train)))
+
+        # Save original freeze state
+        original_lh_freeze, original_wt_freeze = self.get_freeze_state()
+
+        try:
+            # Ensure model is frozen for consistent debugging
+            self.set_freeze_state(freeze_likelihoods=True, freeze_weights=True)
+
+            # Preprocess features
+            features_processed = self.preprocessor.transform_features(X_train)
+            features_norm = self._normalize_features(features_processed)
+
+            for idx in sample_indices:
+                print(f"\n  Sample {idx}:")
+
+                if idx >= len(features_norm):
+                    print(f"    Index {idx} out of range, skipping")
+                    continue
+
+                # Get bins for this sample
+                sample_data = features_norm[idx:idx+1]
+                bins = self._find_closest_bins_batch(sample_data)[0]
+
+                print(f"    Feature bins: {bins}")
+
+                # Calculate probabilities using batch method
+                probs = self._predict_proba_batch(sample_data)[0]
+
+                print(f"    Class probabilities:")
+                for k in range(1, min(6, self.outnodes + 1)):
+                    if k-1 < len(probs):
+                        print(f"      Class {k}: {probs[k-1]:.6f}")
+
+                pred_class = np.argmax(probs) + 1
+                confidence = probs[pred_class-1]
+                print(f"    Predicted class: {pred_class}")
+                print(f"    Confidence: {confidence:.6f}")
+
+                # Check likelihood contributions
+                if hasattr(self, 'global_anti_net') and self.global_anti_net is not None:
+                    n_features = self.innodes
+                    likelihood_sums = np.zeros(self.outnodes + 2)
+                    weight_sums = np.zeros(self.outnodes + 2)
+
+                    for i in range(n_features):
+                        feature_i = i + 1
+                        bin_i = bins[i] + 1
+
+                        if sample_data[0, i] == self.config['missing_value_placeholder']:
+                            continue
+
+                        for l in range(n_features):
+                            feature_l = l + 1
+                            bin_l = bins[l] + 1
+
+                            if sample_data[0, l] == self.config['missing_value_placeholder']:
+                                continue
+
+                            for k in range(1, self.outnodes + 1):
+                                # Likelihood contribution
+                                if self.global_anti_net[feature_i, bin_i, feature_l, bin_l, 0] > 0:
+                                    likelihood = (self.global_anti_net[feature_i, bin_i, feature_l, bin_l, k] /
+                                                self.global_anti_net[feature_i, bin_i, feature_l, bin_l, 0])
+                                    likelihood_sums[k] += likelihood
+
+                                # Weight contribution
+                                if hasattr(self, 'anti_wts') and self.anti_wts is not None:
+                                    weight_sums[k] += self.anti_wts[feature_i, bin_i, feature_l, bin_l, k]
+
+                    print(f"    Likelihood sums:")
+                    for k in range(1, min(6, self.outnodes + 1)):
+                        if likelihood_sums[k] > 0:
+                            print(f"      Class {k}: {likelihood_sums[k]:.6f}")
+
+                    if np.any(weight_sums > 0):
+                        print(f"    Weight sums:")
+                        for k in range(1, min(6, self.outnodes + 1)):
+                            if weight_sums[k] > 0:
+                                print(f"      Class {k}: {weight_sums[k]:.6f}")
+
+            print(f"  ✅ Probability calculation debug completed")
+
+        except Exception as e:
+            print(f"  ⚠️ Error in probability calculation debug: {e}")
+            import traceback
+            print(f"  {traceback.format_exc()}")
+
+        finally:
+            # Restore original freeze state
+            self.set_freeze_state(freeze_likelihoods=original_lh_freeze,
+                                 freeze_weights=original_wt_freeze)
+
+
     def _check_gpu_availability(self):
         """Check if GPU is available for acceleration"""
         try:
@@ -2031,30 +2553,48 @@ class ParallelCTDBNN:
         except:
             return False
 
-    def set_freeze_state(self, freeze_likelihoods: bool = None, freeze_weights: bool = None):
-        """Set the freeze state for likelihood computation and weights"""
+    def set_freeze_state(self, freeze_likelihoods=None, freeze_weights=None):
+        """
+        Set the freeze state for likelihood computation and weights.
+
+        Args:
+            freeze_likelihoods: Whether to freeze likelihoods
+            freeze_weights: Whether to freeze weights
+
+        Returns:
+            tuple: (freeze_likelihoods, freeze_weights)
+        """
         if freeze_likelihoods is not None:
-            old_lh_state = self.config['freeze_likelihoods']
+            old_lh_state = self.config.get('freeze_likelihoods', True)
             self.config['freeze_likelihoods'] = freeze_likelihoods
-            self.model_metadata['freeze_status'] = freeze_likelihoods
 
             if old_lh_state != freeze_likelihoods:
                 if freeze_likelihoods:
-                    print("🔒 Likelihood freeze: ENABLED (likelihoods will be preserved)")
+                    print("🔒 Likelihood freeze: ENABLED")
                 else:
-                    print("🔓 Likelihood freeze: DISABLED (likelihoods can be updated)")
+                    print("🔓 Likelihood freeze: DISABLED")
 
         if freeze_weights is not None:
-            old_wt_state = self.config['freeze_weights']
+            old_wt_state = self.config.get('freeze_weights', True)
             self.config['freeze_weights'] = freeze_weights
 
             if old_wt_state != freeze_weights:
                 if freeze_weights:
-                    print("🔒 Weight freeze: ENABLED (weights will be preserved)")
+                    print("🔒 Weight freeze: ENABLED")
                 else:
-                    print("🔓 Weight freeze: DISABLED (weights can be updated)")
+                    print("🔓 Weight freeze: DISABLED")
 
-        return self.config['freeze_likelihoods'], self.config['freeze_weights']
+        return self.config.get('freeze_likelihoods', True), self.config.get('freeze_weights', True)
+
+    def get_freeze_state(self):
+        """
+        Get current freeze state.
+
+        Returns:
+            tuple: (freeze_likelihoods, freeze_weights)
+        """
+        return (self.config.get('freeze_likelihoods', True),
+                self.config.get('freeze_weights', True))
 
     def unfreeze_likelihoods(self):
         """Convenience method to unfreeze likelihoods"""
@@ -2483,118 +3023,293 @@ class ParallelCTDBNN:
         print("🔄 Starting INCREMENTAL training...")
         return self.compute_global_likelihoods(features, targets, feature_names, incremental=True)
 
+    def _class_phases(self):
+        """Evenly spaced phases theta_k = 2*pi*(k-1)/K used by the imposed (DFT) basis."""
+        return np.array([2.0 * np.pi * (k - 1) / self.outnodes
+                         for k in range(1, self.outnodes + 1)], dtype=np.float64)
+
+    def _use_complex_path(self):
+        return (self.config.get('use_complex_tensor', True)
+                and self.config.get('orthogonalize_weights', True)
+                and self.config.get('complex_prediction', True)
+                and getattr(self, 'class_vectors', None) is not None
+                and self.anti_wts is not None)
+
+    def _phase_mode(self):
+        return str(self.config.get('phase_mode', 'learned')).lower()
+
+    def _dft_vectors(self):
+        K = self.outnodes
+        n = np.arange(K)
+        return np.exp(1j * np.outer(self._class_phases(), n)) / np.sqrt(K)   # (K, K)
+
+    def _assemble_complex_weights(self):
+        """
+        Scalar complex tensor kept for saving and the older visualisers:
+        W[i,b_i,l,b_l,k] = |W| * exp(i * arg u_ilk[1]) (phase of the first harmonic).
+        In imposed mode this is exactly |W| * exp(i theta_k). Prediction uses the
+        full class vectors, not this scalar summary.
+        """
+        K = self.outnodes
+        comp = 1 if K > 1 else 0
+        ph = np.angle(self.class_vectors[:, :, :, comp])
+        self.complex_weights = self.anti_wts * np.exp(1j * ph[:, None, :, None, :])
+
+    def _ensure_class_vectors(self):
+        """Older saved models carry only complex_weights: rebuild DFT vectors from their phases."""
+        if getattr(self, 'class_vectors', None) is None and self.complex_weights is not None:
+            K = self.outnodes
+            theta = np.angle(self.complex_weights[:, 1, :, 1, :])
+            n = np.arange(K)
+            self.class_vectors = np.exp(1j * theta[..., None] * n) / np.sqrt(K)
+            self.class_vectors[0, :] = 0
+            self.class_vectors[:, 0] = 0
+            self.class_vectors[:, :, 0] = 0
+            self.anti_wts = np.abs(self.complex_weights)
+
     def initialize_orthogonal_weights(self):
         """
-        ONE-STEP ORTHOGONALIZATION in Complex Tensor Space
-        Called ONLY during training - weights are reset to uniform before orthogonalization
+        Fresh weight state for a training episode (no residue from earlier rounds).
+          |W| = 1 on every active cell (padding = 0)
+          class vectors: 'learned' -> random unit vectors in C^K (seeded)
+                         'imposed' -> DFT rows, orthogonal by construction
         """
         if not self.likelihoods_computed:
             raise ValueError("Must compute global likelihoods first!")
 
-        print("🎯 RESETTING weights to uniform before orthogonalization...")
-
         resol = self.config['resol']
-        n_features = self.innodes
+        n, K = self.innodes, self.outnodes
+        shape = (n + 2, resol + 2, n + 2, resol + 2, K + 2)
 
-        # CRITICAL FIX: ALWAYS reset weights to uniform (1.0) before orthogonalization
-        # This ensures each training episode starts fresh
-        self.anti_wts = np.ones(
-            (n_features + 2, resol + 2, n_features + 2, resol + 2, self.outnodes + 2),
-            dtype=np.float64
-        )
+        self.anti_wts = np.zeros(shape, dtype=np.float64)
+        self.anti_wts[1:n + 1, 1:resol + 1, 1:n + 1, 1:resol + 1, 1:K + 1] = 1.0
 
-        if self.config['use_complex_tensor'] and self.config['orthogonalize_weights']:
-            print("🎯 Performing ONE-STEP orthogonalization in complex space...")
+        if not (self.config['use_complex_tensor'] and self.config['orthogonalize_weights']):
+            self.complex_weights = None
+            self.class_vectors = None
+            print("✅ Weights reset to uniform (real path)")
+            return
 
-            # Initialize complex weights with orthogonal phases
-            self.complex_weights = np.ones(
-                (n_features + 2, resol + 2, n_features + 2, resol + 2, self.outnodes + 2),
-                dtype=np.complex128
-            )
+        self.class_vectors = np.zeros((n + 2, n + 2, K + 2, K), dtype=np.complex128)
+        if self._phase_mode() == 'imposed':
+            self.class_vectors[1:n + 1, 1:n + 1, 1:K + 1, :] = self._dft_vectors()
+            print("🎯 Class vectors IMPOSED orthogonal (DFT rows, phases "
+                  f"{[f'{p*180/np.pi:.1f}°' for p in self._class_phases()]})")
+        else:
+            seed = self.config.get('phase_seed', 42)
+            rng = np.random.RandomState(seed) if seed is not None else np.random.RandomState()
+            V = rng.normal(size=(n, n, K, K)) + 1j * rng.normal(size=(n, n, K, K))
+            V /= np.linalg.norm(V, axis=-1, keepdims=True)
+            self.class_vectors[1:n + 1, 1:n + 1, 1:K + 1, :] = V
+            print(f"🎲 Class vectors initialised RANDOM (seed={seed}); orthogonality must be learned")
 
-            # Create orthogonal phases: θ_k = (k-1) * 2π / K
-            phases = np.array([(k-1) * 2 * np.pi / self.outnodes
-                             for k in range(1, self.outnodes + 1)])
-            complex_phases = np.exp(1j * phases)
+        self._assemble_complex_weights()
 
-            print(f"Orthogonal phases: {[f'{p*180/np.pi:.1f}°' for p in phases]}")
+    def _encode_targets_to_k(self, targets_encoded):
+        """Map encoded target values to class slots 1..K (0 = unknown)."""
+        true_k = np.zeros(len(targets_encoded), dtype=np.int64)
+        for s_idx, t in enumerate(targets_encoded):
+            for k in range(1, self.outnodes + 1):
+                if abs(t - self.dmyclass[k]) <= self.dmyclass[0]:
+                    true_k[s_idx] = k
+                    break
+        return true_k
 
-            # Apply orthogonal phases to all weight positions
-            for i in range(1, n_features + 1):
-                for j in range(1, resol + 1):
-                    for l in range(1, n_features + 1):
-                        for m in range(1, resol + 1):
-                            for k in range(1, self.outnodes + 1):
-                                self.complex_weights[i, j, l, m, k] = complex_phases[k-1]
+    def _complex_eval(self, features_norm, bins=None):
+        """Probabilities plus interference ratio = |cross-talk| / (|direct| + |cross-talk|)."""
+        if bins is None:
+            bins = self._find_closest_bins_batch(features_norm)
+        Gtab = np.ascontiguousarray(overlap_table(self.class_vectors, self.outnodes).real)
+        probs, direct, cross = _complex_scores_numba(
+            self.global_anti_net, self.anti_wts, Gtab, features_norm, bins,
+            self.innodes, self.outnodes, float(self.config['missing_value_placeholder']))
+        denom = direct.sum() + cross.sum()
+        return probs, (cross.sum() / denom if denom > 0 else 0.0)
 
-            # Convert to real weights (magnitude) - STORE FOR CONSISTENT PREDICTION
-            self.anti_wts = np.abs(self.complex_weights)
+    def _abs_overlaps(self):
+        n, K = self.innodes, self.outnodes
+        return np.abs(overlap_table(self.class_vectors, K)[1:n + 1, 1:n + 1])   # (n, n, K, K)
 
-        print("✅ Weights reset to uniform and orthogonalized for current training episode")
+    def orthogonality_index(self):
+        """1 - mean |<u_j, u_k>| over feature pairs and class pairs j != k (1 = orthogonal)."""
+        if getattr(self, 'class_vectors', None) is None:
+            return float('nan')
+        K = self.outnodes
+        if K < 2:
+            return 1.0
+        off = ~np.eye(K, dtype=bool)
+        return float(1.0 - np.mean(self._abs_overlaps()[..., off]))
 
-    def train(self, features_train, targets_train, incremental=False):
+    def orthogonality_error(self):
+        """Kept for compatibility: 1 - orthogonality_index()."""
+        return 1.0 - self.orthogonality_index()
+
+    def interference_ratio(self, features):
+        """Share of the class scores that comes from cross-class interference on these samples.
+        0 means the posterior is exactly the normalised product of the pairwise probabilities."""
+        fn = self._normalize_features(self.preprocessor.transform_features(features))
+        return self._complex_eval(fn)[1]
+
+    def pair_interference_matrix(self):
+        """n x n matrix: mean |<u_j,u_k>| (j != k) at each feature pair (0 = orthogonal)."""
+        K = self.outnodes
+        off = ~np.eye(K, dtype=bool)
+        return np.mean(self._abs_overlaps()[..., off], axis=-1)
+
+    def class_overlap_matrix(self):
+        """K x K matrix: mean |<u_j,u_k>| over all feature pairs (identity = orthogonal)."""
+        return np.mean(self._abs_overlaps(), axis=(0, 1))
+
+    def first_harmonic_phases(self):
+        """n x n x K phases (radians) of each class vector's first component, for phase wheels."""
+        n, K = self.innodes, self.outnodes
+        comp = 1 if K > 1 else 0
+        return np.angle(self.class_vectors[1:n + 1, 1:n + 1, 1:K + 1, comp])
+
+    def phase_snapshot(self, label, accuracy=None, interference=None, watch_pair=None, **extra):
+        """Compact record of the orthogonality state (small enough to keep per epoch/round).
+        watch_pair (0-based feature indices) also stores that pair's full K x K overlap."""
+        ov = self._abs_overlaps()
+        K = self.outnodes
+        off = ~np.eye(K, dtype=bool)
+        pair_int = np.mean(ov[..., off], axis=-1) if K > 1 else np.zeros(ov.shape[:2])
+        if watch_pair is None:
+            watch_pair = tuple(int(v) for v in np.unravel_index(np.argmax(pair_int), pair_int.shape))
+        snap = {'label': label, 'accuracy': accuracy, 'interference': interference,
+                'orthogonality': float(1.0 - pair_int.mean()) if K > 1 else 1.0,
+                'class_overlap': np.mean(ov, axis=(0, 1)),
+                'pair_interference': pair_int,
+                'watch_pair': watch_pair,
+                'watch_overlap': ov[watch_pair[0], watch_pair[1]].copy()}
+        snap.update(extra)
+        return snap
+
+    def visualize_phase_learning(self, output_dir='visualizations', fmt='html', prefix=None):
+        """Dashboard of the last train() call's per-epoch orthogonality. Returns the file path."""
+        if not self.phase_history:
+            raise ValueError("No orthogonality history: train the model with the complex path first.")
+        prefix = prefix or self.model_metadata.get('data_name', 'model')
+        mode = self.training_history.get('phase_mode', self._phase_mode())
+        path = os.path.join(output_dir, f'{prefix}_phase_learning_epochs.{"html" if fmt == "html" else "png"}')
+        classes = [self.encoded_to_class.get(float(k), k) for k in range(1, self.outnodes + 1)] \
+            if self.encoded_to_class else None
+        out = create_phase_learning_dashboard(
+            self.phase_history, path, x_label='Epoch',
+            title=f'{prefix}: class orthogonality per training epoch ({mode})',
+            feature_names=self.feature_names, class_names=classes, fmt=fmt)
+        print(f"✅ Phase-learning visualisation saved: {out}")
+        return out
+
+    def train(self, features_train=None, targets_train=None, incremental=False):
         """
-        ENHANCED TRAINING: Support both one-time and incremental training
-        NOW PROPERLY RESETS WEIGHTS for each training episode while keeping LH frozen
+        Train the weights on THE SAMPLES PASSED IN; likelihoods stay frozen.
+        Every call starts from a fresh weight state (initialize_orthogonal_weights),
+        so nothing carries over from earlier adaptive rounds.
+
+        Each epoch:
+          * magnitudes: DBNN difference boosting on misclassified samples
+          * class vectors ('learned' mode): rotated towards mutual orthogonality at
+            the feature pairs each sample uses, weighted by its uncertainty
+        Stops when the training set is classified correctly AND interference is
+        below orthogonality_tol, after boost_patience epochs without progress, or
+        at max_epochs. The best epoch is kept. Per-epoch snapshots go to
+        self.phase_history; the kept state is self.phase_final.
         """
         if incremental:
             return self.incremental_train(features_train, targets_train)
-
         if not self.likelihoods_computed:
             raise ValueError("Must compute global likelihoods first!")
 
-        print("🚀 ROUND 0 TRAINING: Resetting weights to uniform, keeping LH frozen...")
         start_time = time.time()
 
-        # Use preprocessed features from likelihood computation
-        if self.training_features_norm is None:
-            raise ValueError("Training features not available. Call compute_global_likelihoods first.")
+        if features_train is not None and targets_train is not None:
+            features_norm = self._normalize_features(self.preprocessor.transform_features(features_train))
+            targets_encoded = self.preprocessor.transform_targets(targets_train)
+        else:
+            if self.training_features_norm is None:
+                raise ValueError("Training features not available. Call compute_global_likelihoods first.")
+            features_norm = self.training_features_norm
+            targets_encoded = self.training_targets_encoded
 
-        # CRITICAL FIX: ALWAYS reset weights to uniform before orthogonalization
-        # This ensures each training episode starts with fresh weights
-        # while likelihoods remain frozen from previous computation
+        n_samples = len(features_norm)
+        mode = self._phase_mode()
+        print(f"🚀 TRAINING on {n_samples} samples (fresh weights, orthogonality: {mode}, LH frozen)...")
+
         self.initialize_orthogonal_weights()
+        true_k = self._encode_targets_to_k(targets_encoded)
+        bins = self._find_closest_bins_batch(features_norm)
 
-        # Evaluate training accuracy with reset weights
-        n_samples = len(self.training_features_norm)
-        correct_predictions = 0
-        probabilities = []
+        if not self._use_complex_path():
+            probs = self._predict_proba_batch(features_norm, bins=bins)
+            acc = float(np.mean((np.argmax(probs, axis=1) + 1) == true_k))
+            self.is_trained = True
+            self.training_history['train_accuracy'] = acc
+            self.training_history['training_time'] = time.time() - start_time
+            print(f"✅ Real-path training accuracy: {acc*100:.2f}%")
+            return self.training_history['training_time']
 
-        for sample_idx in range(n_samples):
-            classval = self.compute_class_probabilities(self.training_features_norm, sample_idx)
-            probabilities.append(classval[1:self.outnodes+1])
+        max_epochs = int(self.config.get('max_epochs', 100))
+        gain = float(self.config.get('learning_rate', 0.1))
+        rate = float(self.config.get('phase_learning_rate', 0.3))
+        min_w = float(self.config.get('phase_min_weight', 0.1))
+        patience = int(self.config.get('boost_patience', 15))
+        tol = float(self.config.get('orthogonality_tol', 1e-3))
+        learn = (mode == 'learned')
+        missing = float(self.config['missing_value_placeholder'])
 
-            kmax = 1
-            cmax = 0.0
-            for k in range(1, self.outnodes + 1):
-                if classval[k] > cmax:
-                    cmax = classval[k]
-                    kmax = k
+        probs, interf = self._complex_eval(features_norm, bins)
+        acc = float(np.mean((np.argmax(probs, axis=1) + 1) == true_k))
+        self.phase_history = [self.phase_snapshot(0, acc, interf, epoch=0)]
+        watch = self.phase_history[0]['watch_pair']      # pair that starts most overlapped
+        print(f"   Epoch 0: acc={acc:.4f}  interference={interf:.4f}  "
+              f"orthogonality={self.phase_history[0]['orthogonality']:.4f}")
 
-            actual = self.training_targets_encoded[sample_idx]
-            predicted = self.dmyclass[kmax]
+        best = dict(acc=acc, interf=interf, epoch=0, mag=self.anti_wts.copy(),
+                    vec=self.class_vectors.copy())
+        stale = 0
+        for epoch in range(1, max_epochs + 1):
+            if acc >= 1.0 and (interf <= tol or not learn):
+                break
+            n_boost = _boost_and_orthogonalise_numba(
+                self.anti_wts, self.class_vectors, features_norm, bins, true_k, probs,
+                self.innodes, self.outnodes, missing, gain, rate, learn, min_w)
+            probs, interf = self._complex_eval(features_norm, bins)
+            acc = float(np.mean((np.argmax(probs, axis=1) + 1) == true_k))
+            snap = self.phase_snapshot(epoch, acc, interf, watch_pair=watch, epoch=epoch)
+            self.phase_history.append(snap)
 
-            if np.abs(actual - predicted) <= self.dmyclass[0]:
-                correct_predictions += 1
+            better = acc > best['acc'] or (acc == best['acc'] and interf < best['interf'] * 0.99)
+            if better:
+                best = dict(acc=acc, interf=interf, epoch=epoch, mag=self.anti_wts.copy(),
+                            vec=self.class_vectors.copy())
+                stale = 0
+            else:
+                stale += 1
+            if epoch == 1 or epoch % 10 == 0:
+                print(f"   Epoch {epoch}: acc={acc:.4f}  interference={interf:.4f}  "
+                      f"orthogonality={snap['orthogonality']:.4f}  (boosted {n_boost})")
+            if stale >= patience:
+                print(f"   ⏹ No progress for {patience} epochs")
+                break
 
-        accuracy = (correct_predictions / n_samples) * 100
+        self.anti_wts, self.class_vectors = best['mag'], best['vec']
+        self._assemble_complex_weights()
+        probs, interf = self._complex_eval(features_norm, bins)
+        acc = float(np.mean((np.argmax(probs, axis=1) + 1) == true_k))
+        self.phase_final = self.phase_snapshot('final', acc, interf, watch_pair=watch, epoch=best['epoch'])
 
         self.is_trained = True
         training_time = time.time() - start_time
+        self.training_history.update({
+            'training_time': training_time, 'train_accuracy': acc, 'best_epoch': best['epoch'],
+            'interference_ratio': interf, 'orthogonality_index': self.orthogonality_index(),
+            'phase_mode': mode})
 
-        # Store training history
-        self.training_history['training_time'] = training_time
-        self.training_history['train_accuracy'] = accuracy / 100
-
-        # Report statistics
-        probabilities_array = np.array(probabilities)
-        max_probs = np.max(probabilities_array, axis=1)
-        print(f"✅ ROUND 0 Training completed in {training_time:.3f}s")
-        print(f"🎯 Accuracy with reset orthogonal weights: {accuracy:.2f}% ({correct_predictions}/{n_samples})")
-        print(f"📊 Confidence statistics - Min: {np.min(max_probs):.4f}, "
-              f"Max: {np.max(max_probs):.4f}, Mean: {np.mean(max_probs):.4f}")
-        print(f"🔒 LH FROZEN: {self.config['freeze_likelihoods']}, WT RESET: ✅")
-
+        print(f"✅ Training completed in {training_time:.3f}s (best epoch {best['epoch']})")
+        print(f"🎯 Training accuracy: {acc*100:.2f}%")
+        print(f"🧭 Orthogonality index: {self.orthogonality_index():.4f}  "
+              f"| interference on training samples: {interf:.4f} "
+              f"({'product rule exact' if interf <= tol else 'cross-class terms remain'})")
         return training_time
 
     @staticmethod
@@ -2648,14 +3363,15 @@ class ParallelCTDBNN:
 
         return probabilities
 
-    def _predict_proba_batch(self, features_norm):
-        """Batch-optimized probability prediction"""
-        n_samples = len(features_norm)
+    def _predict_proba_batch(self, features_norm, bins=None):
+        """Batch probability prediction. Uses the complex orthogonal path when enabled."""
+        if bins is None:
+            bins = self._find_closest_bins_batch(features_norm)
+        self._ensure_class_vectors()
+        if self._use_complex_path():
+            return self._complex_eval(features_norm, bins)[0]
 
-        # Precompute bins for all samples
-        bins = self._find_closest_bins_batch(features_norm)
-
-        # Use NUMBA-optimized computation
+        # Real (magnitude-only) path, kept for use_complex_tensor=False
         probabilities = self._compute_probabilities_numba(
             self.global_anti_net,
             self.anti_wts,
@@ -2704,49 +3420,10 @@ class ParallelCTDBNN:
                 return self._compute_class_probabilities_single(features_norm[sample_idx])
 
     def _compute_class_probabilities_single(self, sample_data):
-        """Single sample probability computation (for compatibility)"""
-        # This maintains compatibility with the original interface
-        bins = self._find_closest_bins_batch(sample_data.reshape(1, -1))[0]
-        n_features = self.innodes
-
+        """Single sample probability computation (same path as batch prediction)"""
+        probs = self._predict_proba_batch(np.asarray(sample_data, dtype=np.float64).reshape(1, -1))[0]
         classval = np.ones(self.outnodes + 2)
-        log_probs = np.zeros(self.outnodes + 2)
-
-        for i in range(n_features):
-            feature_i = i + 1
-            bin_i = bins[i] + 1
-
-            if sample_data[i] == self.config['missing_value_placeholder']:
-                continue
-
-            for l in range(n_features):
-                feature_l = l + 1
-                bin_l = bins[l] + 1
-
-                if sample_data[l] == self.config['missing_value_placeholder']:
-                    continue
-
-                for k in range(1, self.outnodes + 1):
-                    if self.global_anti_net[feature_i, bin_i, feature_l, bin_l, 0] > 0:
-                        likelihood = (self.global_anti_net[feature_i, bin_i, feature_l, bin_l, k] /
-                                    self.global_anti_net[feature_i, bin_i, feature_l, bin_l, 0])
-                    else:
-                        likelihood = 1.0 / self.outnodes
-
-                    weight = self.anti_wts[feature_i, bin_i, feature_l, bin_l, k]
-
-                    if likelihood > 0 and weight > 0:
-                        log_probs[k] += np.log(likelihood) + np.log(weight)
-
-        max_log = np.max(log_probs[1:self.outnodes+1])
-        for k in range(1, self.outnodes + 1):
-            classval[k] = np.exp(log_probs[k] - max_log)
-
-        total = np.sum(classval[1:self.outnodes+1])
-        if total > 0:
-            for k in range(1, self.outnodes + 1):
-                classval[k] /= total
-
+        classval[1:self.outnodes + 1] = probs
         classval[0] = 0.0
         return classval
 
@@ -2933,6 +3610,9 @@ class ParallelCTDBNN:
             'resolution_arr': self.resolution_arr,
             'anti_wts': self.anti_wts,  # Save weights
             'complex_weights': self.complex_weights,  # Save complex weights
+            'class_vectors': getattr(self, 'class_vectors', None),
+            'phase_history': getattr(self, 'phase_history', None),
+            'phase_final': getattr(self, 'phase_final', None),
             'innodes': self.innodes,
             'outnodes': self.outnodes,
             'class_to_encoded': self.class_to_encoded,
@@ -2970,6 +3650,16 @@ class ParallelCTDBNN:
         # Restore all attributes
         for key, value in model_state.items():
             setattr(self, key, value)
+        for key, value in {'complex_prediction': True, 'max_epochs': 100, 'learning_rate': 0.1,
+                           'boost_patience': 15, 'phase_mode': 'imposed', 'phase_seed': 42,
+                           'phase_learning_rate': 0.3, 'phase_min_weight': 0.1, 'orthogonality_tol': 1e-3}.items():
+            self.config.setdefault(key, value)   # models saved before learned phases were imposed
+        for attr in ('class_vectors', 'phase_final'):
+            if not hasattr(self, attr):
+                setattr(self, attr, None)
+        if not hasattr(self, 'phase_history'):
+            self.phase_history = []
+        self._ensure_class_vectors()
 
         print(f"✅ Model loaded from {filepath}")
         print(f"📊 Model info: {self.model_metadata['data_name']}, "
@@ -3103,6 +3793,207 @@ class ParallelCTDBNN:
             raise
 
 
+# ============================================================================
+# Learned-orthogonality visualisation (shared by ct_dbnn.py and adaptive_ctdbnn.py)
+# ============================================================================
+
+_VIZ_SERIES = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647']
+_VIZ_SEQ = [[0.0, '#f4f8fd'], [0.15, '#cce3fd'], [0.35, '#84b9f3'], [0.55, '#338ced'],
+            [0.75, '#1b64be'], [1.0, '#0e3d7e']]
+_VIZ_TEXT, _VIZ_TEXT2, _VIZ_GRID = '#191919', '#666666', '#e6e6e6'
+
+
+def create_phase_learning_dashboard(snapshots, out_path, x_label='Epoch', title=None,
+                                    feature_names=None, class_names=None,
+                                    accuracy_label='Training accuracy', fmt='html'):
+    """
+    Build a dashboard of how class orthogonality develops.
+
+    snapshots: list of dicts from ParallelCTDBNN.phase_snapshot(): epochs of one
+               train() call, or one entry per adaptive round.
+    Panels:    accuracy / interference ratio / orthogonality index over x;
+               class overlap |<u_j,u_k>| averaged over feature pairs;
+               the full K x K overlap at the feature pair that started most overlapped;
+               mean overlap at every feature pair.
+    fmt:       'html' -> interactive Plotly page with a slider and Play button
+               (falls back to PNG if Plotly is missing); 'png' -> static figure of
+               the first and last state. Returns the path written.
+    """
+    if not snapshots:
+        raise ValueError("No orthogonality snapshots to visualise - train with the complex path first.")
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    K = np.asarray(snapshots[0]['class_overlap']).shape[0]
+    n = np.asarray(snapshots[0]['pair_interference']).shape[0]
+    feature_names = [str(f) for f in feature_names] if feature_names is not None and len(feature_names) == n \
+        else [f'F{i+1}' for i in range(n)]
+    class_names = [str(c) for c in class_names] if class_names is not None and len(class_names) == K \
+        else [f'Class {k+1}' for k in range(K)]
+    title = title or 'Learned class orthogonality'
+    xs = [str(sn['label']) for sn in snapshots]
+    acc = [None if sn.get('accuracy') is None else float(sn['accuracy']) for sn in snapshots]
+    itf = [None if sn.get('interference') is None else float(sn['interference']) for sn in snapshots]
+    orth = [float(sn['orthogonality']) for sn in snapshots]
+
+    def pair_name(sn):
+        i, l = sn['watch_pair']
+        return f'{feature_names[i]} × {feature_names[l]}'
+
+    use_plotly = fmt == 'html'
+    if use_plotly:
+        try:
+            import plotly.graph_objects as go
+            from plotly.subplots import make_subplots
+        except ImportError:
+            print("⚠️ Plotly not installed (pip install plotly) - writing a PNG instead")
+            use_plotly = False
+    if not use_plotly:
+        out_path = os.path.splitext(out_path)[0] + '.png'
+        import matplotlib
+        import matplotlib.pyplot as mplt
+        cmap = matplotlib.colors.LinearSegmentedColormap.from_list('seq', [c for _, c in _VIZ_SEQ])
+        fig = mplt.figure(figsize=(16, 13))
+        fig.suptitle(title, fontsize=14, color=_VIZ_TEXT)
+        ax = fig.add_subplot(3, 3, (1, 3))
+        x = np.arange(len(xs))
+        for vals, name, col in [(acc, accuracy_label, _VIZ_SERIES[0]),
+                                (itf, 'Interference ratio (0 = product rule exact)', _VIZ_SERIES[1]),
+                                (orth, 'Orthogonality index (1 = orthogonal)', _VIZ_SERIES[2])]:
+            v = np.array([np.nan if a is None else a for a in vals], dtype=float)
+            ax.plot(x, v, color=col, lw=2, marker='o', ms=4, label=name)
+        step = max(1, len(x) // 15)
+        ax.set_xticks(x[::step]); ax.set_xticklabels(np.array(xs)[::step])
+        ax.set_xlabel(x_label); ax.set_ylim(-0.02, 1.02); ax.grid(color=_VIZ_GRID)
+        ax.legend(frameon=False, loc='center right')
+        for row, sn, tag in [(1, snapshots[0], f'{x_label} {xs[0]}'), (2, snapshots[-1], f'{x_label} {xs[-1]}')]:
+            for col, key, lab, ticks in [(0, 'class_overlap', 'Class overlap (all pairs)', class_names),
+                                         (1, 'watch_overlap', f'Overlap at {pair_name(sn)}', class_names),
+                                         (2, 'pair_interference', 'Feature-pair interference', feature_names)]:
+                a = fig.add_subplot(3, 3, 3 * row + col + 1)
+                im = a.imshow(np.asarray(sn[key], dtype=float), cmap=cmap, vmin=0, vmax=1)
+                a.set_title(f'{lab}\n{tag}', fontsize=9)
+                fs = 7 if len(ticks) <= 20 else 5
+                a.set_xticks(range(len(ticks))); a.set_xticklabels(ticks, rotation=90, fontsize=fs)
+                a.set_yticks(range(len(ticks))); a.set_yticklabels(ticks, fontsize=fs)
+                fig.colorbar(im, ax=a, fraction=0.046)
+        fig.tight_layout()
+        fig.savefig(out_path, dpi=150)
+        mplt.close(fig)
+        return out_path
+
+    out_path = os.path.splitext(out_path)[0] + '.html'
+    fig = make_subplots(
+        rows=2, cols=3, specs=[[{'colspan': 3}, None, None], [{}, {}, {}]],
+        row_heights=[0.42, 0.58], vertical_spacing=0.14, horizontal_spacing=0.09,
+        subplot_titles=(f'Accuracy and orthogonality per {x_label.lower()}',
+                        'Class overlap, mean over feature pairs',
+                        f'Overlap at {pair_name(snapshots[0])} (most overlapped at start)',
+                        'Mean class overlap at each feature pair'))
+    for vals, name, col in [(acc, accuracy_label, _VIZ_SERIES[0]),
+                            (itf, 'Interference ratio', _VIZ_SERIES[1]),
+                            (orth, 'Orthogonality index', _VIZ_SERIES[2])]:          # traces 0-2
+        fig.add_trace(go.Scatter(x=xs, y=vals, mode='lines+markers', name=name,
+                                 line=dict(color=col, width=2), marker=dict(size=8),
+                                 hovertemplate=f'{x_label} %{{x}}<br>{name}: %{{y:.4f}}<extra></extra>'),
+                      row=1, col=1)
+    show_text = K <= 8
+
+    def frame_traces(i):
+        sn = snapshots[i]
+        cur = go.Scatter(x=[xs[i]] * 3, y=[acc[i], itf[i], orth[i]], mode='markers', showlegend=False,
+                         marker=dict(size=16, color='rgba(0,0,0,0)', line=dict(color=_VIZ_TEXT, width=2)),
+                         hoverinfo='skip')
+        out = [cur]
+        for key, labels, scale, gap in [('class_overlap', class_names, True, 2),
+                                        ('watch_overlap', class_names, False, 2),
+                                        ('pair_interference', feature_names, False, 1)]:
+            z = np.asarray(sn[key], dtype=float)
+            what = pair_name(sn) + ': ' if key == 'watch_overlap' else ''
+            hov = ('%{y} × %{x}: %{z:.4f}' if key == 'pair_interference'
+                   else what + '%{y} vs %{x}: %{z:.4f}') + '<extra></extra>'
+            out.append(go.Heatmap(z=z, x=labels, y=labels, zmin=0, zmax=1, colorscale=_VIZ_SEQ,
+                                  showscale=scale, xgap=gap, ygap=gap, hovertemplate=hov,
+                                  colorbar=dict(title='|⟨u_j,u_k⟩|', len=0.5, y=0.27, thickness=12),
+                                  text=np.round(z, 2) if (key != 'pair_interference' and show_text) else None,
+                                  texttemplate='%{text}' if (key != 'pair_interference' and show_text) else None))
+        return out
+
+    first = frame_traces(0)
+    fig.add_trace(first[0], row=1, col=1)          # trace 3
+    for c, tr in enumerate(first[1:], start=1):    # traces 4-6
+        fig.add_trace(tr, row=2, col=c)
+    fig.frames = [go.Frame(data=frame_traces(i), traces=[3, 4, 5, 6], name=xs[i]) for i in range(len(xs))]
+
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=18, color=_VIZ_TEXT), y=0.98),
+        height=900, width=1200, paper_bgcolor='#ffffff', plot_bgcolor='#ffffff',
+        font=dict(color=_VIZ_TEXT, family='system-ui, -apple-system, Segoe UI, sans-serif', size=12),
+        legend=dict(orientation='h', x=0.0, y=1.02, yanchor='bottom', font=dict(color=_VIZ_TEXT2)),
+        hovermode='closest', margin=dict(t=120, b=110),
+        sliders=[dict(active=0, y=-0.06, x=0.0, len=1.0, pad=dict(t=30),
+                      currentvalue=dict(prefix=f'{x_label}: ', font=dict(color=_VIZ_TEXT)),
+                      steps=[dict(label=xs[i], method='animate',
+                                  args=[[xs[i]], dict(mode='immediate', frame=dict(duration=0, redraw=True),
+                                                      transition=dict(duration=0))])
+                             for i in range(len(xs))])],
+        updatemenus=[dict(type='buttons', showactive=False, x=1.0, y=1.09, xanchor='right', direction='left',
+                          buttons=[dict(label='▶ Play', method='animate',
+                                        args=[None, dict(frame=dict(duration=450, redraw=True),
+                                                         fromcurrent=True, transition=dict(duration=0))]),
+                                   dict(label='❚❚ Pause', method='animate',
+                                        args=[[None], dict(mode='immediate', frame=dict(duration=0, redraw=False))])])])
+    fig.update_xaxes(gridcolor=_VIZ_GRID, linecolor='#bbbbbb', title_text=x_label, row=1, col=1)
+    fig.update_yaxes(gridcolor=_VIZ_GRID, range=[-0.03, 1.03], row=1, col=1)
+    for c in (1, 2, 3):
+        fig.update_yaxes(autorange='reversed', row=2, col=c)
+    if n > 12 or max(len(f) for f in feature_names) > 10:
+        # too many / too long to label legibly: names stay in the hover
+        fig.update_xaxes(showticklabels=False, title_text='feature j (hover for names)', row=2, col=3)
+        fig.update_yaxes(showticklabels=False, title_text='feature i', row=2, col=3)
+    for ann in fig.layout.annotations:
+        ann.font = dict(size=13, color=_VIZ_TEXT)
+
+    rows = ''.join(f'<tr><td>{xs[i]}</td><td>{"" if acc[i] is None else f"{acc[i]:.4f}"}</td>'
+                   f'<td>{"" if itf[i] is None else f"{itf[i]:.4f}"}</td><td>{orth[i]:.4f}</td></tr>'
+                   for i in range(len(xs)))
+    note = ('<p>Each class has a complex unit vector u<sub>k</sub> at every feature pair. '
+            'When the vectors are mutually orthogonal, the overlap matrices become the identity, the '
+            'interference ratio reaches 0, and the posterior is exactly the normalised product of the '
+            'pairwise probabilities. Use the slider or Play to step through the '
+            f'{x_label.lower()}s.</p>')
+    table = (f'<details><summary>Data table</summary><table><tr><th>{x_label}</th><th>{accuracy_label}</th>'
+             f'<th>Interference ratio</th><th>Orthogonality index</th></tr>{rows}</table></details>')
+    body = fig.to_html(include_plotlyjs=True, full_html=False, auto_play=False)
+    with open(out_path, 'w', encoding='utf-8') as f:
+        f.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + title + '</title>'
+                '<style>body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#191919;'
+                'background:#fff;margin:24px;max-width:1220px}p{color:#666;line-height:1.5;max-width:900px}'
+                'table{border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid #e6e6e6;'
+                'padding:4px 12px;text-align:right}summary{cursor:pointer;margin:12px 0}</style></head><body>'
+                + note + body + table + '</body></html>')
+    return out_path
+
+
+def open_in_browser(path):
+    """Open a generated visualisation in the default browser."""
+    import webbrowser
+    webbrowser.open('file://' + os.path.abspath(path))
+
+
+
+def _cli_visualize_phases(model, args):
+    """Write (and optionally open) the phase-learning dashboard for the CLI."""
+    try:
+        name = model.model_metadata.get('data_name', 'model')
+        path = model.visualize_phase_learning(os.path.join(args.viz_dir, str(name)), fmt=args.viz_format)
+        h = model.training_history
+        print(f"🧭 Orthogonality index {h.get('orthogonality_index', float('nan')):.4f}, "
+              f"interference {h.get('interference_ratio', float('nan')):.4f} ({h.get('phase_mode', '?')})")
+        if args.open_viz:
+            open_in_browser(path)
+    except Exception as e:
+        print(f"❌ Could not create phase visualisation: {e}")
+
+
 def main():
     """Main function with command-line interface - ENHANCED with freeze support and initLH"""
     parser = argparse.ArgumentParser(
@@ -3133,6 +4024,18 @@ Examples:
 
   # Check freeze status
   python ct_dbnn_enhanced.py --load-model model.pkl --freeze-status
+
+  # Learned orthogonality + interactive phase-learning dashboard
+  python ct_dbnn.py --dataset iris --train --evaluate --phase-mode learned --visualize-phases --open-viz
+
+  # Same from a CSV, static PNG, saved model
+  python ct_dbnn.py --csv data.csv --target class --train --visualize-phases --viz-format png --save-model Models/data.bin
+
+  # Compare with imposed (fixed) orthogonality
+  python ct_dbnn.py --dataset iris --train --evaluate --phase-mode imposed --visualize-phases
+
+  # Visualise the training history stored in a saved model
+  python ct_dbnn.py --load-model Models/data.bin --visualize-phases
         """
     )
 
@@ -3157,6 +4060,30 @@ Examples:
                            help='Disable parallel processing')
     model_group.add_argument('--n-jobs', type=int, default=-1,
                            help='Number of parallel jobs (default: -1 for all)')
+
+    # ORTHOGONALITY / PHASE-LEARNING OPTIONS
+    phase_group = parser.add_argument_group('Orthogonality Options')
+    phase_group.add_argument('--phase-mode', choices=['learned', 'imposed'], default='learned',
+                             help='learned: class vectors start random and training samples rotate them to '
+                                  'orthogonality; imposed: fixed DFT vectors (default: learned)')
+    phase_group.add_argument('--phase-seed', default='42',
+                             help="Seed for the random initial class vectors, or 'none' (default: 42)")
+    phase_group.add_argument('--max-epochs', type=int, default=100,
+                             help='Training epochs per training call (default: 100)')
+    phase_group.add_argument('--boost-gain', type=float, default=0.1,
+                             help='Magnitude boost per misclassified sample (default: 0.1)')
+    phase_group.add_argument('--phase-rate', type=float, default=0.3,
+                             help='Orthogonalisation step size (default: 0.3)')
+
+    viz_group = parser.add_argument_group('Visualisation Options')
+    viz_group.add_argument('--visualize-phases', action='store_true',
+                           help='Write the phase-learning dashboard after training (or for --load-model)')
+    viz_group.add_argument('--viz-format', choices=['html', 'png'], default='html',
+                           help='html = interactive Plotly page with slider; png = static figure (default: html)')
+    viz_group.add_argument('--viz-dir', default='visualizations',
+                           help='Folder for visualisations (default: visualizations)')
+    viz_group.add_argument('--open-viz', action='store_true',
+                           help='Open the visualisation in the browser when done')
 
     # FREEZE OPTIONS - NEW
     freeze_group = parser.add_argument_group('Freeze Options')
@@ -3326,6 +4253,11 @@ Examples:
         model = ParallelCTDBNN()
         model.load_model(args.load_model)
 
+        if args.visualize_phases:
+            if model.model_metadata.get('data_name', 'unknown_dataset') == 'unknown_dataset':
+                model.model_metadata['data_name'] = os.path.splitext(os.path.basename(args.load_model))[0]
+            _cli_visualize_phases(model, args)
+
         if args.evaluate:
             if hasattr(model, 'X_test') and model.X_test is not None:
                 accuracy = model.evaluate(model.X_test, model.y_test)
@@ -3348,6 +4280,11 @@ Examples:
             'parallel_processing': not args.no_parallel,
             'n_jobs': args.n_jobs,
             'freeze_likelihoods': not args.unfreeze,  # NEW: Set freeze from command line
+            'phase_mode': args.phase_mode,
+            'phase_seed': None if str(args.phase_seed).lower() == 'none' else int(args.phase_seed),
+            'max_epochs': args.max_epochs,
+            'learning_rate': args.boost_gain,
+            'phase_learning_rate': args.phase_rate,
             'freeze_weights': not args.unfreeze,      # NEW: Set weights freeze from command line
         }
 
@@ -3448,9 +4385,14 @@ Examples:
         print("Computing global likelihoods...")
         model.compute_global_likelihoods(X_train, y_train, feature_names if 'feature_names' in locals() else None)
 
+        model.model_metadata['data_name'] = (args.dataset if args.dataset
+                                             else os.path.splitext(os.path.basename(args.csv))[0])
+
         if args.train:
             print("Training model...")
             model.train(X_train, y_train)
+            if args.visualize_phases:
+                _cli_visualize_phases(model, args)
 
             if args.evaluate:
                 if X_test is not None and y_test is not None:
@@ -3493,18 +4435,3 @@ if __name__ == "__main__":
 
     main()
 
-if __name__ == "__main__":
-    # Add ASCII art and welcome message
-    print("""
-    ╔═════════════════════════════════════════════════════════════╗
-    ║              🧠    CT-DBNN CLASSIFIER                       ║
-    ║ Complex Tensor Difference Boosting Bayesian Neural Network  ║
-    ║                 author: nsp@airis4d.com                     ║
-    ║  Artificial Intelligence Research and Intelligent Systems   ║
-    ║                 Thelliyoor 689544, India                    ║
-    ║         Complex Tensor + Parallel + Orthogonisation         ║
-    ║                 implementation: deepseek                    ║
-    ╚═════════════════════════════════════════════════════════════╝
-    """)
-
-main()
