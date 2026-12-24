@@ -22,7 +22,7 @@ import zipfile
 import numpy as np
 import pandas as pd
 
-__version__ = "2026.12.24.2"
+__version__ = "2026.12.24.4"
 
 # ----------------------------------------------------------------------------------------- memory
 # Peak memory of the adaptive wrapper, measured on Wine, breast cancer and digits: 6-10 times one float64
@@ -916,3 +916,177 @@ def gallery(imgs, labels, class_names, per_class=8, path=None, max_classes=10):
     if path:
         fig.savefig(path, dpi=110, bbox_inches="tight")
     return fig
+
+
+# ----------------------------------------------------------------------------------------- other tools
+# Accuracies that papers report for the same public data sets. Their protocols (training share, test set,
+# whole data set or not, raw pixels or features) differ from these tutorials', so they are context, not a
+# like-for-like comparison: for that, see other_tools(), which runs standard classifiers on exactly the same
+# objects, features and training set.
+REPORTED = {
+    "wine": [
+        dict(method=m, accuracy=a, protocol="all 178 wines, leave-one-out (z-transformed data for 1-NN)",
+             source="Aeberhard, Coomans & de Vel 1992, tech. rep. 92-02, as quoted in UCI wine.names",
+             url="https://archive.ics.uci.edu/dataset/109/wine")
+        for m, a in [("RDA", 1.000), ("QDA", 0.994), ("LDA", 0.989), ("1-nearest neighbour", 0.961)]],
+    "htru2": [
+        dict(method=m, accuracy=a, protocol="trained on 200 pulsars + 200 non-pulsars, tested on all the rest; "
+                                            "mean of 500 random samples",
+             source="Lyon et al. 2016, MNRAS 459, 1104, Table 11", url="https://doi.org/10.1093/mnras/stw656")
+        for m, a in [("GH-VFDT (Hellinger tree)", 0.978), ("SVM", 0.961), ("MLP", 0.947), ("C4.5 tree", 0.946),
+                     ("naive Bayes", 0.937)]],
+    "drybean": [
+        dict(method=m, accuracy=a, protocol="all 13,611 beans, 10-fold cross-validation",
+             source="Koklu & Ozkan 2020, Comput. Electron. Agric. 174, 105507",
+             url="https://doi.org/10.1016/j.compag.2020.105507")
+        for m, a in [("SVM", 0.9313), ("decision tree", 0.9252), ("MLP", 0.9173), ("k-NN", 0.8792)]],
+    "sdss": [
+        dict(method="DBNN (61 bins)", accuracy=0.9969,
+             protocol="SDSS DR7 point sources in a colour window: trained on 14,356 (about 10 %), tested on the "
+                      "other spectroscopic objects; overall completeness (stars 0.9951, quasars 0.9996, "
+                      "galaxies 0.8274)",
+             source="Abraham et al. 2012, MNRAS 419, 80, Table 2",
+             url="https://doi.org/10.1111/j.1365-2966.2011.19674.x")],
+    "magic": [
+        dict(method="random forest, neural networks, kernel and other methods", accuracy=np.nan,
+             protocol="compared by ROC (hadron acceptance at low gamma loss), not accuracy",
+             source="Bock et al. 2004, Nucl. Instrum. Meth. A 516, 511 (not read in full)",
+             url="https://doi.org/10.1016/j.nima.2003.08.157")],
+    "digits": [
+        dict(method="k-nearest neighbours (k = 1)", accuracy=0.980,
+             protocol="these 1,797 digits are the writer-independent test set of UCI optdigits; trained on the "
+                      "other 3,823 digits (30 other writers); k = 3 to 11 give 0.974 to 0.979",
+             source="Alpaydin & Kaynak 1998, UCI optdigits.names",
+             url="https://archive.ics.uci.edu/dataset/80/optical+recognition+of+handwritten+digits")],
+    "fashion": [
+        dict(method=m, accuracy=a, protocol="raw pixels, trained on all 60,000 training images, tested on the "
+                                            "10,000 test images",
+             source="Xiao, Rasul & Vollgraf 2017, arXiv:1708.07747, benchmark table",
+             url="https://arxiv.org/abs/1708.07747")
+        for m, a in [("gradient boosting", 0.880), ("random forest", 0.873), ("MLP", 0.871), ("k-NN", 0.854),
+                     ("logistic regression", 0.842), ("Gaussian naive Bayes", 0.511)]],
+    "olivetti": [
+        dict(method=m, accuracy=a, protocol="5 images per person for training, the other 5 for testing",
+             source="Lawrence et al. 1997, IEEE Trans. Neural Netw. 8, 98", url="https://doi.org/10.1109/72.554195")
+        for m, a in [("self-organising map + convolutional network", 0.962), ("eigenfaces", 0.895)]],
+    "galaxy10": [
+        dict(method="convolutional network", accuracy=0.8473,
+             protocol="all 21,785 images (unbalanced, 10 classes), 70/15/15 train/validation/test",
+             source="Gharat & Dandawate 2022, MNRAS 511, 5120", url="https://doi.org/10.1093/mnras/stac457")],
+}
+_MEDMNIST = {  # Yang et al. 2023, Sci. Data 10, 41, Table 3 (ACC); official train/validation/test splits, 28x28 images
+    "breastmnist": [("ResNet-18 (28)", 0.863), ("ResNet-50 (224)", 0.842), ("AutoKeras", 0.831),
+                    ("auto-sklearn", 0.803), ("Google AutoML Vision", 0.861)],
+    "pneumoniamnist": [("ResNet-18 (28)", 0.854), ("ResNet-50 (224)", 0.884), ("AutoKeras", 0.878),
+                       ("auto-sklearn", 0.855), ("Google AutoML Vision", 0.946)],
+    "bloodmnist": [("ResNet-18 (28)", 0.958), ("ResNet-50 (224)", 0.950), ("AutoKeras", 0.961),
+                   ("auto-sklearn", 0.878), ("Google AutoML Vision", 0.966)],
+}
+for _k, _rows in _MEDMNIST.items():
+    REPORTED[_k] = [dict(method=m, accuracy=a, protocol="official MedMNIST train/validation/test split, whole data set",
+                         source="Yang et al. 2023, Sci. Data 10, 41, Table 3",
+                         url="https://doi.org/10.1038/s41597-022-01721-8") for m, a in _rows]
+
+
+def reported_table(key):
+    """Published accuracies for this data set (None if there are none)."""
+    rows = REPORTED.get(key)
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)[["method", "accuracy", "protocol", "source", "url"]]
+    return df.rename(columns={"accuracy": "reported accuracy"})
+
+
+def best_reported(key):
+    rows = [r for r in REPORTED.get(key, []) if np.isfinite(r["accuracy"])]
+    if not rows:
+        return None
+    r = max(rows, key=lambda r: r["accuracy"])
+    return f"{r['accuracy']:.3f} ({r['method']}; {r['source'].split(',')[0]})"
+
+
+def _tool_zoo(n, seed=0):
+    from sklearn.pipeline import make_pipeline
+    from sklearn.impute import SimpleImputer
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.naive_bayes import GaussianNB
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.neighbors import KNeighborsClassifier
+    from sklearn.svm import SVC
+    from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
+    from sklearn.neural_network import MLPClassifier
+    pre = lambda: [SimpleImputer(strategy="median"), StandardScaler()]
+    return {
+        "Gaussian naive Bayes": make_pipeline(*pre(), GaussianNB()),
+        "logistic regression": make_pipeline(*pre(), LogisticRegression(max_iter=2000)),
+        "k-NN (k = 5)": make_pipeline(*pre(), KNeighborsClassifier(5)),
+        "SVM (RBF)": make_pipeline(*pre(), SVC(C=1.0, gamma="scale")),
+        "random forest": make_pipeline(SimpleImputer(strategy="median"),
+                                       RandomForestClassifier(300, n_jobs=-1, random_state=seed)),
+        "gradient boosting": HistGradientBoostingClassifier(random_state=seed),
+        "MLP (100)": make_pipeline(*pre(), MLPClassifier((100,), max_iter=600, early_stopping=n > 2000,
+                                                         random_state=seed)),
+    }
+
+
+def other_tools(res, cv=5, seed=0, max_svm=10000):
+    """Standard classifiers on exactly the data CT-DBNN saw (same objects, same features), two ways:
+    'same training set': trained on CT-DBNN's adaptive training set, tested on the same remaining objects
+    (compare with CT-DBNN's accuracy on the remaining data); '5-fold CV': trained and tested by 5-fold
+    cross-validation over all objects (compare with CT-DBNN's 'weights from all objects', leave-one-out).
+    The SVM's cross-validation is skipped above max_svm objects (too slow on a laptop).
+    Returns (table, predictions on the remaining objects by tool, test rows)."""
+    import warnings
+    from sklearn.model_selection import StratifiedKFold, cross_val_predict
+    from sklearn.base import clone
+    am = res.am
+    X, y = np.asarray(am.X_full, float), np.asarray(am.y_full, float)
+    tr = np.asarray(am.best_training_indices, int)
+    te, _ = test_rows(res)
+    rows, preds = [], {}
+    names = res.class_names
+    codes = [float(c) for c in res.class_codes]
+    for name, model in _tool_zoo(len(X), seed).items():
+        t0 = time.time()
+        row = {"tool": name}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                if len(np.unique(y[tr])) < len(np.unique(y)) and name.startswith("SVM") is False:
+                    pass
+                m = clone(model).fit(X[tr], y[tr])
+                p = m.predict(X[te])
+                preds[name] = p
+                row["accuracy, same training set"] = round(float(np.mean(p == y[te])), 4)
+            except Exception as e:
+                row["accuracy, same training set"] = np.nan
+                row["note"] = str(e)[:80]
+            if name.startswith("SVM") and len(X) > max_svm:
+                row["accuracy, 5-fold CV (all objects)"] = np.nan
+                row["note"] = f"CV skipped above {max_svm:,} objects"
+            else:
+                try:
+                    k = min(cv, int(pd.Series(y).value_counts().min()))
+                    pc = cross_val_predict(clone(model), X, y, cv=StratifiedKFold(max(k, 2), shuffle=True,
+                                                                                  random_state=seed), n_jobs=1)
+                    row["accuracy, 5-fold CV (all objects)"] = round(float(np.mean(pc == y)), 4)
+                except Exception as e:
+                    row["accuracy, 5-fold CV (all objects)"] = np.nan
+                    row["note"] = str(e)[:80]
+        row["seconds"] = round(time.time() - t0, 1)
+        rows.append(row)
+    table = pd.DataFrame(rows)
+    if "note" not in table:
+        table["note"] = ""
+    table["note"] = table["note"].fillna("")
+    return table, preds, te
+
+
+def truth_table(y_true, y_pred, res):
+    """Confusion matrix (true class down, predicted across) with the class names of a run."""
+    names = res.class_names
+    codes = [float(c) for c in res.class_codes]
+    nm = lambda v: names[codes.index(float(v))] if float(v) in codes else "?"
+    return pd.crosstab(pd.Categorical([nm(v) for v in y_true], names),
+                       pd.Categorical([nm(v) for v in y_pred], names),
+                       rownames=["true"], colnames=["predicted"], dropna=False)
