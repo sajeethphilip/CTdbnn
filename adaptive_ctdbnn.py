@@ -5,11 +5,22 @@ Enhanced Adaptive CT-DBNN Wrapper - COMPLETE FIXED VERSION WITH EVOLUTION ANIMAT
 Shows actual tensor evolution from random orientations to orthogonal at end of training
 """
 
+# Missing or conflicting packages (for example numba older than the installed NumPy): when run as a
+# program, build or repair the DBNN environment (dbnn_env.py, default ~/.dbnn-venv) and restart in it.
+if __name__ == "__main__":
+    import os as _os, sys as _sys
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    try:
+        import dbnn_env as _dbnn_env
+        _dbnn_env.ensure_environment(__file__)
+    except ImportError:
+        pass
+
 import numpy as np
 import pandas as pd
 from typing import List, Dict, Tuple, Any, Optional
 import json
-__version__ = "2026.12.22-gaia"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2026.12.24.3"   # checked by CT_DBNN_Colab_Demo.ipynb
 import os
 import time
 import glob
@@ -35,14 +46,22 @@ except ImportError:
 # Import the enhanced ct_dbnn module
 try:
     import ct_dbnn
-except ImportError:
-    print("❌ CT-DBNN module not found. Please ensure ct_dbnn.py is in the same directory.")
+except ImportError as _e:
+    # Report the real cause: a missing ct_dbnn.py, or a package that ct_dbnn.py imports (numba, numpy, ...)
+    if getattr(_e, "name", None) == "ct_dbnn":
+        print("❌ CT-DBNN module not found. Please ensure ct_dbnn.py is in the same directory.")
+    else:
+        print(f"❌ ct_dbnn.py could not be imported: {type(_e).__name__}: {_e}")
+        if "Numba needs NumPy" in str(_e):
+            print("   This numba release is older than the installed NumPy. Upgrade numba:")
+            print("       pip install -U numba        (numba 0.68.1 supports NumPy up to 2.5)")
+            print("   or keep numba and install a NumPy it supports, e.g. pip install 'numpy<2.5'")
     exit(1)
 
 # GUI and visualization components
 try:
     import tkinter as tk
-    from tkinter import ttk, filedialog, messagebox, scrolledtext
+    from tkinter import ttk, filedialog, messagebox, scrolledtext, simpledialog
     GUI_AVAILABLE = True
 except ImportError:
     GUI_AVAILABLE = False
@@ -50,6 +69,31 @@ except ImportError:
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 from sklearn.cluster import KMeans
+
+
+# Optional companions: animated complex-space visualisations / adaptive_dbnn suite, and TOPCAT tools
+try:
+    import ctdbnn_visuals as CV
+except Exception as _e:                      # missing file or package: the rest works without it
+    CV = None
+    print(f"ℹ️ ctdbnn_visuals.py not available ({_e}); animated visualisations disabled")
+try:
+    import ctdbnn_topcat as CTOP
+except Exception as _e:
+    CTOP = None
+    print(f"ℹ️ ctdbnn_topcat.py not available ({_e}); TOPCAT and FITS/VOTable support disabled")
+
+
+def read_table_any(path):
+    """CSV/Excel here; FITS, VOTable, ECSV, Parquet, DAT through ctdbnn_topcat."""
+    p = str(path).lower()
+    if p.endswith('.csv'):
+        return pd.read_csv(path)
+    if p.endswith(('.xlsx', '.xls')):
+        return pd.read_excel(path)
+    if CTOP is not None:
+        return CTOP.read_table(path)
+    return pd.read_csv(path)
 
 
 class ModelSerializer:
@@ -278,16 +322,47 @@ class CTDBNNVisualizer:
             return
 
         # Create a snapshot of current tensor state
+        # The evolution plots read only the first few features and bins of each round's tensors, so only
+        # that corner is kept (indices unchanged). A full copy per round is (n+2)^2 (R+2)^2 (K+2) values:
+        # 0.5 GB a round at 128 bins, which ran out of memory within ~15 rounds.
+        # The cells kept are fixed for the whole run: the first 7 features and, for each, the 7 bins that hold
+        # the most objects (slot 0 keeps index 0). At 128 bins the low corner of the tensor is nearly empty,
+        # so its weights never change and every round looked the same.
+        if getattr(self, '_snap_index', None) is None or self._snap_index[2] != self.model.complex_weights.shape:
+            self._snap_index = self._occupied_index()
+        FA, BA, _ = self._snap_index
+        ix = (FA[:, None, None, None], BA[:, :, None, None], FA[None, None, :, None], BA[None, None, :, :])
+        anti = getattr(self.model, 'anti_wts', None)
         snapshot = {
             'round': round_num,
-            'complex_weights': self.model.complex_weights.copy() if self.model.complex_weights is not None else None,
-            'anti_wts': self.model.anti_wts.copy() if hasattr(self.model, 'anti_wts') and self.model.anti_wts is not None else None,
+            'complex_weights': self.model.complex_weights[ix].copy() if self.model.complex_weights is not None else None,
+            'anti_wts': anti[ix].copy() if anti is not None and anti.shape[:4] == self.model.complex_weights.shape[:4] else None,
+            'snapshot_features': FA.tolist(), 'snapshot_bins': BA.tolist(),
             'accuracy': None,  # Will be filled later
             'training_size': None  # Will be filled later
         }
 
         self.tensor_evolution_history.append(snapshot)
         print(f"📸 Captured tensor state at round {round_num}")
+
+    def _occupied_index(self, n_feat=7, n_bins=7):
+        """Tensor indices of the snapshot cells: features 1..n_feat and, per feature, its n_bins most occupied
+        bins (from the likelihood counts' diagonal i = l), each list led by index 0."""
+        W = self.model.complex_weights
+        nf, nb = W.shape[0] - 2, W.shape[1] - 2
+        feats = list(range(1, min(n_feat, nf) + 1))
+        G = getattr(self.model, 'global_anti_net', None)
+        bins = []
+        for f in feats:
+            if G is not None and G.shape[:4] == W.shape[:4]:
+                occ = np.array([G[f, b, f, b, 0] for b in range(1, nb + 1)])
+                top = np.sort(np.argsort(-occ, kind='stable')[:min(n_bins, nb)] + 1)
+            else:
+                top = np.arange(1, min(n_bins, nb) + 1)
+            bins.append([0] + top.tolist())
+        width = max(len(b) for b in bins)
+        bins = [b + [b[-1]] * (width - len(b)) for b in bins]
+        return np.array([0] + feats), np.array([[0] * width] + bins), W.shape
 
     def ensure_complex_weights(self):
         """Ensure complex_weights are available for visualization"""
@@ -467,7 +542,7 @@ class CTDBNNVisualizer:
                     name=f'Round {round_num}',
                     layout=dict(
                         title=dict(
-                            text=f'Round {round_num}/{max_round}<br>Accuracy: {snap.get("accuracy", 0):.3f} | Training Samples: {snap.get("training_size", 0)}'
+                            text=f'Round {round_num}/{max_round}<br>Test accuracy: {snap.get("accuracy") or 0:.3f} | remaining data (leave-one-out): {snap.get("pool_accuracy") or 0:.3f} | Training samples: {snap.get("training_size") or 0}'
                         )
                     )
                 ))
@@ -477,7 +552,7 @@ class CTDBNNVisualizer:
                 data=frames[0].data if frames else [],
                 layout=go.Layout(
                     title=dict(
-                        text=f'Round {self.tensor_evolution_history[0]["round"]}/{max_round}<br>Accuracy: {self.tensor_evolution_history[0].get("accuracy", 0):.3f} | Training Samples: {self.tensor_evolution_history[0].get("training_size", 0)}',
+                        text=f'Round {self.tensor_evolution_history[0]["round"]}/{max_round}<br>Test accuracy: {self.tensor_evolution_history[0].get("accuracy") or 0:.3f} | remaining data (leave-one-out): {self.tensor_evolution_history[0].get("pool_accuracy") or 0:.3f} | Training samples: {self.tensor_evolution_history[0].get("training_size") or 0}',
                         font=dict(size=16)
                     ),
                     scene=dict(
@@ -636,7 +711,9 @@ class CTDBNNVisualizer:
                 snaps, path, x_label='Round',
                 title=f'{self.dataset_name}: class orthogonality reached in each adaptive round ({mode})',
                 feature_names=adaptive_model.feature_names, class_names=classes,
-                accuracy_label='Test accuracy (remaining pool)', fmt=fmt)
+                accuracy_label=('Held-out accuracy (never counted or trained on)'
+                                if getattr(adaptive_model, 'holdout_indices', None) else 'Accuracy on the remaining data (leave-one-out)'),
+                fmt=fmt)
         if not adaptive_model.phase_epoch_histories:
             raise ValueError("No per-epoch orthogonality history. Run adaptive learning first.")
         if round_label is None:
@@ -686,7 +763,10 @@ class CTDBNNVisualizer:
                 title=f'{self.dataset_name}: feature-pair evidence after each adaptive round ({form})',
                 feature_names=adaptive_model.feature_names, class_names=classes,
                 distribution=None,
-                contamination=cont, accuracy_label='Test accuracy (remaining pool)', fmt=fmt)
+                contamination=cont,
+                accuracy_label=('Held-out accuracy (never counted or trained on)'
+                                if getattr(adaptive_model, 'holdout_indices', None) else 'Accuracy on the remaining data (leave-one-out)'),
+                fmt=fmt)
         if not adaptive_model.phase_epoch_histories:
             raise ValueError("No per-epoch history. Run adaptive learning first.")
         if round_label is None:
@@ -847,7 +927,7 @@ class CTDBNNVisualizer:
                     x=rounds,
                     y=accuracies,
                     mode='lines+markers',
-                    name='Accuracy',
+                    name='Test accuracy (remaining data, or held-out share if set)',
                     line=dict(color='green', width=3),
                     marker=dict(size=8)
                 ),
@@ -2689,7 +2769,8 @@ class AdaptiveCTDBNN:
             'smoothing_factor', 'n_jobs', 'batch_size', 'missing_value_placeholder',
             'learning_rate', 'max_epochs',
             'phase_mode', 'phase_seed', 'phase_learning_rate', 'phase_min_weight',
-            'likelihood_form', 'orthogonality_sample',
+            'likelihood_form', 'orthogonality_sample', 'label_map_file',
+            'backend', 'torch_device', 'torch_dtype', 'torch_batch_elements',
             'orthogonality_tol', 'boost_patience', 'complex_prediction'
         ]
 
@@ -2707,7 +2788,7 @@ class AdaptiveCTDBNN:
 
         # Scientifically validated default CT-DBNN configuration
         default_ctdbnn_config = {
-            'resol': 8,
+            'resol': 128,
             'use_complex_tensor': True,
             'orthogonalize_weights': True,
             'parallel_processing': True,
@@ -2727,7 +2808,8 @@ class AdaptiveCTDBNN:
         print(f"🔧 CT-DBNN Configuration: resol={ctdbnn_config['resol']}, batch_size={ctdbnn_config['batch_size']}")
 
         # Initialize the core ParallelCTDBNN model
-        self.model = ct_dbnn.ParallelCTDBNN(ctdbnn_config)
+        self.ctdbnn_config = dict(ctdbnn_config)
+        self.model = ct_dbnn.make_core_model(ctdbnn_config)      # 'backend': numba (default), torch or auto
 
         # Initialize visualizer with the core model and dataset name
         self.visualizer = CTDBNNVisualizer(self.model, dataset_name=self.dataset_name)
@@ -2760,6 +2842,8 @@ class AdaptiveCTDBNN:
         self.sample_selection_history = []
 
         # Learned-orthogonality tracking: one snapshot per round + each round's epochs
+        self.training_history = []          # training-set indices used in each round (adaptive_dbnn style)
+        self.recorder = None                # ctdbnn_visuals.EpochRecorder: model state per epoch and round
         self.phase_round_history = []
         self.phase_epoch_histories = {}
         self.round_distributions = {}
@@ -2767,6 +2851,36 @@ class AdaptiveCTDBNN:
         # Initialize label encoder for class tracking
         from sklearn.preprocessing import LabelEncoder
         self.label_encoder = LabelEncoder()
+
+    def reset_for_fresh_training(self):
+        """Start fresh: a new core model (no likelihoods, weights or class vectors from earlier training,
+        including a model loaded from file) and no earlier adaptive state (training set, best round,
+        histories). The loaded data and its label coding are kept: they are inputs, not training results."""
+        config = dict(getattr(self, 'ctdbnn_config', {}) or {})
+        if getattr(self, 'model', None) is not None and getattr(self.model, 'config', None):
+            for k in ('resol', 'backend', 'torch_device', 'torch_dtype', 'likelihood_form', 'phase_mode'):
+                if k in self.model.config:
+                    config[k] = self.model.config[k]
+        out_dir = getattr(getattr(self, 'visualizer', None), 'output_dir', None)
+        self.model = ct_dbnn.make_core_model(config)
+        self.visualizer = CTDBNNVisualizer(self.model, dataset_name=self.dataset_name)
+        if out_dir:
+            self.visualizer.output_dir = out_dir
+        if getattr(self, 'feature_names', None) is not None and hasattr(self.model, 'feature_names'):
+            self.model.feature_names = self.feature_names
+        self.training_indices, self.best_training_indices = [], []
+        self.best_accuracy = self.best_train_accuracy = self.best_test_accuracy = 0.0
+        self.best_round = self.adaptive_round = self.patience_counter = 0
+        self.round_stats, self.sample_selection_history = [], []
+        self.training_history, self.recorder = [], None
+        self.all_selected_samples = defaultdict(list)
+        self.phase_round_history, self.phase_epoch_histories, self.round_distributions = [], {}, {}
+        self.adaptive_start_time = None
+        for attr in ('best_model_state', 'best_weights', 'frozen_weights'):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+        print("🆕 Fresh start: new core model; earlier weights, likelihoods and adaptive state discarded")
+        return self
 
     def _label_map_path(self):
         """Label map to reuse: config 'label_map_file', else Models/<dataset>_labels.json if present."""
@@ -2839,6 +2953,63 @@ class AdaptiveCTDBNN:
         self.phase_round_history.append(snap)
         self.phase_epoch_histories[label] = list(getattr(self.model, 'phase_history', []))
         self.round_distributions[label] = getattr(self.model, 'orthogonality_distribution', None)
+
+    def _setup_recorder(self):
+        """EpochRecorder for the animated complex-space pages (config 'epoch_capture': key | all | rounds | off;
+        'animation_objects': objects shown, default 900)."""
+        self.model.epoch_observer = None
+        self.recorder = None
+        capture = str(self.config.get('epoch_capture', 'key')).lower()
+        if CV is None or capture == 'off':
+            return
+        try:
+            self.recorder = CV.EpochRecorder(max_display=int(self.config.get('animation_objects', 900)),
+                                             capture=capture, seed=int(self.config.get('random_state', 42) or 0))
+            self.recorder.prepare(self)
+            self.model.epoch_observer = self.recorder
+            print(f"🎞️ Recording {self.recorder.summary()['display_objects']} objects per epoch for the "
+                  f"complex-space animations ({capture})")
+        except Exception as e:
+            print(f"⚠️ Animation recorder not available: {e}")
+            self.recorder = None
+            self.model.epoch_observer = None
+
+    def visualization_root(self):
+        base = getattr(self.visualizer, 'output_dir', None) or os.path.join('visualizations', self.dataset_name or 'data')
+        return str(base)
+
+    def create_complex_space_animations(self, output_dir=None, max_frames=40):
+        """Animated pages of the classes separating in the complex plane: by round, and epoch by epoch in the
+        recorded rounds (first, best, last). Returns the paths."""
+        if CV is None or self.recorder is None or not self.recorder.ready:
+            raise ValueError("No recording: run adaptive learning with ctdbnn_visuals.py beside this file "
+                             "(config epoch_capture not 'off')")
+        out = output_dir or os.path.join(self.visualization_root(), 'complex_space')
+        paths = [CV.complex_space_animation(self.recorder, os.path.join(out, 'complex_space_rounds.html'),
+                                            level='rounds', max_frames=max_frames)]
+        for lab in self.recorder.available_rounds():
+            paths.append(CV.complex_space_animation(self.recorder, os.path.join(out, f'complex_space_epochs_{lab}.html'),
+                                                    level='epochs', round_label=lab, max_frames=max_frames))
+        for p in paths:
+            print(f"🌀 {p}")
+        return paths
+
+    def create_round_visualizations(self, output_dir=None, include_3d=True, include_gif=True):
+        """The adaptive_dbnn visualisation suite for this run (performance, sample selection, distributions,
+        3-D networks and animations, feature importance, confidence, final analysis) plus the complex-space
+        animations, with an index page. Returns the index page."""
+        if CV is None:
+            raise ValueError("ctdbnn_visuals.py is not available")
+        out = output_dir or os.path.join(self.visualization_root(), 'rounds_suite')
+        v = CV.AdaptiveRoundVisualizer(self, out, recorder=self.recorder)
+        idx = v.create_all(include_3d=include_3d, include_gif=include_gif)
+        return v.index_page(extra_dirs=[self.visualization_root()])
+
+    def predictions_table(self):
+        """Every object with features, true/predicted class, class probabilities and its role (for TOPCAT)."""
+        if CTOP is None:
+            raise ValueError("ctdbnn_topcat.py is not available")
+        return CTOP.predictions_table(self)
 
     def ensure_visualization_ready(self):
         """Ensure the model has complex_weights for visualization"""
@@ -2970,7 +3141,7 @@ class AdaptiveCTDBNN:
                     try:
                         # Scientific file reading with error handling
                         try:
-                            df = pd.read_csv(file_path)
+                            df = read_table_any(file_path)
                             has_header = True
                         except:
                             df = pd.read_csv(file_path, header=None)
@@ -3234,6 +3405,22 @@ class AdaptiveCTDBNN:
             probabilities = np.ones((len(X), n_classes)) / n_classes
             return predictions, probabilities
 
+    def _pool_scoring_loo(self):
+        return (str(self.config.get('pool_scoring', 'leave_one_out')) == 'leave_one_out'
+                and hasattr(self.model, 'predict_proba_counted'))
+
+    def _pool_proba(self, X_pool, y_pool):
+        """Probabilities for pool objects. The pool is in the likelihood counts, so by default each object is
+        scored with its own counts left out (config 'pool_scoring': 'leave_one_out'; 'plain' scores as is)."""
+        if self._pool_scoring_loo():
+            return self.model.predict_proba_counted(X_pool, y_pool)
+        return self.model.predict_proba(X_pool)
+
+    def _pool_predict(self, X_pool, y_pool):
+        if self._pool_scoring_loo():
+            return self.model.predict_counted(X_pool, y_pool)
+        return self.model.predict(X_pool)
+
     def _ensure_fresh_model_state(self):
         """
         Ensure the model is in a fresh state for the current round's training.
@@ -3278,22 +3465,50 @@ class AdaptiveCTDBNN:
         print(f"📊 Feature names: {self.feature_names}")
         print(f"🎯 Target column: {self.target_column}")
 
-        # Scientific model initialization
-        if not hasattr(self.model, 'likelihoods_computed') or not self.model.likelihoods_computed:
-            self.initialize_model()
+        # DBNN is Bayesian: the likelihoods are counted from ALL the data, adaptive learning picks the training
+        # subset from all the data, and each round is tested on the remaining data. Remaining objects are in
+        # the counts, so each is scored with its own count left out (leave-one-out, config 'pool_scoring');
+        # otherwise its own count would vote for its own class. A separate held-out share (never counted) is
+        # available for external checks with holdout_fraction > 0, but is off by default.
+        hold_frac = float(self.adaptive_config.get('holdout_fraction', self.config.get('holdout_fraction', 0.0)))
+        rng = np.random.default_rng(int(self.config.get('random_state', 42) or 42))
+        holdout = []
+        if hold_frac > 0:
+            for c in np.unique(y):
+                idx = rng.permutation(np.flatnonzero(y == c))
+                k = int(round(len(idx) * hold_frac)) if len(idx) >= 10 else 0
+                holdout.extend(idx[:k].tolist())
+        self.holdout_indices = sorted(holdout)
+        hold_set = set(self.holdout_indices)
+        counted = np.array([i for i in range(len(X)) if i not in hold_set])
+        X_hold, y_hold = X[self.holdout_indices], y[self.holdout_indices]
+        if self.holdout_indices:
+            print(f"🔒 Held out {len(self.holdout_indices)} objects ({hold_frac:.0%}): not counted, trained on or selected")
+            self.model.compute_likelihoods_only(X[counted], y[counted], self.feature_names)
+        else:
+            print(f"📚 Likelihoods counted from all {len(X)} objects; rounds are tested on the remaining data "
+                  f"({'leave-one-out' if self._pool_scoring_loo() else 'as counted'})")
+            self.model.compute_likelihoods_only(X, y, self.feature_names)
+        if hasattr(self.visualizer, '_snap_index'):
+            self.visualizer._snap_index = None
 
         # Ensure complex_weights are initialized for visualization
         self.ensure_visualization_ready()
+        self.training_history = []
+        self._setup_recorder()
 
         # STEP 1: Select initial diverse training samples scientifically
-        if hasattr(self, 'best_training_indices') and self.best_training_indices:
+        if hasattr(self, 'best_training_indices') and self.best_training_indices and \
+                not hold_set.intersection(self.best_training_indices):
             print(f"📚 Using existing best training set with {len(self.best_training_indices)} samples")
             initial_indices = self.best_training_indices.copy()
         else:
-            X_train, y_train, initial_indices = self._select_initial_training_samples(X, y)
+            X_train, y_train, sub = self._select_initial_training_samples(X[counted], y[counted])
+            initial_indices = [int(counted[i]) for i in sub]
             print(f"🎯 Selected new initial training set: {len(X_train)} samples")
 
-        remaining_indices = [i for i in range(len(X)) if i not in initial_indices]
+        _init = set(initial_indices)
+        remaining_indices = [i for i in counted.tolist() if i not in _init]
 
         print(f"📊 Initial training set: {len(initial_indices)} samples")
         print(f"📊 Remaining pool: {len(remaining_indices)} samples")
@@ -3316,6 +3531,7 @@ class AdaptiveCTDBNN:
 
         # Initialize tensor evolution tracking
         self.visualizer.tensor_evolution_history = []
+        self.round_stats = []
         self.phase_round_history = []
         self.phase_epoch_histories = {}
         self.round_distributions = {}
@@ -3342,7 +3558,9 @@ class AdaptiveCTDBNN:
                 print("🔒 Ensuring likelihoods remain frozen during training...")
                 self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=False)
 
-            # Train with current subset
+            # Train with current subset (the recorder, if any, sees every epoch)
+            if self.recorder is not None:
+                self.recorder.begin_round(f'R{round_num}', initial_indices)
             training_time = self.model.train(X_train, y_train)
             print(f"✅ Training completed in {training_time:.3f}s")
 
@@ -3380,7 +3598,7 @@ class AdaptiveCTDBNN:
             y_test = y[remaining_indices]
             if len(X_test) > 0:
                 print("📊 Calculating test accuracy with FROZEN model...")
-                test_predictions = self.model.predict(X_test)
+                test_predictions = self._pool_predict(X_test, y_test)
                 test_accuracy = accuracy_score(y_test, test_predictions)
             else:
                 test_accuracy = 1.0
@@ -3395,16 +3613,41 @@ class AdaptiveCTDBNN:
             else:
                 overall_accuracy = 0.0
 
+            # Test 4: the held-out share (never counted or trained on)
+            holdout_accuracy = (accuracy_score(y_hold, self.model.predict(X_hold))
+                                if len(self.holdout_indices) else float('nan'))
+            if len(self.holdout_indices):
+                print(f"   🔒 Held-out accuracy: {holdout_accuracy:.4f}  (rest of pool, {'leave-one-out' if self._pool_scoring_loo() else 'counted'}: {test_accuracy:.4f})")
+            # the best round is chosen on the held-out share when there is one
+            overall_accuracy_all = overall_accuracy
+            # the best round: on the remaining data (leave-one-out), or on the held-out share if one is set
+            overall_accuracy = holdout_accuracy if len(self.holdout_indices) else test_accuracy
             acid_test_history.append(overall_accuracy)
+            self.round_stats.append({'round': round_num, 'training_size': len(X_train),
+                                     'train_accuracy': float(train_accuracy), 'pool_accuracy': float(test_accuracy),
+                                     'holdout_accuracy': float(holdout_accuracy),
+                                     'overall_accuracy': float(overall_accuracy_all)})
 
             # Update last snapshot with accuracy
             if len(self.visualizer.tensor_evolution_history) > 0:
-                self.visualizer.tensor_evolution_history[-1]['accuracy'] = overall_accuracy
+                snapv = self.visualizer.tensor_evolution_history[-1]
+                snapv['accuracy'] = overall_accuracy
+                snapv['holdout_accuracy'] = holdout_accuracy
+                snapv['pool_accuracy'] = test_accuracy
 
             # Record the orthogonality this round's fresh training reached
             self.training_indices = list(initial_indices)
             trained_indices = list(initial_indices)      # the set this round was trained and evaluated on
-            self._record_phase_round(f'R{round_num}', test_accuracy, X_test, y_test)
+            self._record_phase_round(f'R{round_num}', overall_accuracy if len(self.holdout_indices) else test_accuracy,
+                                     X_test, y_test)
+            self.training_history.append(list(trained_indices))
+            if self.recorder is not None:
+                try:
+                    self.recorder.end_round(self, f'R{round_num}', self.round_stats[-1],
+                                            is_best=overall_accuracy > self.best_accuracy + min_improvement
+                                            or round_num == 1)
+                except Exception as e:
+                    print(f"   ⚠️ recorder: {e}")
             h = self.model.training_history
             if 'orthogonality_index' in h:
                 print(f"   🧭 Orthogonality index: {h['orthogonality_index']:.4f} | "
@@ -3443,7 +3686,7 @@ class AdaptiveCTDBNN:
             self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=True)
 
             # Get predictions for test data using FROZEN model
-            test_predictions = self.model.predict(X_test)
+            test_predictions = self._pool_predict(X_test, y_test)
 
             # Find misclassified samples in test pool only
             misclassified_mask = test_predictions != y_test
@@ -3464,7 +3707,7 @@ class AdaptiveCTDBNN:
                 # STEP 6: Select most divergent failed candidates from test pool
                 # Get probabilities for KL divergence calculation using FROZEN model
                 if hasattr(self.model, 'predict_proba'):
-                    test_probs = self.model.predict_proba(X_test)
+                    test_probs = self._pool_proba(X_test, y_test)
                 else:
                     n_classes = len(np.unique(y))
                     test_probs = np.ones((len(X_test), n_classes)) / n_classes
@@ -3533,8 +3776,9 @@ class AdaptiveCTDBNN:
         # Final comprehensive accuracy report using the best model
         X_train_best = X[self.best_training_indices]
         y_train_best = y[self.best_training_indices]
-        X_test_best = X[[i for i in range(len(X)) if i not in self.best_training_indices]]
-        y_test_best = y[[i for i in range(len(X)) if i not in self.best_training_indices]]
+        _best = set(self.best_training_indices)
+        _rest = [i for i in range(len(X)) if i not in _best and i not in hold_set]
+        X_test_best, y_test_best = X[_rest], y[_rest]
 
         print(f"\n📊 FINAL COMPREHENSIVE ACCURACY REPORT:")
         print(f"   🎯 Training set size: {len(X_train_best)} samples")
@@ -3546,6 +3790,7 @@ class AdaptiveCTDBNN:
 
         # Ensure proper freeze state for final training
         self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=False)
+        self.model.epoch_observer = None          # the final retrain repeats the best round: not recorded
         self.model.train(X_train_best, y_train_best)
 
         # Final scientific evaluation using ACTUAL trained model (FROZEN for prediction)
@@ -3555,10 +3800,15 @@ class AdaptiveCTDBNN:
         final_train_predictions = self.model.predict(X_train_best)
         final_train_accuracy = accuracy_score(y_train_best, final_train_predictions)
 
-        final_test_predictions = self.model.predict(X_test_best)
+        final_test_predictions = self._pool_predict(X_test_best, y_test_best)
         final_test_accuracy = accuracy_score(y_test_best, final_test_predictions)
         self.training_indices = list(self.best_training_indices)
-        self._record_phase_round('Final', final_test_accuracy, X_test_best, y_test_best)
+        self.final_holdout_accuracy = (accuracy_score(y_hold, self.model.predict(X_hold))
+                                       if len(self.holdout_indices) else float('nan'))
+        if len(self.holdout_indices):
+            print(f"🔒 Final held-out accuracy: {self.final_holdout_accuracy:.4f} on {len(self.holdout_indices)} objects")
+        self._record_phase_round('Final', self.final_holdout_accuracy if len(self.holdout_indices) else final_test_accuracy,
+                                 X_test_best, y_test_best)
         self.final_pool = (X_test_best, y_test_best)
 
         # Calculate final overall accuracy scientifically
@@ -3568,10 +3818,13 @@ class AdaptiveCTDBNN:
         print(f"📊 FINAL ACCURACIES (Using FROZEN trained model):")
         print(f"   🎯 Final training accuracy: {final_train_accuracy:.4f}")
         print(f"   📊 Final test accuracy: {final_test_accuracy:.4f}")
-        print(f"   🧪 Final overall accuracy: {final_overall_accuracy:.4f} (weighted)")
+        print(f"   🧪 All objects (training + remaining, weighted): {final_overall_accuracy:.4f}")
+        print(f"   ✅ Test accuracy, remaining data (leave-one-out): {final_test_accuracy:.4f} on {len(X_test_best)} objects")
 
-        # Update best accuracies with final values
-        self.best_accuracy = final_overall_accuracy
+        # The model's accuracy is the test accuracy: on the held-out share if one was set aside, otherwise on
+        # the remaining data (the training objects are not a test)
+        self.final_overall_accuracy = final_overall_accuracy
+        self.best_accuracy = (self.final_holdout_accuracy if len(self.holdout_indices) else final_test_accuracy)
         self.best_train_accuracy = final_train_accuracy
         self.best_test_accuracy = final_test_accuracy
 
@@ -3584,8 +3837,8 @@ class AdaptiveCTDBNN:
             # Update visualizer with the latest model state
             self.visualizer.model = self.model
 
-            final_all_predictions = self.model.predict(X)
-            self.visualizer.create_visualizations(X, y, final_all_predictions)
+            # scored on the remaining data, leave-one-out: these objects are in the likelihood counts
+            self.visualizer.create_visualizations(X_test_best, y_test_best, final_test_predictions)
             print("✅ Scientific visualizations created successfully")
         except Exception as e:
             print(f"⚠️ Error during visualization: {e}")
@@ -3632,6 +3885,9 @@ class AdaptiveCTDBNN:
             'final_training_size': len(self.best_training_indices),
             'final_test_size': (len(self.X_full) - len(self.best_training_indices)) if hasattr(self, 'X_full') else 0,
             'best_overall_accuracy': float(self.best_accuracy),
+            'accuracy_tested_on': ('held-out share' if len(getattr(self, 'holdout_indices', [])) else
+                                   'remaining data, leave-one-out'),
+            'all_objects_accuracy_weighted': float(getattr(self, 'final_overall_accuracy', float('nan'))),
             'best_train_accuracy': float(self.best_train_accuracy),
             'best_test_accuracy': float(self.best_test_accuracy),
             'best_round': self.best_round,
@@ -3668,7 +3924,8 @@ class AdaptiveCTDBNN:
 
         print(f"   🎯 Best training accuracy: {report['best_train_accuracy']:.4f}")
         print(f"   📊 Best test accuracy: {report['best_test_accuracy']:.4f}")
-        print(f"   🧪 Best overall accuracy: {report['best_overall_accuracy']:.4f} (weighted)")
+        print(f"   🧪 Test accuracy: {report['best_overall_accuracy']:.4f} "
+              f"({'held-out share' if len(getattr(self, 'holdout_indices', [])) else 'remaining data, leave-one-out'})")
         print(f"   Achieved in round: {report['best_round']}")
         print(f"   Total rounds: {report['total_rounds']}")
         print(f"   Total time: {report['total_time']}")
@@ -3765,24 +4022,15 @@ class AdaptiveCTDBNN:
             true_class = y_remaining[idx_in_remaining]
             pred_class = predictions[idx_in_remaining]
 
-            # Convert class labels to 0-based indices for array access
-            true_class_idx_result = np.where(unique_classes == true_class)[0]
-            pred_class_idx_result = np.where(unique_classes == pred_class)[0]
-
-            # Check if we found valid indices
-            if len(true_class_idx_result) == 0 or len(pred_class_idx_result) == 0:
+            # The probability columns are the model's K classes (slots 1..K), not the classes still in the
+            # remaining pool: once every object of a class is in training, that class is absent from the pool
+            # but still a column (and a possible wrong prediction). Index the true class by its model slot.
+            pred_dist = np.asarray(probabilities[idx_in_remaining], dtype=float).reshape(-1)
+            true_slot = int(self.model._encode_targets_to_k([true_class])[0])   # 1..K, 0 = unknown
+            if true_slot < 1 or true_slot > len(pred_dist):
                 continue
-
-            true_class_idx = true_class_idx_result[0]
-            pred_class_idx = pred_class_idx_result[0]
-
-            # Calculate KL divergence
-            true_dist = np.zeros(len(unique_classes))
-            pred_dist = np.zeros(len(unique_classes))
-
-            # Create probability distributions
-            true_dist[true_class_idx] = 1.0
-            pred_dist = probabilities[idx_in_remaining]
+            true_dist = np.zeros(len(pred_dist))
+            true_dist[true_slot - 1] = 1.0
 
             # Add small epsilon to avoid log(0)
             epsilon = 1e-10
@@ -3909,6 +4157,21 @@ class AdaptiveCTDBNN:
         accuracy = self.model.evaluate(X_test, y_test)
         print(f"📊 Evaluation accuracy: {accuracy:.4f}")
         return accuracy
+
+    def remaining_data(self):
+        """The test set of a trained model: the held-out share if one was set aside, else every object not in the
+        training set. Returns (X, y, predictions, label); remaining objects are scored leave-one-out, since
+        their own counts are in the likelihoods."""
+        X = np.asarray(self.X_full, dtype=float)
+        y = np.asarray(self.y_full, dtype=float)
+        hold = list(getattr(self, 'holdout_indices', []) or [])
+        if hold:
+            idx = np.asarray(hold, int)
+            return X[idx], y[idx], self.model.predict(X[idx]), 'held-out share'
+        train = set(int(i) for i in (getattr(self, 'best_training_indices', None) or
+                                     getattr(self, 'training_indices', None) or []))
+        idx = np.array([i for i in range(len(X)) if i not in train], dtype=int)
+        return X[idx], y[idx], self._pool_predict(X[idx], y[idx]), 'remaining data, leave-one-out'
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         """
@@ -4041,9 +4304,23 @@ class AdaptiveCTDBNNGUI:
         # Learned orthogonality settings
         self.phase_mode_var = tk.StringVar(value="imposed")
         self.likelihood_form_var = tk.StringVar(value="class_conditional")
+        self.backend_var = tk.StringVar(value="numba")
+        # Model choice: CT-DBNN (this program), Convex-T DBNN (convex_dbnn.py), IDBNN adbnn (via dbnn_models.py)
+        self.model_choice_var = tk.StringVar(value="CT-DBNN")
+        self.idbnn_dir_var = tk.StringVar(value="IDBNN")
+        self.cdbnn_epochs_var = tk.StringVar(value="20")
+        self.cdbnn_classifier_var = tk.StringVar(value="IDBNN adbnn")   # trains on the cdbnn image features
+        self._cdbnn_loaded_from = None
         self.phase_seed_var = tk.StringVar(value="42")
         self.phase_rate_var = tk.StringVar(value="0.3")
         self.phase_viz_format_var = tk.StringVar(value="html")
+        self.epoch_capture_var = tk.StringVar(value="key")
+        self.topcat_path_var = tk.StringVar(value=os.environ.get("TOPCAT_JAR", os.environ.get("TOPCAT", "")))
+        self.topcat_format_var = tk.StringVar(value="vot")
+        self.use_samp_var = tk.BooleanVar(value=True)
+        self.expr_name_var = tk.StringVar()
+        self.expr_var = tk.StringVar()
+        self.topcat_integration = None
 
         # Initialize the missing configuration variable
         self.config_vars["adaptive_initial_samples_per_class"] = tk.StringVar(value="5")
@@ -4072,10 +4349,15 @@ class AdaptiveCTDBNNGUI:
         self.training_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.training_tab, text="🚀 Training & Evaluation")
 
+        # TOPCAT and column tools
+        self.topcat_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.topcat_tab, text="🔭 TOPCAT & Columns")
+
         # Setup each tab
         self.setup_data_tab()
         self.setup_hyperparameters_tab()
         self.setup_training_tab()
+        self.setup_topcat_tab()
 
         # Status bar
         self.status_var = tk.StringVar(value="Ready")
@@ -4094,6 +4376,11 @@ class AdaptiveCTDBNNGUI:
 
         ttk.Button(dataset_frame, text="Browse", command=self.browse_data_file).grid(row=0, column=2, padx=5)
         ttk.Button(dataset_frame, text="Load Data", command=self.load_data_file).grid(row=0, column=3, padx=5)
+        ttk.Button(dataset_frame, text="Image Folder (cdbnn)...", command=self.load_images_with_cdbnn).grid(row=0, column=4, padx=5)
+        ttk.Label(dataset_frame, text="Images: one sub-folder per class, named after the class",
+                  foreground="gray").grid(row=1, column=1, sticky=tk.W, padx=5)
+        ttk.Label(dataset_frame, text="cdbnn epochs:").grid(row=1, column=3, sticky=tk.E, padx=5)
+        ttk.Entry(dataset_frame, textvariable=self.cdbnn_epochs_var, width=6).grid(row=1, column=4, sticky=tk.W, padx=5)
 
         # Feature selection frame
         feature_frame = ttk.LabelFrame(self.data_tab, text="Feature Selection", padding="10")
@@ -4183,7 +4470,7 @@ class AdaptiveCTDBNNGUI:
 
         # Core parameters
         core_params = [
-            ("resol", "Resolution:", "8", "Number of bins for feature discretization"),
+            ("resol", "Resolution:", "128", "Bins per feature (at least 64; 128 recommended for colours)"),
             ("learning_rate", "Learning Rate:", "0.01", "Learning rate for optimization"),
             ("max_epochs", "Max Epochs:", "100", "Maximum training epochs"),
             ("batch_size", "Batch Size:", "32", "Batch size for training"),
@@ -4224,11 +4511,17 @@ class AdaptiveCTDBNNGUI:
         ttk.Label(core_frame, text="Phase Seed:").grid(row=orth_row + 2, column=0, sticky=tk.W, padx=5, pady=2)
         ttk.Entry(core_frame, textvariable=self.phase_seed_var, width=12).grid(row=orth_row + 2, column=1, padx=5, pady=2)
         ttk.Label(core_frame, text="Seed for the random start ('None' = different every round)",
-                  foreground="gray").grid(row=orth_row + 1, column=2, columnspan=2, sticky=tk.W, padx=5, pady=2)
-        ttk.Label(core_frame, text="Orthogonalisation Rate:").grid(row=orth_row + 2, column=0, sticky=tk.W, padx=5, pady=2)
-        ttk.Entry(core_frame, textvariable=self.phase_rate_var, width=12).grid(row=orth_row + 2, column=1, padx=5, pady=2)
-        ttk.Label(core_frame, text="Step size for rotating class vectors apart",
                   foreground="gray").grid(row=orth_row + 2, column=2, columnspan=2, sticky=tk.W, padx=5, pady=2)
+        ttk.Label(core_frame, text="Orthogonalisation Rate:").grid(row=orth_row + 3, column=0, sticky=tk.W, padx=5, pady=2)
+        ttk.Entry(core_frame, textvariable=self.phase_rate_var, width=12).grid(row=orth_row + 3, column=1, padx=5, pady=2)
+        ttk.Label(core_frame, text="Step size for rotating class vectors apart",
+                  foreground="gray").grid(row=orth_row + 3, column=2, columnspan=2, sticky=tk.W, padx=5, pady=2)
+        ttk.Label(core_frame, text="Backend:").grid(row=orth_row + 4, column=0, sticky=tk.W, padx=5, pady=2)
+        ttk.Combobox(core_frame, textvariable=self.backend_var, values=["numba", "torch", "auto"],
+                     width=10, state="readonly").grid(row=orth_row + 4, column=1, padx=5, pady=2)
+        ttk.Label(core_frame, text="numba = compiled CPU code; torch = PyTorch, on the GPU when present "
+                                   "(ct_dbnn_torch.py); auto = torch if a GPU is found",
+                  foreground="gray").grid(row=orth_row + 4, column=2, columnspan=2, sticky=tk.W, padx=5, pady=2)
 
         # Adaptive Learning Parameters Frame
         adaptive_frame = ttk.LabelFrame(scrollable_frame, text="Adaptive Learning Parameters", padding="10")
@@ -4256,7 +4549,8 @@ class AdaptiveCTDBNNGUI:
             ("min_improvement", "Min Improvement:", "0.001", "Minimum improvement threshold"),
             ("confidence_threshold", "Confidence Threshold:", "0.8", "Confidence threshold for predictions"),
             ("diversity_weight", "Diversity Weight:", "0.3", "Weight for diversity in sample selection"),
-            ("uncertainty_weight", "Uncertainty Weight:", "0.7", "Weight for uncertainty in sample selection")
+            ("uncertainty_weight", "Uncertainty Weight:", "0.7", "Weight for uncertainty in sample selection"),
+            ("holdout_fraction", "Held-out share:", "0", "0 (default): all data counted, rounds tested on the remaining data (leave-one-out); >0 sets an external check aside")
         ]
 
         for i, (key, label, default, help_text) in enumerate(adaptive_params):
@@ -4306,6 +4600,22 @@ class AdaptiveCTDBNNGUI:
                   command=self.run_adaptive_learning, width=18).pack(side=tk.LEFT, padx=2)
         ttk.Button(control_frame, text="Evaluate Model",
                   command=self.evaluate_model, width=15).pack(side=tk.LEFT, padx=2)
+        ttk.Button(control_frame, text="Start Fresh Training",
+                  command=self.start_fresh_training, width=20).pack(side=tk.LEFT, padx=2)
+
+        model_frame = ttk.LabelFrame(self.training_tab, text="Model", padding="10")
+        model_frame.pack(fill=tk.X, pady=5)
+        ttk.Label(model_frame, text="Model:").pack(side=tk.LEFT, padx=2)
+        ttk.Combobox(model_frame, textvariable=self.model_choice_var, width=16, state="readonly",
+                     values=["CT-DBNN", "Convex-T DBNN", "IDBNN adbnn", "cdbnn (images)"]).pack(side=tk.LEFT, padx=2)
+        ttk.Label(model_frame, text="cdbnn features ->").pack(side=tk.LEFT, padx=(12, 2))
+        ttk.Combobox(model_frame, textvariable=self.cdbnn_classifier_var, width=14, state="readonly",
+                     values=["IDBNN adbnn", "CT-DBNN", "Convex-T DBNN"]).pack(side=tk.LEFT, padx=2)
+        ttk.Label(model_frame, text="IDBNN folder (adbnn, cdbnn):").pack(side=tk.LEFT, padx=(12, 2))
+        ttk.Entry(model_frame, textvariable=self.idbnn_dir_var, width=30).pack(side=tk.LEFT, padx=2)
+        ttk.Button(model_frame, text="Browse", command=lambda: self.idbnn_dir_var.set(
+            filedialog.askdirectory(title="Folder of a clone of github.com/sajeethphilip/IDBNN") or self.idbnn_dir_var.get())
+                   ).pack(side=tk.LEFT, padx=2)
 
         # Prediction frame
         prediction_frame = ttk.LabelFrame(self.training_tab, text="Prediction", padding="10")
@@ -4373,6 +4683,20 @@ class AdaptiveCTDBNNGUI:
         ttk.Combobox(phase_frame, textvariable=self.phase_viz_format_var, values=["html", "png"],
                      width=6, state="readonly").pack(side=tk.LEFT, padx=2)
 
+        # Animated complex-space pages and the adaptive_dbnn round suite
+        anim_frame = ttk.Frame(viz_frame)
+        anim_frame.pack(fill=tk.X, pady=2)
+        ttk.Label(anim_frame, text="Animated:", font=('Arial', 9, 'bold')).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(anim_frame, text="🌀 Complex Space by Epoch",
+                   command=lambda: self.show_complex_space('epochs'), width=24).pack(side=tk.LEFT, padx=2)
+        ttk.Button(anim_frame, text="🌀 Complex Space by Round",
+                   command=lambda: self.show_complex_space('rounds'), width=24).pack(side=tk.LEFT, padx=2)
+        ttk.Button(anim_frame, text="🧰 Round Analysis Suite",
+                   command=self.show_round_suite, width=20).pack(side=tk.LEFT, padx=2)
+        ttk.Label(anim_frame, text="Record epochs:").pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Combobox(anim_frame, textvariable=self.epoch_capture_var, values=["key", "all", "rounds", "off"],
+                     width=7, state="readonly").pack(side=tk.LEFT, padx=2)
+
         # Advanced visualizations row
         advanced_frame = ttk.Frame(viz_frame)
         advanced_frame.pack(fill=tk.X, pady=2)
@@ -4419,7 +4743,8 @@ class AdaptiveCTDBNNGUI:
         """Browse for data file."""
         file_path = filedialog.askopenfilename(
             title="Select Data File",
-            filetypes=[("CSV files", "*.csv"), ("Excel files", "*.xlsx"), ("All files", "*.*")]
+            filetypes=(CTOP.TABLE_TYPES if CTOP is not None else
+                       [("CSV files", "*.csv"), ("Excel files", "*.xlsx"), ("All files", "*.*")])
         )
         if file_path:
             self.data_file_var.set(file_path)
@@ -4430,20 +4755,21 @@ class AdaptiveCTDBNNGUI:
             self.load_configuration_for_file(file_path)
 
     def load_data_file(self):
-        """Load data file and populate feature selection."""
+        """Load data file and populate feature selection. A folder of class sub-folders is taken as images
+        and goes through cdbnn feature extraction first."""
         file_path = self.data_file_var.get()
+        if file_path and os.path.isdir(file_path):
+            return self.load_image_folder(file_path)
         if not file_path or not os.path.exists(file_path):
             messagebox.showwarning("Warning", "Please select a valid data file.")
             return
 
         try:
-            # Load data
-            if file_path.endswith('.csv'):
-                df = pd.read_csv(file_path)
-            elif file_path.endswith('.xlsx'):
-                df = pd.read_excel(file_path)
-            else:
-                messagebox.showerror("Error", "Unsupported file format.")
+            # Load data: CSV, Excel, FITS, VOTable, ECSV, Parquet, DAT
+            try:
+                df = read_table_any(file_path)
+            except Exception as e:
+                messagebox.showerror("Error", f"Could not read {os.path.basename(file_path)}:\n{e}")
                 return
 
             self.current_data_file = file_path
@@ -4457,6 +4783,8 @@ class AdaptiveCTDBNNGUI:
 
             self.data_loaded = True
             self.log_output(f"✅ Data loaded successfully: {len(df)} samples, {len(df.columns)} columns")
+            if CTOP is not None:
+                self.topcat_refresh_stats()
 
         except Exception as e:
             self.log_output(f"❌ Error loading data: {e}")
@@ -4601,7 +4929,7 @@ Data Types:
 
             # Initialize adaptive model
             dataset_name = os.path.splitext(os.path.basename(self.current_data_file))[0]
-            self.adaptive_model = AdaptiveCTDBNN(dataset_name)
+            self.adaptive_model = AdaptiveCTDBNN(dataset_name, {'epoch_capture': self.epoch_capture_var.get()})
 
             # Load data with selected features
             success = self.adaptive_model.load_and_preprocess_data(
@@ -4634,7 +4962,7 @@ Data Types:
             self.initial_samples_var.set("5")
 
             # CT-DBNN Core defaults
-            self.config_vars["ctdbnn_resol"].set("8")
+            self.config_vars["ctdbnn_resol"].set("128")
             self.config_vars["ctdbnn_learning_rate"].set("0.01")
             self.config_vars["ctdbnn_max_epochs"].set("100")
             self.config_vars["ctdbnn_batch_size"].set("32")
@@ -4646,6 +4974,7 @@ Data Types:
             self.parallel_var.set(True)
             self.phase_mode_var.set("imposed")
             self.likelihood_form_var.set("class_conditional")
+            self.backend_var.set("numba")
             self.phase_seed_var.set("42")
             self.phase_rate_var.set("0.3")
 
@@ -4717,6 +5046,7 @@ Data Types:
                     'confidence_threshold': float(self.config_vars["adaptive_confidence_threshold"].get()),
                     'diversity_weight': float(self.config_vars["adaptive_diversity_weight"].get()),
                     'uncertainty_weight': float(self.config_vars["adaptive_uncertainty_weight"].get()),
+                    'holdout_fraction': float(self.config_vars["adaptive_holdout_fraction"].get()) if "adaptive_holdout_fraction" in self.config_vars else 0.0,
                     'enable_acid_test': self.enable_acid_var.get(),
                     'class_balancing': self.class_balance_var.get(),
                     'hard_sample_mining': self.hard_mining_var.get(),
@@ -4947,7 +5277,7 @@ Data Types:
 
                 if 'ctdbnn_config' in config:
                     ctdbnn_config = config['ctdbnn_config']
-                    self.config_vars["ctdbnn_resol"].set(str(ctdbnn_config.get('resol', 8)))
+                    self.config_vars["ctdbnn_resol"].set(str(ctdbnn_config.get('resol', 128)))
                     self.config_vars["ctdbnn_learning_rate"].set(str(ctdbnn_config.get('learning_rate', 0.01)))
                     self.config_vars["ctdbnn_max_epochs"].set(str(ctdbnn_config.get('max_epochs', 100)))
                     self.config_vars["ctdbnn_batch_size"].set(str(ctdbnn_config.get('batch_size', 32)))
@@ -4956,6 +5286,7 @@ Data Types:
 
                     self.phase_mode_var.set(ctdbnn_config.get('phase_mode', 'imposed'))
                     self.likelihood_form_var.set(ctdbnn_config.get('likelihood_form', 'class_conditional'))
+                    self.backend_var.set(ctdbnn_config.get('backend', 'numba'))
                     self.phase_seed_var.set(str(ctdbnn_config.get('phase_seed', 42)))
                     self.phase_rate_var.set(str(ctdbnn_config.get('phase_learning_rate', 0.3)))
                     self.use_complex_var.set(ctdbnn_config.get('use_complex_tensor', True))
@@ -4998,6 +5329,7 @@ Data Types:
         return {
             'phase_mode': self.phase_mode_var.get(),
             'likelihood_form': self.likelihood_form_var.get(),
+            'backend': self.backend_var.get(),
             'phase_seed': None if seed.lower() in ('', 'none') else int(seed),
             'phase_learning_rate': float(self.phase_rate_var.get()),
         }
@@ -5005,7 +5337,9 @@ Data Types:
     def apply_hyperparameters(self):
         """Apply current hyperparameters to the model."""
         if not self.data_loaded or self.adaptive_model is None:
-            messagebox.showwarning("Warning", "Please load data and apply feature selection first.")
+            messagebox.showwarning("Warning", "Please load data and apply feature selection first "
+                                              "(for images: choose 'cdbnn (images)' in the Model box and press Run, "
+                                              "or use Image Folder on the Data tab).")
             return
 
         try:
@@ -5038,6 +5372,7 @@ Data Types:
                 'confidence_threshold': float(self.config_vars["adaptive_confidence_threshold"].get()),
                 'diversity_weight': float(self.config_vars["adaptive_diversity_weight"].get()),
                 'uncertainty_weight': float(self.config_vars["adaptive_uncertainty_weight"].get()),
+                    'holdout_fraction': float(self.config_vars["adaptive_holdout_fraction"].get()) if "adaptive_holdout_fraction" in self.config_vars else 0.0,
                 'enable_acid_test': self.enable_acid_var.get(),
                 'class_balancing': self.class_balance_var.get(),
                 'hard_sample_mining': self.hard_mining_var.get(),
@@ -5054,7 +5389,7 @@ Data Types:
             self.log_output(f"   Resolution: {self.config_vars['ctdbnn_resol'].get()}")
             self.log_output(f"   Max Samples/Round: {self.max_samples_var.get()}")
             self.log_output(f"   Selection Strategy: {self.selection_strategy_var.get()}")
-            self.log_output(f"   Likelihood: {self.likelihood_form_var.get()} | Class vectors: {self.phase_mode_var.get()} "
+            self.log_output(f"   Backend: {self.backend_var.get()} | Likelihood: {self.likelihood_form_var.get()} | Class vectors: {self.phase_mode_var.get()} "
                             f"(seed {self.phase_seed_var.get()}, rate {self.phase_rate_var.get()})")
 
         except Exception as e:
@@ -5063,8 +5398,12 @@ Data Types:
 
     def initialize_model(self):
         """Initialize the model."""
+        if self.model_choice_var.get() == "cdbnn (images)" and (not self.data_loaded or self.adaptive_model is None):
+            return self.run_cdbnn_model()
         if not self.data_loaded or self.adaptive_model is None:
-            messagebox.showwarning("Warning", "Please load data and apply feature selection first.")
+            messagebox.showwarning("Warning", "Please load data and apply feature selection first "
+                                              "(for images: choose 'cdbnn (images)' in the Model box and press Run, "
+                                              "or use Image Folder on the Data tab).")
             return
 
         try:
@@ -5136,20 +5475,17 @@ Data Types:
             self.results_text.insert(tk.END, "-" * 40 + "\n")
 
             # Header
-            self.results_text.insert(tk.END, "Round  Train Size  Train Acc  Test Acc   New Samples  Improvement\n")
-            self.results_text.insert(tk.END, "-" * 60 + "\n")
+            has_hold = any(np.isfinite(st.get('holdout_accuracy', float('nan'))) for st in round_stats)
+            self.results_text.insert(tk.END, "Round  Train size  Train acc  Remaining data acc (leave-one-out)"
+                                     + ("  Held-out acc" if has_hold else "") + "\n")
+            self.results_text.insert(tk.END, "-" * 66 + "\n")
 
             # Data rows
             for stat in round_stats:
-                round_num = stat.get('round', 0)
-                train_size = stat.get('training_size', 0)
-                train_acc = stat.get('train_accuracy', 0.0)
-                test_acc = stat.get('test_accuracy', 0.0)
-                new_samples = stat.get('new_samples', 0)
-                improvement = stat.get('improvement', 0.0)
-
-                # Format the row
-                row = f"{round_num:2d}     {train_size:4d}       {train_acc:.4f}    {test_acc:.4f}      {new_samples:2d}          {improvement:+.4f}\n"
+                row = (f"{stat.get('round', 0):3d}    {stat.get('training_size', 0):8d}   {stat.get('train_accuracy', 0.0):.4f}"
+                       f"     {stat.get('pool_accuracy', 0.0):.4f}"
+                       + (f"                          {stat.get('holdout_accuracy', float('nan')):.4f}" if has_hold else "")
+                       + "\n")
                 self.results_text.insert(tk.END, row)
 
             self.results_text.insert(tk.END, "\n")
@@ -5222,7 +5558,11 @@ Data Types:
         self.results_text.config(state=tk.DISABLED)
 
     def run_adaptive_learning(self):
-        """Run adaptive learning."""
+        """Run adaptive learning with the model chosen in the Model box."""
+        if self.model_choice_var.get() == "cdbnn (images)":
+            return self.run_cdbnn_model()
+        if self.model_choice_var.get() != "CT-DBNN":
+            return self.run_other_model()
         if not self.data_loaded or self.adaptive_model is None:
             messagebox.showwarning("Warning", "Please load data, apply feature selection, and initialize model first.")
             return
@@ -5311,11 +5651,11 @@ Data Types:
             return
 
         try:
-            self.log_output("🧪 Testing model on current data...")
-            predictions = self.adaptive_model.predict(self.adaptive_model.X_full)
-            accuracy = accuracy_score(self.adaptive_model.y_full, predictions)
+            self.log_output("🧪 Testing model on the data it did not train on...")
+            Xr, yr, predictions, what = self.adaptive_model.remaining_data()
+            accuracy = accuracy_score(yr, predictions)
 
-            self.log_output(f"🎯 Test accuracy: {accuracy:.4f}")
+            self.log_output(f"🎯 Test accuracy: {accuracy:.4f} on {len(yr)} objects ({what})")
             self.log_output(f"📊 Sample predictions: {predictions[:10]}...")
 
         except Exception as e:
@@ -5332,8 +5672,9 @@ Data Types:
             self.log_output("📊 Generating basic visualizations...")
             # Create basic visualizations
             self.adaptive_model.visualizer.plot_class_distribution(self.adaptive_model.y_full)
-            predictions = self.adaptive_model.predict(self.adaptive_model.X_full)
-            self.adaptive_model.visualizer.plot_confusion_matrix(self.adaptive_model.y_full, predictions)
+            Xr, yr, predictions, what = self.adaptive_model.remaining_data()
+            self.adaptive_model.visualizer.plot_confusion_matrix(yr, predictions)
+            self.log_output(f"   (confusion matrix on {len(yr)} objects: {what})")
 
             self.log_output("✅ Basic visualizations created")
             self.log_output("   - Class distribution")
@@ -5356,12 +5697,9 @@ Data Types:
             self.adaptive_model.ensure_visualization_ready()
 
             # Create comprehensive visualizations
-            predictions = self.adaptive_model.predict(self.adaptive_model.X_full)
-            self.adaptive_model.visualizer.create_visualizations(
-                self.adaptive_model.X_full,
-                self.adaptive_model.y_full,
-                predictions
-            )
+            Xr, yr, predictions, what = self.adaptive_model.remaining_data()
+            self.adaptive_model.visualizer.create_visualizations(Xr, yr, predictions)
+            self.log_output(f"   (scored on {len(yr)} objects: {what})")
 
             self.log_output("✅ All advanced visualizations created!")
             self.log_output("📁 Check the 'visualizations' directory for:")
@@ -5429,6 +5767,392 @@ Data Types:
         if messagebox.askokcancel("Exit", "Are you sure you want to exit?"):
             self.root.quit()
 
+    def start_fresh_training(self):
+        """Discard every result of earlier training (weights, likelihoods, class vectors, a model loaded
+        from file, the adaptive training set and histories) and run adaptive learning from scratch."""
+        if self.model_choice_var.get() == "cdbnn (images)" and (not self.data_loaded or self.adaptive_model is None):
+            return self.run_cdbnn_model()
+        if not self.data_loaded or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "Please load data and apply feature selection first "
+                                              "(for images: choose 'cdbnn (images)' in the Model box and press Run, "
+                                              "or use Image Folder on the Data tab).")
+            return
+        if self.model_choice_var.get() == "CT-DBNN":
+            if not messagebox.askyesno("Start fresh training",
+                                       "Discard the current CT-DBNN weights, likelihoods and adaptive training "
+                                       "set, and train from scratch? The loaded data are kept."):
+                return
+            try:
+                self.apply_hyperparameters()
+            except Exception:
+                pass
+            self.adaptive_model.reset_for_fresh_training()
+            self.model_trained = False
+            self.log_output("🆕 Fresh start: earlier training discarded")
+        else:
+            self.log_output(f"🆕 {self.model_choice_var.get()} always starts from scratch")
+        self.run_adaptive_learning()
+
+    def _loaded_table(self):
+        am = self.adaptive_model
+        df = getattr(am, 'original_data', None)
+        if df is None:
+            raise RuntimeError("no data loaded")
+        target = am.target_column
+        feats = list(am.feature_names or [c for c in df.columns if c != target])
+        return df, target, feats
+
+    def run_other_model(self):
+        """Train Convex-T DBNN or IDBNN adbnn on the loaded data (dbnn_models.py)."""
+        if not self.data_loaded or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "Please load data and apply feature selection first "
+                                              "(for images: choose 'cdbnn (images)' in the Model box and press Run, "
+                                              "or use Image Folder on the Data tab).")
+            return
+        try:
+            import dbnn_models
+            df, target, feats = self._loaded_table()
+            name = self.adaptive_model.dataset_name or "dataset"
+            choice = self.model_choice_var.get()
+            bins = int(self.config_vars["ctdbnn_resol"].get()) if "ctdbnn_resol" in self.config_vars else 128
+            try:
+                rounds = int(self.max_rounds_var.get())
+            except Exception:
+                rounds = 50
+            log = lambda m: (self.log_output(str(m)), self.root.update_idletasks())
+            self.log_output(f"🚀 {choice} on {len(df):,} objects, {len(feats)} features, {bins} bins")
+            if choice == "Convex-T DBNN":
+                res = dbnn_models.run_convex(df[feats + [target]], target, feats, out_dir=f"convex_{name}",
+                                             bins=bins, adaptive=True, rounds=rounds, log=log)
+            else:
+                path = f"adbnn_{name}_input.csv"
+                df[feats + [target]].to_csv(path, index=False)
+                res = dbnn_models.run_adbnn(path, target, self.idbnn_dir_var.get(), feats, out_dir=f"adbnn_{name}",
+                                            bins=bins, rounds=rounds, log=log)
+            self.results_text.config(state=tk.NORMAL)
+            self.results_text.delete(1.0, tk.END)
+            self.results_text.insert(tk.END, f"🏆 {choice} RESULTS\n" + "=" * 60 + "\n\n")
+            for k, v in res.items():
+                self.results_text.insert(tk.END, f"{k}: {v}\n")
+            self.results_text.config(state=tk.DISABLED)
+            self.log_output(f"✅ {choice}: accuracy {res['test_accuracy']:.4f} on {res['test_objects']:,} "
+                            f"{res.get('test', 'remaining objects it did not train on')}")
+        except Exception as e:
+            self.log_output(f"❌ {self.model_choice_var.get()} failed: {e}")
+            traceback.print_exc()
+
+    def load_images_with_cdbnn(self):
+        """Choose an image folder (one sub-folder per class, named after the class) and load its cdbnn features."""
+        folder = filedialog.askdirectory(title="Image folder: one sub-folder per class, named after the class")
+        if folder:
+            self.load_image_folder(folder)
+
+    def load_image_folder(self, folder):
+        """Images in class-named sub-folders -> IDBNN cdbnn.py autoencoder features -> loaded as the data,
+        with the class names as the target and every feature selected."""
+        try:
+            import dbnn_models
+            try:
+                root, counts = dbnn_models.scan_image_folder(folder)
+            except Exception as e:
+                self.log_output(f"❌ {e}")
+                messagebox.showwarning("Image folder", str(e))
+                return False
+            self._cdbnn_last_folder = folder
+            self.log_output(f"🖼️ {sum(counts.values()):,} images in {len(counts)} classes: " +
+                            ", ".join(f"{k} ({v})" for k, v in counts.items()))
+            idbnn = dbnn_models.find_idbnn(self.idbnn_dir_var.get())
+            if idbnn is None:
+                self.log_output("📁 cdbnn.py not found: choose the IDBNN folder (a clone of github.com/sajeethphilip/IDBNN)")
+                pick = filedialog.askdirectory(title="IDBNN folder (the clone of github.com/sajeethphilip/IDBNN with cdbnn.py)")
+                idbnn = dbnn_models.find_idbnn(pick) if pick else None
+                if idbnn is None:
+                    messagebox.showwarning("IDBNN folder", "cdbnn.py was not found. Set the IDBNN folder (a clone of "
+                                                           "github.com/sajeethphilip/IDBNN) in the Model box on the "
+                                                           "Training tab, then press Run again.")
+                    self.log_output("❌ No IDBNN folder with cdbnn.py: image features cannot be extracted")
+                    return False
+            self.idbnn_dir_var.set(idbnn)
+            self.log_output(f"📁 IDBNN folder: {idbnn}")
+            self.log_output(f"🖼️ Extracting cdbnn features from {folder} ...")
+            csv, target = dbnn_models.extract_cdbnn_features(
+                folder, self.idbnn_dir_var.get(), epochs=int(self.cdbnn_epochs_var.get() or 20),
+                log=lambda m: (self.log_output(str(m)), self.root.update_idletasks()))
+            self.data_file_var.set(csv)
+            self.target_var.set(target)
+            self.load_data_file()
+            self.target_var.set(target)
+            self.apply_feature_selection()
+            self._cdbnn_loaded_from = os.path.abspath(folder)
+            self.log_output(f"✅ cdbnn features loaded from {csv} (target: class folder names); choose a model and run")
+            return True
+        except Exception as e:
+            self.log_output(f"❌ cdbnn feature extraction failed: {e}")
+            traceback.print_exc()
+            return False
+
+    def run_cdbnn_model(self):
+        """cdbnn (images): extract features from the image folder if not done yet, then train the classifier
+        chosen next to the Model box on them."""
+        folder = self.data_file_var.get()
+        if not (folder and os.path.isdir(folder)):
+            folder = self._cdbnn_loaded_from or getattr(self, '_cdbnn_last_folder', None) or filedialog.askdirectory(
+                title="Image folder: one sub-folder per class, named after the class")
+        if not folder:
+            return
+        if not (self.data_loaded and self._cdbnn_loaded_from == os.path.abspath(folder)):
+            if not self.load_image_folder(folder):
+                return
+        classifier = self.cdbnn_classifier_var.get()
+        self.log_output(f"🚀 cdbnn features -> {classifier}")
+        self.model_choice_var.set(classifier)
+        try:
+            self.run_adaptive_learning()
+        finally:
+            self.model_choice_var.set("cdbnn (images)")
+
+    # ------------------------------------------------------------------ animated pages
+    def _open_path(self, path):
+        try:
+            if path and os.path.exists(path):
+                ct_dbnn.open_in_browser(path)
+        except Exception as e:
+            self.log_output(f"⚠️ Could not open {path}: {e}")
+
+    def show_complex_space(self, level='epochs'):
+        """Animated page of the classes separating in the complex plane (by epoch or by round)."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "Run adaptive learning first.")
+            return
+        rec = getattr(self.adaptive_model, 'recorder', None)
+        if CV is None or rec is None or not rec.ready:
+            messagebox.showwarning("Warning", "Nothing was recorded. Keep ctdbnn_visuals.py beside this program, "
+                                              "set 'Record epochs' to key or all, and run adaptive learning again.")
+            return
+        try:
+            out = os.path.join(self.adaptive_model.visualization_root(), 'complex_space')
+            if level == 'rounds':
+                path = CV.complex_space_animation(rec, os.path.join(out, 'complex_space_rounds.html'), level='rounds')
+            else:
+                rounds = rec.available_rounds()
+                if not rounds:
+                    messagebox.showwarning("Warning", "No epochs recorded ('Record epochs' was 'rounds' or 'off').")
+                    return
+                lab = rec._best if rec._best in rounds else rounds[-1]
+                if len(rounds) > 1:
+                    ans = simpledialog.askstring("Round", f"Recorded rounds: {', '.join(rounds)}\nWhich round?",
+                                                 initialvalue=lab, parent=self.root)
+                    if ans and ans.strip() in rounds:
+                        lab = ans.strip()
+                path = CV.complex_space_animation(rec, os.path.join(out, f'complex_space_epochs_{lab}.html'),
+                                                  level='epochs', round_label=lab)
+            self.log_output(f"🌀 Complex-space animation: {path}")
+            self._open_path(path)
+        except Exception as e:
+            self.log_output(f"❌ Complex-space animation failed: {e}")
+            traceback.print_exc()
+
+    def show_round_suite(self):
+        """adaptive_dbnn's round-by-round visualisations, the complex-space pages and an index page."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "Run adaptive learning first.")
+            return
+        try:
+            self.log_output("🧰 Creating the round analysis suite (a minute for large data)...")
+            idx = self.adaptive_model.create_round_visualizations()
+            self.log_output(f"✅ Index page: {idx}")
+            self._open_path(idx)
+        except Exception as e:
+            self.log_output(f"❌ Round analysis failed: {e}")
+            traceback.print_exc()
+
+    # ------------------------------------------------------------------ TOPCAT tab
+    def setup_topcat_tab(self):
+        tab = self.topcat_tab
+        if CTOP is None:
+            ttk.Label(tab, text="ctdbnn_topcat.py is not available: put it beside adaptive_ctdbnn.py.").pack(pady=20)
+            return
+        tf = ttk.LabelFrame(tab, text="TOPCAT", padding="10")
+        tf.pack(fill=tk.X, pady=5)
+        row = ttk.Frame(tf)
+        row.pack(fill=tk.X, pady=2)
+        ttk.Button(row, text="🚀 Open Data in TOPCAT", command=self.topcat_open_data, width=24).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row, text="📤 Send Predictions to TOPCAT", command=self.topcat_send_predictions,
+                   width=28).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row, text="📥 Import Table (from TOPCAT)", command=self.topcat_import, width=28).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row, text="💾 Save Table As...", command=self.topcat_save_table, width=18).pack(side=tk.LEFT, padx=2)
+        row2 = ttk.Frame(tf)
+        row2.pack(fill=tk.X, pady=2)
+        ttk.Label(row2, text="TOPCAT (command or topcat-full.jar; empty = find it):").pack(side=tk.LEFT, padx=2)
+        ttk.Entry(row2, textvariable=self.topcat_path_var, width=40).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row2, text="Browse", command=lambda: self.topcat_path_var.set(
+            filedialog.askopenfilename(title="TOPCAT program or topcat-full.jar") or self.topcat_path_var.get())
+                   ).pack(side=tk.LEFT, padx=2)
+        ttk.Label(row2, text="Format:").pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Combobox(row2, textvariable=self.topcat_format_var, values=["vot", "fits", "csv"], width=6,
+                     state="readonly").pack(side=tk.LEFT, padx=2)
+        ttk.Checkbutton(row2, text="Send through SAMP when TOPCAT is running", variable=self.use_samp_var
+                        ).pack(side=tk.LEFT, padx=8)
+
+        cf = ttk.LabelFrame(tab, text="Column arithmetic (TOPCAT syntax: + - * / ^, && || !, c ? a : b, "
+                                      "sqrt log10 ln exp sin cos atan2 abs min max pow hypot, PI; "
+                                      "col(\"name with spaces\"))", padding="10")
+        cf.pack(fill=tk.X, pady=5)
+        r = ttk.Frame(cf)
+        r.pack(fill=tk.X, pady=2)
+        ttk.Label(r, text="New column:").pack(side=tk.LEFT, padx=2)
+        ttk.Entry(r, textvariable=self.expr_name_var, width=18).pack(side=tk.LEFT, padx=2)
+        ttk.Label(r, text="=").pack(side=tk.LEFT)
+        ttk.Entry(r, textvariable=self.expr_var, width=60).pack(side=tk.LEFT, padx=2)
+        ttk.Button(r, text="Test", command=lambda: self.topcat_add_column(test=True), width=6).pack(side=tk.LEFT, padx=2)
+        ttk.Button(r, text="Add Column", command=self.topcat_add_column, width=12).pack(side=tk.LEFT, padx=2)
+        q = ttk.Frame(cf)
+        q.pack(fill=tk.X, pady=4)
+        ttk.Label(q, text="Quick (on the ticked numeric features):").pack(side=tk.LEFT, padx=2)
+        for nm in CTOP.QUICK_OPS:
+            ttk.Button(q, text=nm, command=lambda n=nm: self.topcat_quick(n)).pack(side=tk.LEFT, padx=2)
+
+        sf = ttk.LabelFrame(tab, text="Column statistics", padding="10")
+        sf.pack(fill=tk.BOTH, expand=True, pady=5)
+        ttk.Button(sf, text="🔄 Refresh Statistics", command=self.topcat_refresh_stats).pack(anchor=tk.W)
+        self.stats_text = scrolledtext.ScrolledText(sf, height=14, font=("Courier", 9))
+        self.stats_text.pack(fill=tk.BOTH, expand=True)
+
+    def _topcat(self):
+        if self.topcat_integration is None:
+            self.topcat_integration = CTOP.TOPCATIntegration(log=self.log_output)
+        self.topcat_integration.topcat = self.topcat_path_var.get().strip() or None
+        return self.topcat_integration
+
+    def _current_table(self):
+        df = getattr(self, 'original_data', None)
+        if df is None:
+            messagebox.showwarning("Warning", "Load a data file first.")
+        return df
+
+    def _table_changed(self, df, why):
+        """Keep the edited table: in memory, as the feature list, and as a CSV the model loads from."""
+        self.original_data = df
+        name = os.path.splitext(os.path.basename(self.current_data_file or 'table'))[0]
+        if not name.endswith('_edited'):
+            name += '_edited'
+        os.makedirs('topcat_work', exist_ok=True)
+        path = os.path.join('topcat_work', f'{name}.csv')
+        df.to_csv(path, index=False)
+        self.current_data_file = path
+        self.data_file_var.set(path)
+        self.data_loaded = True
+        self.update_data_info(df)
+        self.update_feature_selection_ui(df)
+        self.log_output(f"📝 {why}; table saved as {path} ({len(df):,} rows, {df.shape[1]} columns). "
+                        "Apply the feature selection again before training.")
+        self.topcat_refresh_stats()
+
+    def topcat_open_data(self):
+        df = self._current_table()
+        if df is None:
+            return
+        try:
+            name = os.path.splitext(os.path.basename(self.current_data_file or 'table'))[0]
+            self._topcat().open_in_topcat(df, name, self.topcat_format_var.get(), self.use_samp_var.get(),
+                                          meta={'SOURCE': os.path.basename(self.current_data_file or '')})
+        except Exception as e:
+            self.log_output(f"❌ TOPCAT: {e}")
+
+    def topcat_send_predictions(self):
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Warning", "Run adaptive learning first: the predictions come from the trained model.")
+            return
+        try:
+            pt = self.adaptive_model.predictions_table()
+            self.log_output(f"📊 Predictions table: {len(pt):,} objects; columns true_class, pred_class, correct, "
+                            "P_<class>, P_max, held_out, in_training_set, round_added")
+            self._topcat().open_in_topcat(pt, f"{self.adaptive_model.dataset_name}_predictions",
+                                          self.topcat_format_var.get(), self.use_samp_var.get())
+        except Exception as e:
+            self.log_output(f"❌ Predictions to TOPCAT: {e}")
+            traceback.print_exc()
+
+    def topcat_import(self):
+        path = filedialog.askopenfilename(title="Table saved from TOPCAT", filetypes=CTOP.TABLE_TYPES)
+        if not path:
+            return
+        try:
+            df = self._topcat().import_table(path)
+            self._table_changed(df, f"Imported {os.path.basename(path)}")
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not read {path}:\n{e}")
+
+    def topcat_save_table(self):
+        df = self._current_table()
+        if df is None:
+            return
+        path = filedialog.asksaveasfilename(title="Save table", defaultextension=".fits",
+                                            filetypes=[("FITS", "*.fits"), ("VOTable", "*.vot"), ("CSV", "*.csv"),
+                                                       ("ECSV", "*.ecsv")])
+        if path:
+            try:
+                CTOP.write_table(df, path)
+                self.log_output(f"💾 Saved {path}")
+            except Exception as e:
+                messagebox.showerror("Error", str(e))
+
+    def topcat_add_column(self, test=False):
+        df = self._current_table()
+        if df is None:
+            return
+        name, expr = self.expr_name_var.get().strip(), self.expr_var.get().strip()
+        if not expr or (not test and not name):
+            messagebox.showwarning("Warning", "Give a column name and an expression.")
+            return
+        try:
+            v = CTOP.evaluate_expression(df, expr)
+        except Exception as e:
+            messagebox.showerror("Expression", f"{expr}\n\n{e}")
+            return
+        if test:
+            vv = pd.to_numeric(v, errors='coerce')
+            self.log_output(f"🧪 {expr}: first values {list(np.round(vv.head(5), 4))}, "
+                            f"{int(vv.isna().sum())} missing, range {vv.min():.4g} .. {vv.max():.4g}")
+            return
+        if name in df.columns and not messagebox.askyesno("Replace?", f"Column {name} exists. Replace it?"):
+            return
+        df = df.copy()
+        df[name] = v
+        self._table_changed(df, f"Added column {name} = {expr}")
+
+    def _ticked_numeric(self):
+        df = self.original_data
+        tgt = self.target_var.get()
+        cols = [c for c, v in self.feature_vars.items() if v.get() and c != tgt and c in df.columns]
+        return CTOP.numeric_columns(df[cols]) if cols else CTOP.numeric_columns(df, exclude=(tgt,))
+
+    def topcat_quick(self, name):
+        df = self._current_table()
+        if df is None:
+            return
+        cols = self._ticked_numeric()
+        if not cols:
+            messagebox.showwarning("Warning", "No numeric feature columns ticked.")
+            return
+        defs = CTOP.QUICK_OPS[name](df, cols)
+        if not defs:
+            self.log_output(f"⚠️ {name}: no suitable columns")
+            return
+        if len(defs) > 30 and not messagebox.askyesno("Many columns", f"{name} adds {len(defs)} columns. Continue?"):
+            return
+        new, added = CTOP.add_columns(df, defs, log=self.log_output)
+        if added:
+            self._table_changed(new, f"{name}: {len(added)} new columns")
+
+    def topcat_refresh_stats(self):
+        df = getattr(self, 'original_data', None)
+        if df is None or not hasattr(self, 'stats_text'):
+            return
+        st = CTOP.column_statistics(df)
+        self.stats_text.delete(1.0, tk.END)
+        self.stats_text.insert(tk.END, st.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
+
     def log_output(self, message: str):
         """Add message to output text."""
         self.output_text.insert(tk.END, f"{message}\n")
@@ -5458,8 +6182,9 @@ Data Types:
 
         try:
             self.log_output("📊 Generating confusion matrix...")
-            predictions = self.adaptive_model.predict(self.adaptive_model.X_full)
-            self.adaptive_model.visualizer.plot_confusion_matrix(self.adaptive_model.y_full, predictions)
+            Xr, yr, predictions, what = self.adaptive_model.remaining_data()
+            self.adaptive_model.visualizer.plot_confusion_matrix(yr, predictions)
+            self.log_output(f"   (on {len(yr)} objects: {what})")
             self.log_output("✅ Confusion matrix created")
         except Exception as e:
             self.log_output(f"❌ Error creating confusion matrix: {e}")
@@ -5653,6 +6378,16 @@ def run_command_line():
     viz_format = 'html'
     viz_dir = 'visualizations'
     open_viz = False
+    model_choice = 'ct'
+    images_dir = None
+    idbnn_dir = 'IDBNN'
+    cdbnn_epochs = 20
+    fresh = False
+    feature_model = 'adbnn'
+    animate = False
+    round_suite = False
+    to_topcat = False
+    export_predictions = None
 
     def need_value(i):
         if i + 1 >= len(sys.argv):
@@ -5684,6 +6419,19 @@ def run_command_line():
                 print("❌ --phase-mode must be 'learned' or 'imposed'")
                 return
             phase_options['phase_mode'] = value
+            i += 2
+        elif arg == "--backend":
+            value = need_value(i).lower()
+            if value not in ('numba', 'torch', 'auto'):
+                print("❌ --backend must be numba, torch or auto")
+                return
+            phase_options['backend'] = value
+            i += 2
+        elif arg == "--torch-device":
+            phase_options['torch_device'] = need_value(i)
+            i += 2
+        elif arg == "--torch-dtype":
+            phase_options['torch_dtype'] = need_value(i)
             i += 2
         elif arg == "--label-map":
             label_map_file = need_value(i)
@@ -5729,6 +6477,55 @@ def run_command_line():
         elif arg == "--open-viz":
             open_viz = True
             i += 1
+        elif arg == "--model":
+            model_choice = need_value(i).lower()
+            if model_choice not in ('ct', 'convex', 'adbnn', 'cdbnn'):
+                print("❌ --model must be ct, convex, adbnn or cdbnn")
+                return
+            i += 2
+        elif arg == "--feature-model":
+            feature_model = need_value(i).lower()
+            i += 2
+        elif arg == "--images":
+            images_dir = need_value(i)
+            i += 2
+        elif arg == "--idbnn-dir":
+            idbnn_dir = need_value(i)
+            i += 2
+        elif arg == "--cdbnn-epochs":
+            cdbnn_epochs = int(need_value(i))
+            i += 2
+        elif arg in ("--bins", "--resol"):
+            phase_options['resol'] = int(need_value(i))
+            i += 2
+        elif arg == "--holdout":
+            adaptive_options['holdout_fraction'] = float(need_value(i))
+            i += 2
+        elif arg == "--fresh":
+            fresh = True
+            i += 1
+        elif arg == "--animate":
+            animate = True
+            i += 1
+        elif arg == "--round-suite":
+            round_suite = True
+            i += 1
+        elif arg == "--capture-epochs":
+            value = need_value(i).lower()
+            if value not in ('key', 'all', 'rounds', 'off'):
+                print("❌ --capture-epochs must be key, all, rounds or off")
+                return
+            phase_options['epoch_capture'] = value
+            i += 2
+        elif arg == "--animation-objects":
+            phase_options['animation_objects'] = int(need_value(i))
+            i += 2
+        elif arg == "--topcat":
+            to_topcat = True
+            i += 1
+        elif arg == "--export-predictions":
+            export_predictions = need_value(i)
+            i += 2
         elif arg == "--initLH":
             init_likelihoods = True
             i += 1
@@ -5737,7 +6534,8 @@ def run_command_line():
             return
         elif not arg.startswith("--"):
             # Assume it's a dataset name or file path
-            if arg.endswith('.csv') or arg.endswith('.data'):
+            if arg.lower().endswith(('.csv', '.data', '.fits', '.fit', '.fits.gz', '.vot', '.xml', '.ecsv',
+                                     '.parquet', '.dat', '.xlsx')):
                 file_path = arg
             else:
                 dataset_name = arg
@@ -5761,6 +6559,34 @@ def run_command_line():
     if adaptive_options:
         config.setdefault('adaptive_learning', {}).update(adaptive_options)
 
+    if file_path and os.path.isdir(file_path):        # a folder of class sub-folders is an image set
+        images_dir, file_path = file_path, None
+    if model_choice == 'cdbnn':
+        if not images_dir:
+            print("❌ --model cdbnn needs --images DIR (one sub-folder per class, named after the class)")
+            return
+        model_choice = feature_model if feature_model in ('ct', 'convex', 'adbnn') else 'adbnn'
+    if images_dir:
+        import dbnn_models
+        file_path, target_column = dbnn_models.extract_cdbnn_features(images_dir, idbnn_dir, epochs=cdbnn_epochs)
+        features = None
+    if model_choice in ('convex', 'adbnn'):
+        if not file_path or not target_column:
+            print("❌ --model convex/adbnn needs --csv and --target (or --images)")
+            return
+        import dbnn_models
+        name = os.path.splitext(os.path.basename(file_path))[0]
+        bins = phase_options.get('resol', 128)
+        rounds = adaptive_options.get('max_adaptive_rounds', 50)
+        if model_choice == 'convex':
+            dbnn_models.run_convex(file_path, target_column, features, out_dir=f"convex_{name}", bins=bins,
+                                   rounds=rounds, device=phase_options.get('torch_device', 'auto'),
+                                   dtype=phase_options.get('torch_dtype', 'float64'))
+        else:
+            dbnn_models.run_adbnn(file_path, target_column, idbnn_dir, features, out_dir=f"adbnn_{name}",
+                                  bins=bins, rounds=rounds)
+        return
+
     if not (file_path or dataset_name):
         print_help()
         return
@@ -5773,9 +6599,19 @@ def run_command_line():
 
     if label_map_file:
         config = dict(config or {}, label_map_file=label_map_file)
+    backend_keys = {k: phase_options[k] for k in ('backend', 'torch_device', 'torch_dtype') if k in phase_options}
+    if backend_keys:                          # chosen before the core model is built
+        config = dict(config or {}, **backend_keys)
+    for k in ('epoch_capture', 'animation_objects'):
+        if k in phase_options:
+            config = dict(config or {}, **{k: phase_options[k]})
+    if fresh:                                 # no label map or model state from earlier runs
+        config = dict(config or {}, reuse_label_map=False)
     adaptive_model = AdaptiveCTDBNN(dataset_name, config)
     if phase_options:
         adaptive_model.model.config.update(phase_options)
+    if fresh:
+        adaptive_model.reset_for_fresh_training()
     adaptive_model.visualizer.output_dir = os.path.join(viz_dir, dataset_name)
 
     loaded = adaptive_model.load_and_preprocess_data(file_path=file_path,
@@ -5800,6 +6636,31 @@ def run_command_line():
 
     # Save model automatically
     adaptive_model.save_model()
+
+    written_extra = []
+    if animate:
+        try:
+            written_extra += adaptive_model.create_complex_space_animations()
+        except Exception as e:
+            print(f"❌ Complex-space animations: {e}")
+    if round_suite:
+        try:
+            written_extra.append(adaptive_model.create_round_visualizations())
+        except Exception as e:
+            print(f"❌ Round analysis suite: {e}")
+    if export_predictions or to_topcat:
+        try:
+            pt = adaptive_model.predictions_table()
+            if export_predictions:
+                CTOP.write_table(pt, export_predictions)
+                print(f"💾 Predictions table: {export_predictions} ({len(pt):,} rows)")
+            if to_topcat:
+                CTOP.TOPCATIntegration().open_in_topcat(pt, f"{dataset_name}_predictions")
+        except Exception as e:
+            print(f"❌ Predictions table / TOPCAT: {e}")
+    if open_viz:
+        for path in written_extra[:3]:
+            ct_dbnn.open_in_browser(path)
 
     if visualize_phases:
         print("📐 Creating evidence-orthogonality and class-vector dashboards...")
@@ -5838,10 +6699,28 @@ Options:
   --features F1,F2,...       Specify features to use (comma-separated)
   --initLH                   Compute likelihoods only and freeze (no training)
   --rounds N                 Maximum adaptive rounds
+  --bins N                   Bins per feature (default 128; at least 64 recommended)
+  --holdout F                Share set aside as an external check (default 0: none). By default the
+                             likelihoods use ALL the data, adaptive learning selects its training set from
+                             all of it, and each round is tested on the remaining data, each object scored
+                             leave-one-out (its own count removed); the best round comes from that
+  --fresh                    Start fresh: no label map, weights or adaptive state from earlier runs
+  --model M                  ct (CT-DBNN, default), convex (Convex-T DBNN, convex_dbnn.py, GPU when
+                             available) or adbnn (IDBNN adbnn.py, needs --idbnn-dir)
+  --model cdbnn              Images (--images DIR) -> cdbnn features -> --feature-model (adbnn, the
+                             default as in IDBNN; ct or convex)
+  --images DIR               Images, one sub-folder per class (named after the class; --csv DIR works too): IDBNN cdbnn.py autoencoder features are
+                             extracted first and used as the data (needs --idbnn-dir)
+  --idbnn-dir DIR            Folder of a clone of github.com/sajeethphilip/IDBNN (default IDBNN)
+  --cdbnn-epochs N           Autoencoder training epochs for --images (default 20)
   --samples-per-round N      Maximum samples added per class per round
   --help, -h                 Show this help message
 
 Orthogonality (each round trains fresh on its selected samples):
+  --backend B                numba (default): compiled CPU code; torch: PyTorch, on the GPU when
+                             present (needs ct_dbnn_torch.py and torch); auto: torch if a GPU is found
+  --torch-device D           cuda, cuda:1, mps, cpu or auto (default)
+  --torch-dtype T            float64 (default, matches numba to round-off) or float32 (faster)
   --label-map JSON           Reuse a saved label map so class labels keep their codes
                              (default: Models/<dataset>_labels.json, written with every model,
                              is reused when it exists)
@@ -5863,6 +6742,20 @@ Visualisation:
   --viz-format html|png      Interactive page with slider (default) or static PNG
   --viz-dir DIR              Output folder (default: visualizations)
   --open-viz                 Open the dashboards in the browser
+  --animate                  Animated pages of the classes separating in the complex plane, by round
+                             and epoch by epoch (first, best and last round) (ctdbnn_visuals.py)
+  --capture-epochs M         key (default), all (every round), rounds (no epochs) or off
+  --animation-objects N      Objects shown in the animations (default 900)
+  --round-suite              adaptive_dbnn's round-by-round visualisations (performance, sample selection,
+                             distributions, feature importance, confidence, 3-D networks and animation,
+                             GIF) plus the animations, with an index.html
+
+Tables and TOPCAT (ctdbnn_topcat.py):
+  --csv also reads FITS (.fits .fit .fits.gz), VOTable (.vot .xml), ECSV, Parquet, DAT and Excel
+  --export-predictions F     Every object with true/predicted class, class probabilities, held out /
+                             trained on (FITS, VOTable, CSV by extension)
+  --topcat                   Show that table in TOPCAT (SAMP if TOPCAT is running, else starts it; set
+                             TOPCAT_JAR=/path/topcat-full.jar if `topcat` is not on the PATH)
 
 Examples:
   python adaptive_ctdbnn.py                     # GUI
@@ -5874,6 +6767,8 @@ Examples:
   python adaptive_ctdbnn.py --csv data.csv --target class --phase-mode learned --visualize-phases --open-viz
   python adaptive_ctdbnn.py --csv data.csv --target class --phase-mode imposed --visualize-phases --viz-format png
   python adaptive_ctdbnn.py --csv data.csv --target class --rounds 10 --samples-per-round 3 --phase-seed none --visualize-phases
+  python adaptive_ctdbnn.py --csv sdss.fits --target class --phase-mode learned --animate --round-suite --open-viz
+  python adaptive_ctdbnn.py --csv sdss.fits --target class --export-predictions preds.fits --topcat
 
 Available UCI datasets:""")
 

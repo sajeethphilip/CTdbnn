@@ -7,7 +7,7 @@ PREDICTION AND TRAINING RUN IN COMPLEX SPACE; CLASS ORTHOGONALITY IS LEARNED (OR
 """
 
 import numpy as np
-__version__ = "2026.12.22-gaia"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2026.12.24.2"   # checked by CT_DBNN_Colab_Demo.ipynb
 import math
 import time
 import os
@@ -2071,6 +2071,28 @@ class DataPreprocessor:
 # has no spurious local minima (Benedetto & Fickus 2003), so it reaches orthogonality.
 # ============================================================================
 
+def make_core_model(config=None):
+    """
+    The CT-DBNN core model for config['backend']:
+      'numba' (default): ParallelCTDBNN, compiled CPU code;
+      'torch': ct_dbnn_torch.TorchCTDBNN, scoring and boosting in PyTorch (GPU when present);
+      'auto':  torch when PyTorch is installed and a GPU is present, else numba.
+    Both give the same results and the same saved-model format.
+    """
+    config = dict(config or {})
+    backend = str(config.get('backend', 'numba')).lower()
+    if backend in ('torch', 'auto'):
+        try:
+            import ct_dbnn_torch
+            if backend == 'torch' or ct_dbnn_torch.gpu_available():
+                return ct_dbnn_torch.TorchCTDBNN(config)
+            print("ℹ️ backend 'auto': no GPU found, using the Numba backend")
+        except ImportError as e:
+            print(f"⚠️ PyTorch backend unavailable ({e}); using the Numba backend")
+    config['backend'] = 'numba'
+    return ParallelCTDBNN(config)
+
+
 def overlap_table(class_vectors, K):
     """Complex Gram tensor C[i, l, j, k] = <u_ilj, u_ilk> for classes j,k (0-based)."""
     V = class_vectors[:, :, 1:K + 1, :]
@@ -2144,6 +2166,117 @@ def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
         direct[s] = d_acc
         cross[s] = c_acc
     return probabilities, direct, cross
+
+
+@jit(nopython=True, parallel=True, nogil=True)
+def _complex_scores_loo_numba(global_anti_net, mag, Gtab, features_norm, bins, true_k,
+                              n_features, K, missing_value, lik_mode, class_norm, class_counts, floor):
+    """
+    As _complex_scores_numba, for samples whose own counts are in global_anti_net: each sample's own
+    contribution (1 in its class channel and in the cell total, for every ordered pair of its observed
+    features; 1 in its class's pair normaliser and in its class count) is left out (leave-one-out).
+    true_k = 0 scores the sample unchanged. Counts are floored at `floor`.
+    """
+    n_samples = features_norm.shape[0]
+    probabilities = np.zeros((n_samples, K))
+    ntot = 0.0
+    for k in range(K):
+        ntot += class_counts[k]
+    for s in prange(n_samples):
+        tk = true_k[s]
+        scores = np.zeros(K)
+        e = np.zeros(K)
+        for i in range(n_features):
+            if features_norm[s, i] == missing_value:
+                continue
+            fi = i + 1
+            bi = bins[s, i] + 1
+            for l in range(n_features):
+                if features_norm[s, l] == missing_value:
+                    continue
+                fl = l + 1
+                bl = bins[s, l] + 1
+                total = global_anti_net[fi, bi, fl, bl, 0]
+                if tk > 0:
+                    total = max(total - 1.0, floor)
+                for k in range(K):
+                    c = global_anti_net[fi, bi, fl, bl, k + 1]
+                    if k + 1 == tk:
+                        c = max(c - 1.0, floor)
+                    if lik_mode == 1:
+                        nrm = class_norm[fi, fl, k + 1]
+                        if k + 1 == tk:
+                            nrm = max(nrm - 1.0, floor)
+                        lik = c / nrm
+                    elif total > 0:
+                        lik = c / total
+                    else:
+                        lik = 1.0 / K
+                    m = mag[fi, bi, fl, bl, k + 1]
+                    if lik > 0.0 and m > 0.0:
+                        e[k] = math.log(lik) + math.log(m)
+                    else:
+                        e[k] = 0.0
+                for j in range(K):
+                    for k in range(K):
+                        scores[j] += e[k] * Gtab[fi, fl, j, k]
+        if lik_mode == 1:
+            for j in range(K):
+                cj = class_counts[j]
+                nt = ntot
+                if j + 1 == tk:
+                    cj = max(cj - 1.0, floor)
+                if tk > 0:
+                    nt = ntot - 1.0
+                scores[j] += math.log(max(cj, floor) / max(nt, floor))
+        mx = scores[0]
+        for j in range(1, K):
+            if scores[j] > mx:
+                mx = scores[j]
+        tot = 0.0
+        for j in range(K):
+            v = math.exp(scores[j] - mx)
+            probabilities[s, j] = v
+            tot += v
+        for j in range(K):
+            probabilities[s, j] /= tot
+    return probabilities
+
+
+@jit(nopython=True, nogil=True)
+def _count_pairs_numba(anti_net, features_norm, bins, true_k, n_features, missing_value):
+    """
+    Likelihood counts: for every sample with at least one observed feature and a known class slot k,
+    and every ordered pair (i, l) of its observed features (i = l included), add 1 to
+    anti_net[i+1, b_i+1, l+1, b_l+1, k] and to the cell total (channel 0).
+    Sequential (cells are shared between samples). Returns the number of samples counted.
+    """
+    n_samples = features_norm.shape[0]
+    valid = 0
+    for s in range(n_samples):
+        observed = 0
+        for i in range(n_features):
+            if features_norm[s, i] != missing_value:
+                observed += 1
+        if observed == 0:
+            continue
+        valid += 1
+        k = true_k[s]
+        if k < 1:
+            continue
+        for i in range(n_features):
+            if features_norm[s, i] == missing_value:
+                continue
+            fi = i + 1
+            bi = bins[s, i] + 1
+            for l in range(n_features):
+                if features_norm[s, l] == missing_value:
+                    continue
+                fl = l + 1
+                bl = bins[s, l] + 1
+                anti_net[fi, bi, fl, bl, k] += 1.0
+                anti_net[fi, bi, fl, bl, 0] += 1.0
+    return valid
 
 
 @jit(nopython=True, nogil=True)
@@ -2228,7 +2361,8 @@ class ParallelCTDBNN:
 
     def __init__(self, config: Optional[Dict[str, Any]] = None):
         self.config = {
-            'resol': 8,
+            'resol': 128,
+            'train_scoring': 'leave_one_out',   # training samples scored without their own counts (see _train_eval)
             'use_complex_tensor': True,
             'orthogonalize_weights': True,
             'smoothing_factor': 1e-8,
@@ -3003,70 +3137,16 @@ class ParallelCTDBNN:
         # PARALLEL PROCESSING FOR LIKELIHOOD COMPUTATION
         incremental_anti_net = np.zeros_like(self.global_anti_net) if should_be_incremental else self.global_anti_net
 
-        if self.config['parallel_processing'] and n_samples > 100:
-            print(f"🔄 Using parallel processing with {self.n_jobs} workers...")
-
-            chunk_size = self.config.get('chunk_size', 1000)
-            chunks = []
-            for i in range(0, n_samples, chunk_size):
-                chunk_indices = list(range(i, min(i + chunk_size, n_samples)))
-                chunks.append((chunk_indices, features_norm, targets_encoded))
-
-            with ProcessPoolExecutor(max_workers=self.n_jobs) as executor:
-                futures = [executor.submit(self._build_likelihoods_chunk, chunk) for chunk in chunks]
-
-                for future in as_completed(futures):
-                    chunk_result = future.result()
-                    if should_be_incremental:
-                        incremental_anti_net += chunk_result
-                    else:
-                        self.global_anti_net += chunk_result
-
-        else:
-            # Sequential fallback for small datasets
-            print("🔁 Using sequential processing...")
-            valid_samples = 0
-            all_bins = self._find_closest_bins_batch(features_norm)   # one kernel call, not one per sample
-
-            for sample_idx in range(n_samples):
-                sample_data = features_norm[sample_idx, :]
-                missing_count = np.sum(sample_data == self.config['missing_value_placeholder'])
-
-                if missing_count >= n_features:
-                    continue
-
-                valid_samples += 1
-                bins = all_bins[sample_idx]
-
-                for i in range(n_features):
-                    feature_i = i + 1
-                    bin_i = bins[i] + 1
-
-                    if features_norm[sample_idx, i] == self.config['missing_value_placeholder']:
-                        continue
-
-                    for l in range(n_features):
-                        feature_l = l + 1
-                        bin_l = bins[l] + 1
-
-                        if features_norm[sample_idx, l] == self.config['missing_value_placeholder']:
-                            continue
-
-                        k_class = 1
-                        while (k_class <= self.outnodes and
-                               abs(targets_encoded[sample_idx] - self.dmyclass[k_class]) > self.dmyclass[0]):
-                            k_class += 1
-
-                        if k_class <= self.outnodes:
-                            if should_be_incremental:
-                                incremental_anti_net[feature_i, bin_i, feature_l, bin_l, k_class] += 1
-                                incremental_anti_net[feature_i, bin_i, feature_l, bin_l, 0] += 1
-                            else:
-                                self.global_anti_net[feature_i, bin_i, feature_l, bin_l, k_class] += 1
-                                self.global_anti_net[feature_i, bin_i, feature_l, bin_l, 0] += 1
-
-                if sample_idx > 0 and sample_idx % 1000 == 0:
-                    print(f"  Processed {sample_idx}/{n_samples} samples...")
+        # Compiled counting (one pass, every ordered pair of observed features). Replaces the per-sample
+        # Python loop and the process pool, which gave the same counts far more slowly.
+        target_net = incremental_anti_net if should_be_incremental else self.global_anti_net
+        all_bins = self._find_closest_bins_batch(features_norm)
+        true_k = self._encode_targets_to_k(targets_encoded)
+        t_count = time.time()
+        valid_samples = _count_pairs_numba(target_net, np.ascontiguousarray(features_norm, dtype=np.float64),
+                                           np.ascontiguousarray(all_bins), true_k.astype(np.int64),
+                                           n_features, float(self.config['missing_value_placeholder']))
+        print(f"🔢 Counted {valid_samples} samples in {time.time() - t_count:.2f}s")
 
         # Apply smoothing and update global structure
         smoothing = self.config['smoothing_factor']
@@ -3076,14 +3156,10 @@ class ParallelCTDBNN:
             self.global_anti_net += incremental_anti_net
             print(f"✅ Applied incremental update: {n_samples} samples added")
         else:
-            # Apply smoothing to fresh computation
-            for i in range(1, n_features + 1):
-                for j in range(1, resol + 1):
-                    for l in range(1, n_features + 1):
-                        for m in range(1, resol + 1):
-                            for k in range(1, self.outnodes + 1):
-                                self.global_anti_net[i, j, l, m, k] += smoothing
-                            self.global_anti_net[i, j, l, m, 0] += smoothing * self.outnodes
+            # Apply smoothing to fresh computation (every real cell; padding slots stay 0)
+            K = self.outnodes
+            self.global_anti_net[1:n_features + 1, 1:resol + 1, 1:n_features + 1, 1:resol + 1, 1:K + 1] += smoothing
+            self.global_anti_net[1:n_features + 1, 1:resol + 1, 1:n_features + 1, 1:resol + 1, 0] += smoothing * K
 
         # Update training history
         if should_be_incremental:
@@ -3220,6 +3296,14 @@ class ParallelCTDBNN:
             true_k[m] = k
             unset &= ~m
         return true_k
+
+    def _boost_epoch(self, features_norm, bins, true_k, probs, missing, gain, rate, learn, min_w):
+        """One training epoch: DBNN boost of the weights (and, with learned class vectors, their rotation),
+        in place on self.anti_wts / self.class_vectors. Returns the number of boosted samples.
+        ct_dbnn_torch.TorchCTDBNN overrides this with a GPU version."""
+        return _boost_and_orthogonalise_numba(
+            self.anti_wts, self.class_vectors, features_norm, bins, true_k, probs,
+            self.innodes, self.outnodes, missing, gain, rate, learn, min_w)
 
     def _complex_eval(self, features_norm, bins=None):
         """Probabilities plus interference ratio = |cross-talk| / (|direct| + |cross-talk|)."""
@@ -3524,6 +3608,39 @@ class ParallelCTDBNN:
         print(f"✅ Phase-learning visualisation saved: {out}")
         return out
 
+    def _loo_eval(self, features_norm, bins, true_k):
+        """Probabilities of samples that are in the likelihood counts, each with its own counts left out."""
+        mode, norm, _ = self._likelihood_terms()
+        Gtab = np.ascontiguousarray(overlap_table(self.class_vectors, self.outnodes).real)
+        counts = np.maximum(self.class_counts(), 1e-12).astype(np.float64)
+        floor = float(self.config.get('smoothing_factor', 1e-8)) or 1e-12
+        return _complex_scores_loo_numba(self.global_anti_net, self.anti_wts, Gtab, features_norm, bins,
+                                         np.asarray(true_k, dtype=np.int64), self.innodes, self.outnodes,
+                                         float(self.config['missing_value_placeholder']), mode, norm, counts, floor)
+
+    def _train_eval(self, features_norm, bins, true_k):
+        """(probabilities, interference) of the training samples. With config 'train_scoring' =
+        'leave_one_out' (default) each training sample is scored with its own counts left out of the
+        likelihoods: the training samples are themselves counted, and with fine bins their own counts
+        would make them look correct whatever the weights, so the boosting would have nothing to correct."""
+        probs, interf = self._complex_eval(features_norm, bins)
+        if str(self.config.get('train_scoring', 'leave_one_out')) == 'leave_one_out':
+            probs = self._loo_eval(features_norm, bins, true_k)
+        return probs, interf
+
+    def _notify_epoch(self, epoch, probs, acc, interf):
+        """Optional observer (attribute epoch_observer, a callable) called with the model state after every
+        training epoch, epoch 0 included: observer(model, epoch, train_probs, accuracy, interference). Used
+        by ctdbnn_visuals.EpochRecorder to replay how the classes separate. Errors in it never stop training."""
+        obs = getattr(self, 'epoch_observer', None)
+        if obs is None:
+            return
+        try:
+            obs(self, epoch, probs, acc, interf)
+        except Exception as e:
+            print(f"   ⚠️ epoch observer failed at epoch {epoch}: {e}")
+            self.epoch_observer = None
+
     def train(self, features_train=None, targets_train=None, incremental=False):
         """
         Train the weights on THE SAMPLES PASSED IN; likelihoods stay frozen.
@@ -3581,7 +3698,7 @@ class ParallelCTDBNN:
         learn = (mode == 'learned')
         missing = float(self.config['missing_value_placeholder'])
 
-        probs, interf = self._complex_eval(features_norm, bins)
+        probs, interf = self._train_eval(features_norm, bins, true_k)
         acc = float(np.mean((np.argmax(probs, axis=1) + 1) == true_k))
         osub = self._orthogonality_subset(true_k)
         o_fn, o_y, o_b = features_norm[osub], true_k[osub], bins[osub]
@@ -3602,6 +3719,7 @@ class ParallelCTDBNN:
 
         dist_start = pair_corr_values()
         self.phase_history = [self.phase_snapshot(0, acc, interf, epoch=0, **evidence_fields())]
+        self._notify_epoch(0, probs, acc, interf)
         watch = self.phase_history[0]['watch_pair']      # pair that starts most overlapped
         print(f"   Epoch 0: acc={acc:.4f}  interference={interf:.4f}  "
               f"orthogonality={self.phase_history[0]['orthogonality']:.4f}")
@@ -3612,15 +3730,17 @@ class ParallelCTDBNN:
         for epoch in range(1, max_epochs + 1):
             if acc >= 1.0 and (interf <= tol or not learn):
                 break
-            n_boost = _boost_and_orthogonalise_numba(
-                self.anti_wts, self.class_vectors, features_norm, bins, true_k, probs,
-                self.innodes, self.outnodes, missing, gain, rate, learn, min_w)
-            probs, interf = self._complex_eval(features_norm, bins)
+            n_boost = self._boost_epoch(features_norm, bins, true_k, probs, missing, gain, rate, learn, min_w)
+            probs, interf = self._train_eval(features_norm, bins, true_k)
             acc = float(np.mean((np.argmax(probs, axis=1) + 1) == true_k))
             snap = self.phase_snapshot(epoch, acc, interf, watch_pair=watch, epoch=epoch, **evidence_fields())
             self.phase_history.append(snap)
+            self._notify_epoch(epoch, probs, acc, interf)
 
-            better = acc > best['acc'] or (acc == best['acc'] and interf < best['interf'] * 0.99)
+            # interference below 1e-9 is round-off: treat it as equal, so the kept epoch does not depend on
+            # summation order (Numba threads, PyTorch, GPU)
+            better = acc > best['acc'] or (acc == best['acc'] and
+                                           max(interf, 1e-9) < max(best['interf'], 1e-9) * 0.99)
             if better:
                 best = dict(acc=acc, interf=interf, epoch=epoch, mag=self.anti_wts.copy(),
                             vec=self.class_vectors.copy())
@@ -3636,7 +3756,7 @@ class ParallelCTDBNN:
 
         self.anti_wts, self.class_vectors = best['mag'], best['vec']
         self._assemble_complex_weights()
-        probs, interf = self._complex_eval(features_norm, bins)
+        probs, interf = self._train_eval(features_norm, bins, true_k)
         acc = float(np.mean((np.argmax(probs, axis=1) + 1) == true_k))
         self.phase_final = self.phase_snapshot('final', acc, interf, watch_pair=watch, epoch=best['epoch'],
                                                **evidence_fields())
@@ -3827,6 +3947,35 @@ class ParallelCTDBNN:
             probabilities = self._predict_proba_batch(features_norm)
 
         return probabilities
+
+    def predict_proba_counted(self, features, targets):
+        """Class probabilities for samples that are themselves in the likelihood counts (for example the
+        pool an adaptive run counted its likelihoods on), each scored with its own counts left out
+        (leave-one-out). Without this, a sample's own count votes for its own class, and with fine bins
+        nearly every counted sample scores as correct whatever the weights. Uses the complex path's
+        product rule (exact with imposed class vectors; with learned vectors the interference terms use
+        the same class vectors as predict_proba)."""
+        self._enforce_prediction_freeze()
+        fn = self._normalize_features(self.preprocessor.transform_features(features))
+        true_k = self._encode_targets_to_k(self.preprocessor.transform_targets(targets)).astype(np.int64)
+        bins = self._find_closest_bins_batch(fn)
+        self._ensure_class_vectors()
+        mode, norm, _ = self._likelihood_terms()
+        Gtab = np.ascontiguousarray(overlap_table(self.class_vectors, self.outnodes).real)
+        counts = np.maximum(self.class_counts(), 1e-12).astype(np.float64)
+        floor = float(self.config.get('smoothing_factor', 1e-8)) or 1e-12
+        out = []
+        for a in range(0, len(fn), 50000):
+            out.append(_complex_scores_loo_numba(
+                self.global_anti_net, self.anti_wts, Gtab, fn[a:a + 50000], bins[a:a + 50000], true_k[a:a + 50000],
+                self.innodes, self.outnodes, float(self.config['missing_value_placeholder']), mode, norm, counts, floor))
+        return np.vstack(out) if out else np.zeros((0, self.outnodes))
+
+    def predict_counted(self, features, targets):
+        """Class labels from predict_proba_counted (leave-one-out for samples in the counts)."""
+        probabilities = self.predict_proba_counted(features, targets)
+        predictions_encoded = np.argmax(probabilities, axis=1) + 1
+        return np.array([self.encoded_to_class.get(float(p), "Unknown") for p in predictions_encoded])
 
     def predict(self, features):
         """OPTIMIZED: Predict class labels using batch processing"""
@@ -4659,7 +4808,7 @@ Examples:
 
     # Model options
     model_group = parser.add_argument_group('Model Options')
-    model_group.add_argument('--resol', type=int, default=8,
+    model_group.add_argument('--resol', type=int, default=128,
                            help='Resolution for feature discretization (default: 8)')
     model_group.add_argument('--no-complex-tensor', action='store_true',
                            help='Disable complex tensor operations')
@@ -4674,6 +4823,9 @@ Examples:
 
     # ORTHOGONALITY / PHASE-LEARNING OPTIONS
     phase_group = parser.add_argument_group('Orthogonality Options')
+    phase_group.add_argument('--backend', choices=['numba', 'torch', 'auto'], default='numba',
+                             help='numba: compiled CPU code (default); torch: PyTorch, on the GPU when present '
+                                  '(ct_dbnn_torch.py); auto: torch if a GPU is found')
     phase_group.add_argument('--label-map', default=None, metavar='JSON',
                              help='Reuse a saved label map (written beside every saved model as '
                                   '<model>_labels.json) so string labels keep the same codes')
@@ -4902,6 +5054,7 @@ Examples:
             'freeze_likelihoods': not args.unfreeze,  # NEW: Set freeze from command line
             'phase_mode': args.phase_mode,
             'likelihood_form': args.likelihood,
+            'backend': args.backend,
             'label_map_file': args.label_map,
             'phase_seed': None if str(args.phase_seed).lower() == 'none' else int(args.phase_seed),
             'max_epochs': args.max_epochs,
@@ -4985,8 +5138,8 @@ Examples:
             print(f"   Training samples: {len(X_train)}")
             print(f"   Testing samples: {len(X_test)}")
 
-        # Initialize and train model
-        model = ParallelCTDBNN(config)
+        # Initialize and train model (backend: numba, or torch via ct_dbnn_torch)
+        model = make_core_model(config)
 
         if 'feature_names' in locals():
             model.feature_names = feature_names
