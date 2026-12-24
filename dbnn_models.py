@@ -40,12 +40,71 @@ import time
 import numpy as np
 import pandas as pd
 
-__version__ = "2026.12.24.2"
+__version__ = "2026.12.24.4"
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:                    # convex_dbnn.py and run_adbnn.py sit beside this file
     sys.path.insert(0, _HERE)
 MODELS = {"ct": "CT-DBNN", "convex": "Convex-T DBNN", "adbnn": "IDBNN adbnn"}
 
+
+
+# A GUI sets this to a callable (no arguments) that keeps its window alive while a model runs
+IDLE_HOOK = None
+
+
+def _idle():
+    if IDLE_HOOK is not None:
+        try:
+            IDLE_HOOK()
+        except Exception:
+            pass
+
+
+def _stream(cmd, log, logfile, cwd=None, show=lambda line: True, every=2.0):
+    """Run cmd and pass its output to log while it runs: every line that show() accepts, and progress bars
+    (lines ended by a carriage return) at most every `every` seconds. Also writes everything to logfile and
+    keeps a GUI alive (IDLE_HOOK) while the program is quiet. Returns the exit code."""
+    import queue as _queue, threading as _threading, re as _re
+    q = _queue.Queue()
+    env = dict(os.environ, PYTHONUNBUFFERED="1")          # the child's prints arrive as they happen
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+
+    def reader():
+        while True:
+            chunk = p.stdout.read1(4096) if hasattr(p.stdout, "read1") else p.stdout.read(4096)
+            if not chunk:
+                break
+            q.put(chunk.decode("utf-8", "replace"))
+        q.put(None)
+    _threading.Thread(target=reader, daemon=True).start()
+    buf, last_bar, last_out, t0, done = "", 0.0, time.time(), time.time(), False
+    with open(logfile, "w") as lf:
+        while not done:
+            try:
+                text = q.get(timeout=0.2)
+            except _queue.Empty:
+                _idle()
+                if time.time() - last_out > 30:           # quiet for a while: say it is still running
+                    log(f"   ... still running ({time.time() - t0:.0f} s)")
+                    last_out = time.time()
+                continue
+            if text is None:
+                done, text = True, "\n"
+            lf.write(text)
+            buf += text
+            parts = _re.split(r"(\r\n|\n|\r)", buf)
+            buf = parts[-1]
+            for line, end in zip(parts[0:-1:2], parts[1:-1:2]):
+                line = line.rstrip()
+                if not line:
+                    continue
+                if end == "\r":                          # progress bar: show now and then
+                    if time.time() - last_bar >= every:
+                        log("   " + line[:200]); last_bar = last_out = time.time()
+                elif show(line):
+                    log(line[:200]); last_out = time.time()
+            _idle()
+    return p.wait()
 
 def _numeric_features(df, target, features=None):
     if features:
@@ -130,13 +189,8 @@ def run_adbnn(csv, target, idbnn_dir, features=None, out_dir="adbnn_out", bins=1
         np.savetxt(os.path.join(out_dir, "all_rows.txt"), np.arange(len(pool)), fmt="%d")
         cmd += ["--train-indices", os.path.join(os.path.abspath(out_dir), "all_rows.txt")]
     t0 = time.time()
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1) as p, \
-            open(os.path.join(out_dir, "adbnn.log"), "w") as lf:
-        for line in p.stdout:
-            lf.write(line)
-            if line.startswith(("adbnn.py", "### round", "EVAL", "SUMMARY", "Traceback")) or "Error" in line:
-                log(line.rstrip())
-    if p.returncode:
+    rc = _stream(cmd, log, os.path.join(out_dir, "adbnn.log"))
+    if rc:
         raise RuntimeError(f"adbnn failed: see {out_dir}/adbnn.log")
     ev = pd.read_csv(os.path.join(out_dir, "run", "eval_predictions.csv"))
     ok = ev["true"].astype(str).values == ev["pred"].astype(str).values
@@ -253,19 +307,14 @@ def extract_cdbnn_features(image_dir, idbnn_dir, data_name=None, work_dir="cdbnn
     # cdbnn's train mode writes the feature table itself (data/<name>/<name>.csv); its predict mode needs a
     # saved model path and is not needed here
     log(f"cdbnn train: {data_name} ({epochs} epochs)")
-    with subprocess.Popen(base[:4] + ["--mode", "train"] + base[4:] + ["--epochs", str(epochs)], cwd=work_dir,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1) as p, \
-            open(os.path.join(work_dir, "cdbnn_train.log"), "w") as lf:
-        for line in p.stdout:
-            lf.write(line)
-            if "Error" in line or "Traceback" in line or "Epoch" in line[:60]:
-                log(line.rstrip()[:200])
-    if p.returncode:
+    rc = _stream(base[:4] + ["--mode", "train"] + base[4:] + ["--epochs", str(epochs)], log,
+                 os.path.join(work_dir, "cdbnn_train.log"), cwd=work_dir)
+    if rc:
         with open(os.path.join(work_dir, "cdbnn_train.log")) as lf:
             tail = [l.rstrip() for l in lf.readlines() if l.strip()][-12:]
         for l in tail:
             log("   " + l[:200])
-        raise RuntimeError(f"cdbnn train failed (exit {p.returncode}); last lines:\n  " + "\n  ".join(tail[-6:]) +
+        raise RuntimeError(f"cdbnn train failed (exit {rc}); last lines:\n  " + "\n  ".join(tail[-6:]) +
                            f"\nFull log: {os.path.abspath(os.path.join(work_dir, 'cdbnn_train.log'))}")
     name = "".join(c if c.isalnum() or c == "_" else "_" for c in data_name.lower()).strip("_") or "dataset"
     while "__" in name:

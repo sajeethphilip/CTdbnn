@@ -20,7 +20,8 @@ import numpy as np
 import pandas as pd
 from typing import List, Dict, Tuple, Any, Optional
 import json
-__version__ = "2026.12.24.3"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2026.12.24.4"   # checked by CT_DBNN_Colab_Demo.ipynb
+import threading
 import os
 import time
 import glob
@@ -4259,6 +4260,71 @@ class AdaptiveCTDBNN:
         """Get the dataset prefix for all output files."""
         return self.dataset_name or "unknown_dataset"
 
+class _ConsoleTee:
+    """Copies everything written to stdout/stderr into the GUI's output box (through a queue), while still
+    writing it to the real terminal. Writes from the GUI thread also let the window redraw (throttled), so the
+    GUI shows the progress of a long run instead of freezing."""
+
+    def __init__(self, orig, queue_, on_write):
+        self.orig, self.queue, self.on_write = orig, queue_, on_write
+
+    def write(self, text):
+        if not text:
+            return 0
+        try:
+            if self.orig is not None:
+                self.orig.write(text)
+        except Exception:
+            pass
+        self.queue.put(text)
+        self.on_write()
+        return len(text)
+
+    def flush(self):
+        try:
+            if self.orig is not None:
+                self.orig.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        return False
+
+    @property
+    def encoding(self):
+        return getattr(self.orig, 'encoding', 'utf-8')
+
+    def fileno(self):                     # for libraries that need a real descriptor (faulthandler, subprocess)
+        return self.orig.fileno()
+
+    def __getattr__(self, name):
+        return getattr(self.orig, name)
+
+
+# GUI actions that can take a while: while one runs, the window stays alive and shows its output, and other
+# actions are refused until it ends (label shown in the status bar)
+_GUI_LONG_ACTIONS = {
+    'load_data_file': 'Loading data', 'apply_feature_selection': 'Preparing the data',
+    'load_images_with_cdbnn': 'Extracting image features (cdbnn)', 'load_image_folder': 'Loading images',
+    'run_cdbnn_model': 'Running cdbnn', 'run_other_model': 'Running the selected model',
+    'initialize_model': 'Initialising the model', 'run_adaptive_learning': 'Adaptive learning',
+    'start_fresh_training': 'Fresh adaptive learning', 'evaluate_model': 'Evaluating',
+    'test_model': 'Testing', 'predict_file': 'Predicting', 'save_model': 'Saving the model',
+    'load_model': 'Loading a model', 'show_visualizations': 'Making visualisations',
+    'show_advanced_visualizations': 'Making visualisations', 'show_complex_space': 'Making complex-space animations',
+    'show_round_suite': 'Making the round analysis suite', 'show_evolution_animation': 'Making the evolution animation',
+    'show_evolution_dashboard': 'Making the evolution dashboard', 'show_orthogonality_evolution': 'Making the chart',
+    'show_evidence_orthogonality': 'Making the dashboard', 'show_phase_learning': 'Making the dashboard',
+    'show_spherical_tensor_view': 'Making the 3D view', 'show_interactive_dashboard': 'Making the dashboard',
+    'show_confusion_matrix': 'Making the confusion matrix', 'show_class_distribution': 'Making the plot',
+    'show_tensor_orientations': 'Making the plot', 'show_orthogonal_comparison': 'Making the plot',
+    'show_weight_distributions': 'Making the plot', 'show_feature_interactions': 'Making the plot',
+    'topcat_open_data': 'Sending data to TOPCAT', 'topcat_send_predictions': 'Sending predictions to TOPCAT',
+    'topcat_import': 'Importing a table', 'topcat_save_table': 'Saving the table', 'topcat_add_column': 'Adding a column',
+    'topcat_quick': 'Adding columns', 'topcat_refresh_stats': 'Computing column statistics',
+}
+
+
 class AdaptiveCTDBNNGUI:
     """
     Enhanced GUI for Adaptive CT-DBNN with feature selection and hyperparameter configuration.
@@ -4325,7 +4391,16 @@ class AdaptiveCTDBNNGUI:
         # Initialize the missing configuration variable
         self.config_vars["adaptive_initial_samples_per_class"] = tk.StringVar(value="5")
 
+        # Long actions run with the window kept alive and their progress in the output box (see _run_busy)
+        self._busy_label, self._busy_started, self._busy_depth = None, 0.0, 0
+        self._in_pump, self._last_pump, self._console = False, 0.0, None
+        for _name, _label in _GUI_LONG_ACTIONS.items():
+            if hasattr(self, _name):
+                setattr(self, _name, self._busy_wrapper(getattr(self, _name), _label))
+
         self.setup_gui()
+        self._install_console()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def setup_gui(self):
         """Setup the main GUI interface with tabs."""
@@ -6153,12 +6228,148 @@ Data Types:
         self.stats_text.delete(1.0, tk.END)
         self.stats_text.insert(tk.END, st.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
 
+    # ------------------------------------------------------------------ progress while busy
+    def _install_console(self):
+        """Mirror the program's terminal output (stdout and stderr) into the output box."""
+        import queue as _queue
+        self._console_queue = _queue.Queue()
+        self._console_line_open = False           # the last line in the box has no newline yet
+        self._orig_streams = (sys.stdout, sys.stderr)
+        sys.stdout = _ConsoleTee(sys.stdout, self._console_queue, self._console_written)
+        sys.stderr = _ConsoleTee(sys.stderr, self._console_queue, self._console_written)
+        self._console = True
+        for mod_name in ('ct_dbnn', 'dbnn_models'):
+            mod = sys.modules.get(mod_name)
+            if mod is not None:
+                setattr(mod, 'PROGRESS_HOOK' if mod_name == 'ct_dbnn' else 'IDLE_HOOK', self._pump)
+        self.root.after(200, self._poll_console)
+
+    def _restore_console(self):
+        if self._console:
+            sys.stdout, sys.stderr = self._orig_streams
+            self._console = None
+
+    def _poll_console(self):
+        """Idle-time drain of output written by other threads (and anything left over)."""
+        try:
+            self._drain_console()
+            self.root.after(200, self._poll_console)
+        except tk.TclError:
+            pass
+
+    def _drain_console(self):
+        """Move queued terminal text into the output box. A carriage return (progress bars) rewrites the
+        current line instead of adding lines; the box keeps the last 20,000 lines."""
+        import queue as _queue, re as _re
+        parts = []
+        while True:
+            try:
+                parts.append(self._console_queue.get_nowait())
+            except _queue.Empty:
+                break
+        if not parts:
+            return
+        box = self.output_text
+        for tok in _re.split(r'(\r\n|\r|\n)', "".join(parts)):
+            if tok in ('\n', '\r\n'):
+                box.insert(tk.END, "\n")
+                self._console_line_open = False
+            elif tok == '\r':
+                if self._console_line_open:
+                    box.delete("end-1c linestart", "end-1c")
+                    self._console_line_open = False
+            elif tok:
+                box.insert(tk.END, tok)
+                self._console_line_open = True
+        lines = int(box.index('end-1c').split('.')[0])
+        if lines > 20000:
+            box.delete("1.0", f"{lines - 15000}.0")
+        box.see(tk.END)
+
+    def _console_written(self):
+        if threading.current_thread() is threading.main_thread():
+            self._pump()
+
+    def _pump(self, force=False):
+        """Redraw the window and show queued output, at most every 0.1 s. Called from long loops through
+        the output tee and the progress hooks. Clicks that arrive meanwhile are handled, but other long
+        actions are refused while one runs."""
+        if self._in_pump or threading.current_thread() is not threading.main_thread():
+            return
+        now = time.time()
+        if not force and now - self._last_pump < 0.1:
+            return
+        self._last_pump = now
+        self._in_pump = True
+        try:
+            self._drain_console()
+            if self._busy_label:
+                self.status_var.set(f"⏳ {self._busy_label}... {int(now - self._busy_started)} s "
+                                    f"(working; output below)")
+            self.root.update()
+        except tk.TclError:
+            pass
+        finally:
+            self._in_pump = False
+
+    def _busy_wrapper(self, fn, label):
+        def run(*args, **kwargs):
+            return self._run_busy(label, fn, *args, **kwargs)
+        run.__name__ = getattr(fn, '__name__', 'action')
+        return run
+
+    def _run_busy(self, label, fn, *args, **kwargs):
+        if self._busy_label is not None:
+            if self._in_pump:                    # a click while another action runs
+                self.log_output(f"⏳ Still busy: {self._busy_label}. Please wait for it to finish.")
+                return None
+            return fn(*args, **kwargs)           # called from inside the running action
+        self._busy_label, self._busy_started = label, time.time()
+        try:
+            self.root.config(cursor="watch")
+        except tk.TclError:
+            pass
+        self.log_output(f"⏳ {label}... (progress is shown here; the window stays usable)")
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            took = time.time() - self._busy_started
+            self._busy_label = None
+            try:
+                self.root.config(cursor="")
+                self._pump(force=True)
+                self.status_var.set(f"Ready ({label.lower()} took {took:.0f} s)")
+            except tk.TclError:
+                pass
+
+    def _on_close(self):
+        if self._busy_label is not None:
+            if not messagebox.askyesno("Busy", f"{self._busy_label} is still running.\n"
+                                               "Quit anyway? Unsaved results are lost."):
+                return
+            self._restore_console()
+            os._exit(0)
+        self._restore_console()
+        self.root.quit()
+        self.root.destroy()
+
     def log_output(self, message: str):
-        """Add message to output text."""
-        self.output_text.insert(tk.END, f"{message}\n")
-        self.output_text.see(tk.END)
-        self.root.update()
-        self.status_var.set(message)
+        """Add message to output text (and to the terminal)."""
+        if self._console and threading.current_thread() is threading.main_thread():
+            print(message)                       # reaches the box through the tee
+            self._pump(force=True)
+        elif self._console:
+            print(message)                       # another thread: the box shows it at the next poll
+            return
+        else:
+            self.output_text.insert(tk.END, f"{message}\n")
+            self.output_text.see(tk.END)
+            self.root.update()
+        try:
+            if self._busy_label is None:
+                self.status_var.set(message)
+        except tk.TclError:
+            pass
 
     def show_class_distribution(self):
         """Show class distribution plot."""

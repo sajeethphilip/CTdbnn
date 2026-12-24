@@ -7,7 +7,20 @@ PREDICTION AND TRAINING RUN IN COMPLEX SPACE; CLASS ORTHOGONALITY IS LEARNED (OR
 """
 
 import numpy as np
-__version__ = "2026.12.24.2"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2026.12.24.4"   # checked by CT_DBNN_Colab_Demo.ipynb
+
+# A GUI sets this to a callable (no arguments) that keeps its window alive; long loops call it between steps.
+PROGRESS_HOOK = None
+
+
+def progress_tick():
+    """Give a GUI a chance to redraw and show progress (no-op without a hook)."""
+    hook = PROGRESS_HOOK
+    if hook is not None:
+        try:
+            hook()
+        except Exception:
+            pass
 import math
 import time
 import os
@@ -3632,6 +3645,7 @@ class ParallelCTDBNN:
         """Optional observer (attribute epoch_observer, a callable) called with the model state after every
         training epoch, epoch 0 included: observer(model, epoch, train_probs, accuracy, interference). Used
         by ctdbnn_visuals.EpochRecorder to replay how the classes separate. Errors in it never stop training."""
+        progress_tick()
         obs = getattr(self, 'epoch_observer', None)
         if obs is None:
             return
@@ -3941,6 +3955,7 @@ class ParallelCTDBNN:
 
                 chunk_probs = self._predict_proba_batch(chunk_features)
                 all_probabilities.append(chunk_probs)
+                progress_tick()
 
             probabilities = np.vstack(all_probabilities)
         else:
