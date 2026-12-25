@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 from typing import List, Dict, Tuple, Any, Optional
 import json
-__version__ = "2026.12.24.4"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2026.12.24.5"   # checked by CT_DBNN_Colab_Demo.ipynb
 import threading
 import os
 import time
@@ -4375,6 +4375,11 @@ class AdaptiveCTDBNNGUI:
         self.model_choice_var = tk.StringVar(value="CT-DBNN")
         self.idbnn_dir_var = tk.StringVar(value="IDBNN")
         self.cdbnn_epochs_var = tk.StringVar(value="20")
+        # image feature extractor: cdbnn's autoencoder, a pretrained network (DINOv2) or VICReg self-supervision
+        self.image_extractor_var = tk.StringVar(value="cdbnn autoencoder (IDBNN)")
+        self.image_preset_var = tk.StringVar(value="general")
+        self.image_nfeat_var = tk.StringVar(value="16")
+        self.image_use_labels_var = tk.BooleanVar(value=False)
         self.cdbnn_classifier_var = tk.StringVar(value="IDBNN adbnn")   # trains on the cdbnn image features
         self._cdbnn_loaded_from = None
         self.phase_seed_var = tk.StringVar(value="42")
@@ -4451,11 +4456,31 @@ class AdaptiveCTDBNNGUI:
 
         ttk.Button(dataset_frame, text="Browse", command=self.browse_data_file).grid(row=0, column=2, padx=5)
         ttk.Button(dataset_frame, text="Load Data", command=self.load_data_file).grid(row=0, column=3, padx=5)
-        ttk.Button(dataset_frame, text="Image Folder (cdbnn)...", command=self.load_images_with_cdbnn).grid(row=0, column=4, padx=5)
+        ttk.Button(dataset_frame, text="Image Folder...", command=self.load_images_with_cdbnn).grid(row=0, column=4, padx=5)
         ttk.Label(dataset_frame, text="Images: one sub-folder per class, named after the class",
                   foreground="gray").grid(row=1, column=1, sticky=tk.W, padx=5)
-        ttk.Label(dataset_frame, text="cdbnn epochs:").grid(row=1, column=3, sticky=tk.E, padx=5)
+        ttk.Label(dataset_frame, text="Epochs:").grid(row=1, column=3, sticky=tk.E, padx=5)
         ttk.Entry(dataset_frame, textvariable=self.cdbnn_epochs_var, width=6).grid(row=1, column=4, sticky=tk.W, padx=5)
+        # image feature extractor
+        img_row = ttk.Frame(dataset_frame)
+        img_row.grid(row=2, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
+        ttk.Label(img_row, text="Image features:").pack(side=tk.LEFT, padx=(5, 2))
+        import dbnn_models as _dm
+        ttk.Combobox(img_row, textvariable=self.image_extractor_var, width=30, state="readonly",
+                     values=list(_dm.IMAGE_EXTRACTORS.values())).pack(side=tk.LEFT, padx=2)
+        ttk.Label(img_row, text="Preset:").pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Combobox(img_row, textvariable=self.image_preset_var, width=11, state="readonly",
+                     values=["general", "morphology"]).pack(side=tk.LEFT, padx=2)
+        ttk.Label(img_row, text="Features:").pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Entry(img_row, textvariable=self.image_nfeat_var, width=4).pack(side=tk.LEFT, padx=2)
+        ttk.Checkbutton(img_row, text="use labels", variable=self.image_use_labels_var).pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Label(dataset_frame, foreground="gray", justify=tk.LEFT,
+                  text="pretrained: frozen DINOv2 (or ImageNet ResNet), no training. VICReg: a CNN trained on these "
+                       "images without labels. morphology: orientation- and colour-free features plus shape\n"
+                       "descriptors (spirals vs rings, bars). Features: the total kept, the 11 descriptors included. use "
+                       "labels: discriminant directions (and supervised contrast for VICReg).\nEpochs: cdbnn's "
+                       "(default 20) or VICReg's (20 = default: 100 on a GPU, 40 on a CPU)."
+                  ).grid(row=3, column=0, columnspan=5, sticky=tk.W, padx=5)
 
         # Feature selection frame
         feature_frame = ttk.LabelFrame(self.data_tab, text="Feature Selection", padding="10")
@@ -5936,6 +5961,22 @@ Data Types:
             self._cdbnn_last_folder = folder
             self.log_output(f"🖼️ {sum(counts.values()):,} images in {len(counts)} classes: " +
                             ", ".join(f"{k} ({v})" for k, v in counts.items()))
+            method = {v: k for k, v in dbnn_models.IMAGE_EXTRACTORS.items()}.get(self.image_extractor_var.get(), "cdbnn")
+            if method != "cdbnn":
+                ep = self.cdbnn_epochs_var.get().strip()
+                csv, target = dbnn_models.extract_image_features(
+                    folder, method, epochs=(int(ep) if ep and method == "vicreg" and ep != "20" else None),
+                    preset=self.image_preset_var.get(), n_features=int(self.image_nfeat_var.get() or 16),
+                    use_labels=bool(self.image_use_labels_var.get()),
+                    log=lambda m: (self.log_output(str(m)), self.root.update_idletasks()))
+                self.data_file_var.set(csv)
+                self.target_var.set(target)
+                self.load_data_file()
+                self.target_var.set(target)
+                self.apply_feature_selection()
+                self._cdbnn_loaded_from = os.path.abspath(folder)
+                self.log_output(f"✅ {self.image_extractor_var.get()} features loaded from {csv}; choose a model and run")
+                return True
             idbnn = dbnn_models.find_idbnn(self.idbnn_dir_var.get())
             if idbnn is None:
                 self.log_output("📁 cdbnn.py not found: choose the IDBNN folder (a clone of github.com/sajeethphilip/IDBNN)")
@@ -5962,7 +6003,7 @@ Data Types:
             self.log_output(f"✅ cdbnn features loaded from {csv} (target: class folder names); choose a model and run")
             return True
         except Exception as e:
-            self.log_output(f"❌ cdbnn feature extraction failed: {e}")
+            self.log_output(f"❌ image feature extraction failed: {e}")
             traceback.print_exc()
             return False
 
@@ -6593,6 +6634,11 @@ def run_command_line():
     images_dir = None
     idbnn_dir = 'IDBNN'
     cdbnn_epochs = 20
+    image_features = 'cdbnn'
+    image_preset = 'general'
+    image_nfeat = 16
+    image_labels = False
+    image_epochs = None
     fresh = False
     feature_model = 'adbnn'
     animate = False
@@ -6706,6 +6752,27 @@ def run_command_line():
         elif arg == "--cdbnn-epochs":
             cdbnn_epochs = int(need_value(i))
             i += 2
+        elif arg == "--image-features":
+            image_features = need_value(i)
+            if image_features not in ('cdbnn', 'pretrained', 'vicreg'):
+                print("❌ --image-features must be cdbnn, pretrained or vicreg")
+                return
+            i += 2
+        elif arg == "--image-preset":
+            image_preset = need_value(i)
+            if image_preset not in ('general', 'morphology'):
+                print("❌ --image-preset must be general or morphology")
+                return
+            i += 2
+        elif arg == "--image-n-features":
+            image_nfeat = int(need_value(i))
+            i += 2
+        elif arg == "--image-epochs":
+            image_epochs = int(need_value(i))
+            i += 2
+        elif arg == "--image-labels":
+            image_labels = True
+            i += 1
         elif arg in ("--bins", "--resol"):
             phase_options['resol'] = int(need_value(i))
             i += 2
@@ -6779,7 +6846,10 @@ def run_command_line():
         model_choice = feature_model if feature_model in ('ct', 'convex', 'adbnn') else 'adbnn'
     if images_dir:
         import dbnn_models
-        file_path, target_column = dbnn_models.extract_cdbnn_features(images_dir, idbnn_dir, epochs=cdbnn_epochs)
+        file_path, target_column = dbnn_models.extract_image_features(
+            images_dir, image_features, idbnn_dir=idbnn_dir,
+            epochs=cdbnn_epochs if image_features == 'cdbnn' else image_epochs, preset=image_preset,
+            n_features=image_nfeat, use_labels=image_labels)
         features = None
     if model_choice in ('convex', 'adbnn'):
         if not file_path or not target_column:
@@ -6924,6 +6994,14 @@ Options:
                              extracted first and used as the data (needs --idbnn-dir)
   --idbnn-dir DIR            Folder of a clone of github.com/sajeethphilip/IDBNN (default IDBNN)
   --cdbnn-epochs N           Autoencoder training epochs for --images (default 20)
+  --image-features E         Feature extractor for --images: cdbnn (IDBNN autoencoder, default),
+                             pretrained (frozen DINOv2, or an ImageNet ResNet; no training) or
+                             vicreg (a CNN trained on the images by VICReg self-supervision)
+  --image-preset P           general (default) or morphology: orientation- and colour-free features
+                             plus rotation-invariant shape descriptors (spirals vs rings, bars)
+  --image-n-features N       Features kept for pretrained/vicreg (default 16)
+  --image-labels             Use the class labels (discriminant directions; supervised contrast for vicreg)
+  --image-epochs N           VICReg training epochs (default 100 on a GPU, 40 on a CPU)
   --samples-per-round N      Maximum samples added per class per round
   --help, -h                 Show this help message
 

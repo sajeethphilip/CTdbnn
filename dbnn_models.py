@@ -40,7 +40,7 @@ import time
 import numpy as np
 import pandas as pd
 
-__version__ = "2026.12.24.4"
+__version__ = "2026.12.24.5"
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:                    # convex_dbnn.py and run_adbnn.py sit beside this file
     sys.path.insert(0, _HERE)
@@ -348,6 +348,35 @@ def extract_cdbnn_features(image_dir, idbnn_dir, data_name=None, work_dir="cdbnn
     target = "target"
     log(f"cdbnn features: {csv} ({len(df):,} images, {len(F)} features)")
     return csv, target
+
+
+IMAGE_EXTRACTORS = {"cdbnn": "cdbnn autoencoder (IDBNN)", "pretrained": "pretrained network (DINOv2)",
+                    "vicreg": "self-supervised CNN (VICReg)"}
+
+
+def extract_image_features(image_dir, method="cdbnn", idbnn_dir="IDBNN", epochs=None, preset="general",
+                           n_features=16, use_labels=False, network="dinov2_vits14", work_dir="features_work",
+                           log=print):
+    """Image folder (one sub-folder per class) -> feature table for the classifiers. method:
+    'cdbnn'      IDBNN cdbnn.py's autoencoder (epochs: its training epochs, default 20);
+    'pretrained' a frozen pretrained network, DINOv2 (or an ImageNet ResNet), reduced to n_features;
+    'vicreg'     a small CNN trained on these images by VICReg self-supervision (epochs: default 100 on a GPU,
+                 40 on a CPU), reduced to n_features.
+    For the last two, preset 'morphology' makes the features independent of orientation and colour and adds
+    rotation-invariant shape descriptors (for galaxies, cells: spirals against rings; n_features counts them),
+    and use_labels adds the
+    class labels (linear discriminant directions; for VICReg also supervised contrast). Returns (csv, target)."""
+    if method == "cdbnn":
+        return extract_cdbnn_features(image_dir, idbnn_dir, epochs=epochs or 20, log=log)
+    import image_features as IF
+    root, counts = scan_image_folder(image_dir)
+    log(f"{IMAGE_EXTRACTORS.get(method, method)} on {sum(counts.values()):,} images in {len(counts)} classes "
+        f"(preset {preset}, {n_features} features{', labels used' if use_labels else ''})")
+    os.makedirs(work_dir, exist_ok=True)
+    name = os.path.basename(os.path.normpath(image_dir))
+    out_csv = os.path.join(work_dir, f"{name}_{method}_{preset}{'_labels' if use_labels else ''}_features.csv")
+    return IF.extract_folder(image_dir, method, preset=preset, n_features=n_features, use_labels=use_labels,
+                             network=network, epochs=epochs, out_csv=out_csv, log=log)
 
 
 # ---------------------------------------------------------------------- command line

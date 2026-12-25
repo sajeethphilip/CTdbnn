@@ -22,7 +22,7 @@ import zipfile
 import numpy as np
 import pandas as pd
 
-__version__ = "2026.12.24.4"
+__version__ = "2026.12.24.5"
 
 # ----------------------------------------------------------------------------------------- memory
 # Peak memory of the adaptive wrapper, measured on Wine, breast cancer and digits: 6-10 times one float64
@@ -839,7 +839,25 @@ IMAGE_SETS = {
     "olivetti": ("Olivetti faces (40 people, 10 images each)", load_olivetti),
     "fashion": ("Fashion-MNIST, 400 per class", load_fashion),
     "galaxy10": ("Galaxy10 SDSS, 300 per class", load_galaxy10),
+    "galaxies": ("Synthetic galaxies: elliptical, spiral, ring, barred spiral",
+                 lambda: __import__("image_features").synthetic_galaxies(per_class=250, size=64)),
 }
+# image sets whose classes differ in shape, not orientation or colour: extracted with the 'morphology' preset
+MORPHOLOGY_SETS = {"galaxies", "galaxy10", "bloodmnist", "shapes"}
+
+
+def deep_features(imgs, labels, class_names, method, preset="general", n_features=16, use_labels=False,
+                  epochs=None, log=print):
+    """image_features.extract (pretrained network or VICReg) -> (feature table with a 'target' column, 'target').
+    'descriptors' gives the rotation-invariant morphology descriptors alone (no network)."""
+    import image_features as IF
+    if method == "descriptors":
+        df = IF.morphology_descriptors(imgs)
+    else:
+        df = IF.extract(imgs, method, labels=np.asarray(labels), use_labels=use_labels, preset=preset,
+                        n_features=n_features, epochs=epochs, log=log)
+    df["target"] = [class_names[int(c)] for c in labels]
+    return df, "target"
 
 
 def write_class_folders(imgs, labels, class_names, folder, min_size=32):
@@ -1090,3 +1108,324 @@ def truth_table(y_true, y_pred, res):
     return pd.crosstab(pd.Categorical([nm(v) for v in y_true], names),
                        pd.Categorical([nm(v) for v in y_pred], names),
                        rownames=["true"], colnames=["predicted"], dropna=False)
+
+
+# ----------------------------------------------------------------------------------------- CNNs on the images
+def _images_tensor(imgs, size, channels):
+    """uint8 images (N, H, W) or (N, H, W, 3) -> float tensor (N, channels, size, size), scaled to [0, 1]."""
+    import torch
+    import torch.nn.functional as F_
+    x = torch.as_tensor(np.asarray(imgs), dtype=torch.float32) / 255.0
+    x = x.unsqueeze(1) if x.ndim == 3 else x.permute(0, 3, 1, 2)
+    if x.shape[1] == 1 and channels == 3:
+        x = x.repeat(1, 3, 1, 1)
+    elif x.shape[1] == 3 and channels == 1:
+        x = x.mean(1, keepdim=True)
+    if x.shape[-1] != size or x.shape[-2] != size:
+        x = F_.interpolate(x, size=(size, size), mode="bilinear", align_corners=False)
+    return x
+
+
+def _small_cnn(in_ch, n_classes):
+    import torch.nn as nn
+
+    def block(i, o):
+        return [nn.Conv2d(i, o, 3, padding=1), nn.BatchNorm2d(o), nn.ReLU(),
+                nn.Conv2d(o, o, 3, padding=1), nn.BatchNorm2d(o), nn.ReLU(), nn.MaxPool2d(2)]
+    return nn.Sequential(*block(in_ch, 32), *block(32, 64), *block(64, 128), nn.AdaptiveAvgPool2d(1),
+                         nn.Flatten(), nn.Dropout(0.3), nn.Linear(128, n_classes))
+
+
+def _resnet18(n_classes, pretrained):
+    import torch.nn as nn
+    import torchvision
+    m = torchvision.models.resnet18(weights="IMAGENET1K_V1" if pretrained else None)
+    m.fc = nn.Linear(m.fc.in_features, n_classes)
+    return m
+
+
+_IMAGENET_MEAN, _IMAGENET_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+
+
+def _fit_predict_net(make, x_tr, y_tr, x_te, epochs, lr, batch, device, seed, normalise=None):
+    """Train a network (AdamW, cosine schedule, random shifts of up to 1/8 of the image) and predict x_te."""
+    import torch
+    import torch.nn.functional as F_
+    torch.manual_seed(seed)
+    net = make().to(device)
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
+    steps = epochs * max(1, int(np.ceil(len(x_tr) / batch)))
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps)
+    y_t = torch.as_tensor(y_tr, dtype=torch.long)
+    pad = max(1, x_tr.shape[-1] // 8)
+    norm = (lambda z: z) if normalise is None else normalise
+    g = torch.Generator().manual_seed(seed)
+    for _ in range(epochs):
+        net.train()
+        perm = torch.randperm(len(x_tr), generator=g)
+        for s in range(0, len(x_tr), batch):
+            idx = perm[s:s + batch]
+            xb = x_tr[idx]
+            # random translation: pad, then crop back at a random offset
+            xb = F_.pad(xb, (pad, pad, pad, pad), mode="replicate")
+            i, j = np.random.randint(0, 2 * pad + 1, 2)
+            xb = xb[..., i:i + x_tr.shape[-2], j:j + x_tr.shape[-1]]
+            loss = F_.cross_entropy(net(norm(xb.to(device))), y_t[idx].to(device), label_smoothing=0.05)
+            opt.zero_grad(); loss.backward(); opt.step(); sched.step()
+    net.eval()
+    out = []
+    with torch.no_grad():
+        for s in range(0, len(x_te), 256):
+            out.append(net(norm(x_te[s:s + 256].to(device))).argmax(1).cpu().numpy())
+    return np.concatenate(out) if out else np.zeros(0, int)
+
+
+def _resnet_features(x, device, batch=128):
+    """ImageNet-pretrained ResNet-18 without its last layer: 512 features per image."""
+    import torch
+    import torch.nn as nn
+    m = _resnet18(1000, True)
+    m.fc = nn.Identity()
+    m = m.to(device).eval()
+    mean = torch.tensor(_IMAGENET_MEAN).view(1, 3, 1, 1)
+    std = torch.tensor(_IMAGENET_STD).view(1, 3, 1, 1)
+    out = []
+    with torch.no_grad():
+        for s in range(0, len(x), batch):
+            out.append(m(((x[s:s + batch] - mean) / std).to(device)).cpu().numpy())
+    return np.concatenate(out)
+
+
+def cnn_comparison(res, imgs, labels, class_names, same_rows=True, epochs=30, folds=5, pretrained="auto",
+                   seed=0, log=print):
+    """Convolutional networks on the raw images of an image tutorial, two ways like other_tools():
+    trained on CT-DBNN's training set (or, when the feature table's rows cannot be matched to the images, as
+    with cdbnn's table, on a random stratified set of the same size) and tested on the rest; and 5-fold
+    cross-validation over all images. Networks:
+      - a small CNN trained from scratch (3 blocks of two 3x3 convolutions, 32x32 input);
+      - ResNet-18 pretrained on ImageNet, used as a fixed feature extractor + logistic regression (64x64 input);
+      - ResNet-18 pretrained on ImageNet, fine-tuned (64x64; by default only on a GPU, it is slow on a CPU).
+    The pretrained ones need the weights from download.pytorch.org; without them they are skipped.
+    Returns (table, predictions on the test images by network, test rows, label names in test order)."""
+    import time as _time
+    try:
+        import torch
+    except ImportError:
+        log("PyTorch is not installed: CNN comparison skipped")
+        return pd.DataFrame(), {}, np.zeros(0, int), []
+    from sklearn.model_selection import StratifiedKFold
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if epochs is None:                      # fewer epochs on a CPU, where they cost far more
+        epochs = 30 if device == "cuda" else 15
+    y = np.asarray(labels, int)
+    K = int(y.max()) + 1
+    n = len(y)
+    am = res.am
+    rng = np.random.default_rng(seed)
+    if same_rows and len(am.X_full) == n:
+        tr = np.asarray(am.best_training_indices, int)
+        what = "same training set"
+    else:
+        size = len(am.best_training_indices)
+        frac = size / n
+        tr = np.sort(np.concatenate([rng.choice(np.flatnonzero(y == c), max(1, int(round(frac * (y == c).sum()))),
+                                                replace=False) for c in range(K)]))
+        what = f"random set of the same size ({len(tr)})"
+    te = np.setdiff1d(np.arange(n), tr)
+    folds_ = StratifiedKFold(min(folds, int(np.bincount(y).min())), shuffle=True, random_state=seed)
+    in_ch = 3 if np.asarray(imgs).ndim == 4 else 1
+    x32 = _images_tensor(imgs, 32, in_ch)
+    rows, preds = [], {}
+
+    def evaluate(name, fit_predict, note=""):
+        t0 = _time.time()
+        row = {"tool": name}
+        try:
+            p = fit_predict(tr, te)
+            preds[name] = p
+            row["accuracy, same training set"] = round(float(np.mean(p == y[te])), 4)
+            pc = np.empty(n, int)
+            for a, b in folds_.split(np.zeros(n), y):
+                pc[b] = fit_predict(a, b)
+            row["accuracy, 5-fold CV (all objects)"] = round(float(np.mean(pc == y)), 4)
+        except Exception as e:
+            row.setdefault("accuracy, same training set", np.nan)
+            row["accuracy, 5-fold CV (all objects)"] = np.nan
+            note = f"failed: {str(e)[:120]}"
+        row["note"] = note
+        row["seconds"] = round(_time.time() - t0)
+        rows.append(row)
+        log(f"   {name}: {row.get('accuracy, same training set')} ({what}), "
+            f"{row.get('accuracy, 5-fold CV (all objects)')} (5-fold CV), {row['seconds']} s on {device}")
+
+    evaluate("small CNN, trained from scratch",
+             lambda a, b: _fit_predict_net(lambda: _small_cnn(in_ch, K), x32[a], y[a], x32[b], epochs, 3e-3,
+                                           64, device, seed), f"32x32, {epochs} epochs")
+    # pretrained ResNet-18
+    weights_ok = True
+    try:
+        x64 = _images_tensor(imgs, 64, 3)
+        feats = _resnet_features(x64, device)
+    except Exception as e:
+        weights_ok = False
+        rows.append({"tool": "ResNet-18 (ImageNet) features + logistic regression",
+                     "accuracy, same training set": np.nan, "accuracy, 5-fold CV (all objects)": np.nan,
+                     "note": f"pretrained weights not available here ({type(e).__name__})", "seconds": 0})
+    if weights_ok:
+        lr_ = lambda a, b: make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000)).fit(
+            feats[a], y[a]).predict(feats[b])
+        evaluate("ResNet-18 (ImageNet) features + logistic regression", lr_, "64x64, frozen network")
+        fine = (pretrained is True) or (pretrained == "auto" and device == "cuda")
+        if fine:
+            mean = torch.tensor(_IMAGENET_MEAN).view(1, 3, 1, 1).to(device)
+            std = torch.tensor(_IMAGENET_STD).view(1, 3, 1, 1).to(device)
+            evaluate("ResNet-18 (ImageNet), fine-tuned",
+                     lambda a, b: _fit_predict_net(lambda: _resnet18(K, True), x64[a], y[a], x64[b],
+                                                   max(10, epochs // 2), 1e-3, 64, device, seed,
+                                                   normalise=lambda z: (z - mean) / std),
+                     f"64x64, {max(10, epochs // 2)} epochs")
+        else:
+            rows.append({"tool": "ResNet-18 (ImageNet), fine-tuned", "accuracy, same training set": np.nan,
+                         "accuracy, 5-fold CV (all objects)": np.nan,
+                         "note": "skipped on a CPU (set CNN_PRETRAINED = True to run it)", "seconds": 0})
+    table = pd.DataFrame(rows)
+    table.insert(1, "trained on", what)
+    return table, preds, te, [class_names[int(c)] for c in y[te]]
+
+
+# ----------------------------------------------------------------------------------------- inferences
+def _score(text):
+    """'random forest: 0.9871' or '0.980 (k-NN; ...)' -> (name, value); (None, nan) if absent."""
+    import re
+    if not isinstance(text, str) or not text or text == "none found":
+        return None, np.nan
+    m = re.match(r"\s*([0-9.]+)\s*\((.*)\)\s*$", text)
+    if m:                                   # '0.980 (method; source)': the method is before the last ';'
+        inner = m.group(2)
+        return (inner.rsplit(";", 1)[0] if ";" in inner else inner).strip(), float(m.group(1))
+    if ":" in text:
+        name, v = text.rsplit(":", 1)
+        try:
+            return name.strip(), float(v)
+        except ValueError:
+            pass
+    return None, np.nan
+
+
+def inferences(summary, tie=0.01):
+    """What the summary table shows, computed from it (so the text always matches the run).
+    Returns (comparison table, figure, list of markdown bullet strings)."""
+    import matplotlib.pyplot as plt
+    rows = []
+    for _, r in summary.iterrows():
+        t_name, t_cv = _score(r.get("best other tool, 5-fold CV"))
+        s_name, s_same = _score(r.get("best other tool, same training set"))
+        c_name, c_cv = _score(r.get("best CNN, 5-fold CV"))
+        p_name, p_val = _score(r.get("best published"))
+        rows.append({
+            "run": r["tutorial"], "objects": int(r["objects"]),
+            "training share": r["training objects"] / r["objects"],
+            "CT-DBNN, remaining data": r["accuracy, remaining data"],
+            "CT-DBNN, all objects (LOO)": r["weights from all objects"],
+            "best tool, same training set": s_same, "best tool, 5-fold CV": t_cv, "tool": t_name,
+            "best CNN, 5-fold CV": c_cv, "CNN": c_name, "best published": p_val, "published by": p_name,
+            "extractor": r.get("extractor", np.nan)})
+    T_ = pd.DataFrame(rows)
+    T_["gap to best tool (CV)"] = T_["CT-DBNN, all objects (LOO)"] - T_["best tool, 5-fold CV"]
+    notes = []
+    fair = T_.dropna(subset=["best tool, 5-fold CV"])
+    if len(fair):
+        on_par = fair[fair["gap to best tool (CV)"].abs() <= tie]
+        ahead = fair[fair["gap to best tool (CV)"] > tie]
+        behind = fair[fair["gap to best tool (CV)"] < -tie]
+        notes.append(
+            f"**Like for like** (CT-DBNN with weights from all objects, scored leave-one-out, against the best of seven "
+            f"standard classifiers in 5-fold cross-validation, on the same features): CT-DBNN is within "
+            f"{100 * tie:.0f} percentage point of the best tool in **{len(on_par)} of {len(fair)}** runs, ahead in {len(ahead)}, behind in "
+            f"{len(behind)}; median difference {fair['gap to best tool (CV)'].median():+.3f}.")
+        if len(behind):
+            worst = behind.sort_values("gap to best tool (CV)").head(3)
+            notes.append("Largest shortfalls: " + "; ".join(
+                f"{w['run']} ({w['CT-DBNN, all objects (LOO)']:.3f} against {w['tool']} {w['best tool, 5-fold CV']:.3f})"
+                for _, w in worst.iterrows()) + ". Where every tool is low on the same features, the features are weak; "
+                "where only CT-DBNN is low, the binning is the likely cause (too few objects per pair cell, or "
+                "structure finer than the bins): more bins, more data or better features are the levers.")
+        if len(ahead):
+            notes.append("CT-DBNN is ahead on: " + "; ".join(
+                f"{w['run']} ({w['gap to best tool (CV)']:+.3f})" for _, w in ahead.iterrows()) + ".")
+    same = T_.dropna(subset=["best tool, same training set"])
+    if len(same):
+        wins = int((same["CT-DBNN, remaining data"] > same["best tool, same training set"] + tie).sum())
+        notes.append(
+            f"**On CT-DBNN's own small training set**, CT-DBNN beats every other tool trained on the same objects in "
+            f"{wins} of {len(same)} runs, using a median of {same['training share'].median():.0%} of the objects "
+            f"for training. This is partly by construction: CT-DBNN's likelihoods are counted from all objects (the "
+            f"Bayesian use of all the data), so its remaining objects are not new to it, while the other tools learn "
+            f"only from the training set, and that set was picked for CT-DBNN: mostly hard objects near the class "
+            f"boundaries, a poor sample for a tool that sees nothing else. It shows what the counts from all the "
+            f"data buy, not that the classifier is better.")
+    gap_rem = (T_["CT-DBNN, remaining data"] - T_["CT-DBNN, all objects (LOO)"]).dropna()
+    if len(gap_rem):
+        notes.append(
+            f"**Remaining-data accuracy is optimistic as a general figure**: it exceeds the all-objects "
+            f"leave-one-out accuracy in {int((gap_rem > tie).sum())} of {len(gap_rem)} runs (median "
+            f"{gap_rem.median():+.3f}), because adaptive learning moves the hard objects into training and leaves the "
+            f"easy ones to be tested. Quote it as 'accuracy on the objects the training set represents', and the "
+            f"all-objects figure for the population as a whole.")
+    img = T_.dropna(subset=["best CNN, 5-fold CV"])
+    if len(img):
+        notes.append(
+            "**Images**: the convolutional networks, which see every pixel, reach " + "; ".join(
+                f"{w['run']}: {w['best CNN, 5-fold CV']:.3f} against CT-DBNN {w['CT-DBNN, all objects (LOO)']:.3f}"
+                for _, w in img.iterrows()) +
+            ". CT-DBNN sees only the extracted features, so the gap measures mainly what the extractor loses: "
+            "CT-DBNN can only be as good as its features.")
+        ex = T_.dropna(subset=["extractor"])
+        if ex["extractor"].nunique() > 1:
+            base = ex["run"].str.rsplit(":", n=1).str[0]
+            piv = ex.assign(base=base).pivot_table(index="base", columns="extractor",
+                                                   values="CT-DBNN, all objects (LOO)")
+            if {"cdbnn", "pca"} <= set(piv.columns):
+                better = (piv["cdbnn"] > piv["pca"] + tie).sum()
+                notes.append(
+                    f"**Feature extractors**: cdbnn's autoencoder features beat 12 principal components of the "
+                    f"pixels in {better} of {len(piv)} image sets (" + "; ".join(
+                        f"{b}: cdbnn {v['cdbnn']:.3f}, pixel PCA {v['pca']:.3f}" for b, v in piv.iterrows()) +
+                    "). Where they do not, the autoencoder was probably trained too briefly (IMAGE_EPOCHS) for the "
+                    "images to be summarised well in so few features.")
+    pub = T_.dropna(subset=["best published"])
+    if len(pub):
+        notes.append(
+            "**Published results** (other protocols, often the whole data set or another split, so context only): " +
+            "; ".join(f"{w['run']}: CT-DBNN {w['CT-DBNN, all objects (LOO)']:.3f}, best published "
+                      f"{w['best published']:.3f} ({w['published by']})" for _, w in pub.iterrows()) + ".")
+    # figure
+    T_ = T_.reset_index(drop=True)
+    fig, ax = plt.subplots(figsize=(9, 0.55 * len(T_) + 1.4))
+    yy = np.arange(len(T_))
+    series = [("CT-DBNN, all objects (LOO)", "#f47230"), ("best tool, 5-fold CV", "#257de0"),
+              ("best CNN, 5-fold CV", "#00b894")]
+    h = 0.26
+    for i, (col, c) in enumerate(series):
+        v = T_[col].values.astype(float)
+        ok = np.isfinite(v)
+        ax.barh(yy[ok] + (i - 1) * h, v[ok], height=h, color=c, label=col)
+    pv = T_["best published"].values.astype(float)
+    okp = np.isfinite(pv)
+    ax.scatter(pv[okp], yy[okp], marker="D", s=40, color="#222", zorder=3, label="best published (other protocol)")
+    ax.set_yticks(yy)
+    ax.set_yticklabels([t[:48] for t in T_["run"]], fontsize=8)
+    ax.invert_yaxis()
+    lo = np.nanmin(T_[[s for s, _ in series]].values.astype(float))
+    ax.set_xlim(max(0, lo - 0.05), 1.005)
+    ax.set_xlabel("accuracy")
+    ax.legend(fontsize=8, loc="lower left", bbox_to_anchor=(0, 1.0), ncol=2, frameon=False)
+    ax.spines[["top", "right"]].set_visible(False)
+    fig.tight_layout()
+    show = T_[["run", "training share", "CT-DBNN, remaining data", "CT-DBNN, all objects (LOO)",
+               "best tool, same training set", "best tool, 5-fold CV", "tool", "gap to best tool (CV)",
+               "best CNN, 5-fold CV", "best published"]].round(3)
+    return show, fig, notes
