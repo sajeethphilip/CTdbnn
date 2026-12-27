@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 from typing import List, Dict, Tuple, Any, Optional
 import json
-__version__ = "2026.12.24.5"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2026.12.26.1"   # checked by CT_DBNN_Colab_Demo.ipynb
 import threading
 import os
 import time
@@ -104,6 +104,20 @@ class ModelSerializer:
     """
 
     @staticmethod
+    def _keep_pipeline(adaptive_model, filepath, dataset_name):
+        """Copy the image feature extractor (if the model was trained on image features) beside the model file;
+        returns its file name, or None."""
+        src = getattr(adaptive_model, 'image_pipeline_path', None)
+        if not src or not os.path.exists(src):
+            return None
+        import shutil
+        folder = os.path.dirname(os.path.abspath(filepath)) if filepath else "Models"
+        dst = os.path.join(folder, f"{dataset_name}_pipeline.pkl")
+        if os.path.abspath(src) != os.path.abspath(dst):
+            shutil.copyfile(src, dst)
+        return os.path.basename(dst)
+
+    @staticmethod
     def save_model(adaptive_model, filepath: str = None) -> bool:
         """
         Save the complete adaptive model state using ct_dbnn's native binary format.
@@ -165,6 +179,8 @@ class ModelSerializer:
                 'feature_names': adaptive_model.feature_names,
                 'target_column': adaptive_model.target_column,
                 'selected_features': adaptive_model.selected_features,
+                'class_labels': {str(k): str(v) for k, v in (getattr(adaptive_model, 'class_labels', None) or {}).items()},
+                'image_pipeline': ModelSerializer._keep_pipeline(adaptive_model, filepath, dataset_name),
                 'preprocessor_info': adaptive_model.model.preprocessor.get_feature_info() if hasattr(adaptive_model.model, 'preprocessor') and adaptive_model.model.preprocessor else {},
                 'data_shape': {
                     'n_samples': int(adaptive_model.X_full.shape[0]) if adaptive_model.X_full is not None else 0,
@@ -246,6 +262,14 @@ class ModelSerializer:
             adaptive_model.feature_names = adaptive_state.get('feature_names', [])
             adaptive_model.target_column = adaptive_state.get('target_column', 'target')
             adaptive_model.selected_features = adaptive_state.get('selected_features', [])
+            if adaptive_state.get('class_labels'):
+                adaptive_model.class_labels = {float(k): v for k, v in adaptive_state['class_labels'].items()}
+            pipe = adaptive_state.get('image_pipeline')
+            if pipe:                                   # stored beside the model file
+                cand = pipe if os.path.isabs(pipe) else os.path.join(os.path.dirname(os.path.abspath(filepath)), pipe)
+                if os.path.exists(cand):
+                    adaptive_model.image_pipeline_path = cand
+                    print(f"🖼️ Image feature extractor: {cand}")
 
             print(f"✅ Model loaded successfully from {filepath}")
             print(f"📊 Feature names restored: {adaptive_model.feature_names}")
@@ -1217,7 +1241,7 @@ class CTDBNNVisualizer:
                         <h2 class="visualization-title">🎬 Tensor Evolution Animation</h2>
                         <p>Watch the tensors evolve from random orientations to orthogonal alignment. Use the slider or play button to see the transformation.</p>
                         <div class="iframe-container">
-                            <iframe src="tensor_evolution_animation.html"></iframe>
+                            <iframe src="{self.dataset_name}_tensor_evolution_animation.html"></iframe>
                         </div>
                     </div>
 
@@ -1225,7 +1249,7 @@ class CTDBNNVisualizer:
                         <h2 class="visualization-title">📊 Orthogonality Evolution</h2>
                         <p>Quantitative metrics showing how orthogonality improves with each adaptive round.</p>
                         <div class="iframe-container" style="height: 500px;">
-                            <iframe src="orthogonality_evolution.html"></iframe>
+                            <iframe src="{self.dataset_name}_orthogonality_evolution.html"></iframe>
                         </div>
                     </div>
 
@@ -2328,7 +2352,7 @@ class CTDBNNVisualizer:
                         <div class="card">
                             <h2>🎯 3D Tensor Evolution (Rotatable)</h2>
                             <div class="iframe-container">
-                                <iframe src="tensor_evolution_3d.html"></iframe>
+                                <iframe src="{self.dataset_name}_tensor_evolution_3d.html"></iframe>
                             </div>
                             <p><small>X: Real, Y: Imaginary, Z: Round Progress. Drag to rotate, scroll to zoom.</small></p>
                         </div>
@@ -2336,7 +2360,7 @@ class CTDBNNVisualizer:
                         <div class="card">
                             <h2>🔄 Orthogonality Matrix</h2>
                             <div class="iframe-container">
-                                <iframe src="orthogonality_matrix.html"></iframe>
+                                <iframe src="{self.dataset_name}_orthogonality_matrix.html"></iframe>
                             </div>
                             <p><small>Lower values (green) indicate better orthogonality between classes.</small></p>
                         </div>
@@ -2344,7 +2368,7 @@ class CTDBNNVisualizer:
                         <div class="card">
                             <h2>📊 Polar Evolution with Slider</h2>
                             <div class="iframe-container">
-                                <iframe src="polar_evolution_slider.html"></iframe>
+                                <iframe src="{self.dataset_name}_polar_evolution_slider.html"></iframe>
                             </div>
                             <p><small>Use the slider to see evolution across rounds. Click Play for animation.</small></p>
                         </div>
@@ -3073,7 +3097,8 @@ class AdaptiveCTDBNN:
             print("📥 Loading and preprocessing data with scientific validation...")
 
             # Use ct_dbnn's UCI dataset loader if it's a known dataset
-            if self.dataset_name and hasattr(ct_dbnn, 'UCI_DATASETS') and self.dataset_name in ct_dbnn.UCI_DATASETS:
+            # a file the user gave always wins; the UCI loader is only for a bare data-set name
+            if not (file_path and os.path.exists(file_path)) and self.dataset_name and hasattr(ct_dbnn, 'UCI_DATASETS') and self.dataset_name in ct_dbnn.UCI_DATASETS:
                 print(f"🎯 Loading UCI dataset: {self.dataset_name}")
                 dataset_info = ct_dbnn.UCI_DATASETS[self.dataset_name]
                 df = ct_dbnn.UCIDatasetLoader.download_uci_data(dataset_info)
@@ -3527,7 +3552,9 @@ class AdaptiveCTDBNN:
         patience = self.adaptive_config['patience']
         min_improvement = self.adaptive_config['min_improvement']
 
-        print(f"\n🔄 Starting adaptive learning for up to {max_rounds} rounds...")
+        self.stop_reason = None
+        print(f"\n🔄 Starting adaptive learning for up to {max_rounds} rounds "
+              f"(stops earlier after {patience} rounds without improvement, or when no remaining object is misclassified)...")
         self.adaptive_start_time = datetime.now()
 
         # Initialize tensor evolution tracking
@@ -3667,6 +3694,7 @@ class AdaptiveCTDBNN:
             # STEP 4: Check if we have remaining samples
             if not remaining_indices:
                 print("💤 No more samples to add")
+                self.stop_reason = "no objects left to add"
                 if overall_accuracy > self.best_accuracy:
                     self.best_accuracy = overall_accuracy
                     self.best_train_accuracy = train_accuracy
@@ -3694,7 +3722,8 @@ class AdaptiveCTDBNN:
             misclassified_indices = np.where(misclassified_mask)[0]
 
             if len(misclassified_indices) == 0:
-                print("✅ No misclassified samples in test data!")
+                print(f"✅ No misclassified samples in test data! (stopped at round {round_num} of up to {max_rounds})")
+                self.stop_reason = "no remaining object misclassified"
                 # If no misclassified samples remain, we've achieved perfect classification
                 self.best_accuracy = overall_accuracy
                 self.best_train_accuracy = train_accuracy
@@ -3753,15 +3782,19 @@ class AdaptiveCTDBNN:
 
             # Scientific stopping criteria
             if patience_counter >= patience:
-                print(f"🛑 PATIENCE EXCEEDED: No improvement for {patience} rounds")
+                print(f"🛑 PATIENCE EXCEEDED: No improvement for {patience} rounds "
+                      f"(stopped at round {round_num} of up to {max_rounds}; raise 'patience' to run longer)")
+                self.stop_reason = f"no improvement for {patience} rounds"
                 break
 
             if round_num >= max_rounds:
                 print(f"🛑 MAXIMUM ROUNDS REACHED: {max_rounds} rounds")
+                self.stop_reason = f"maximum of {max_rounds} rounds"
                 break
 
         # Final comprehensive evaluation
-        print(f"\n🎉 Adaptive learning completed after {self.adaptive_round} rounds!")
+        print(f"\n🎉 Adaptive learning completed after {self.adaptive_round} rounds"
+              + (f" (stopped: {self.stop_reason})" if getattr(self, 'stop_reason', None) else "") + "!")
 
         # Ensure we have valid best values
         if not hasattr(self, 'best_accuracy') or self.best_accuracy == 0.0:
@@ -3851,7 +3884,67 @@ class AdaptiveCTDBNN:
         # Generate reports
         self._generate_adaptive_learning_report()
 
+        # Image data: PDF mosaics of the training images the adaptive learner chose and of the test images
+        if getattr(self, 'image_files_csv', None):
+            try:
+                self.write_image_mosaics()
+            except Exception as e:
+                print(f"⚠️ Training/test image mosaics not made: {e}")
+
         return X_train_best, y_train_best, X_test_best, y_test_best
+
+    def write_image_mosaics(self, out_dir=None, sort="wrong-first"):
+        """After adaptive learning on image features: PDF mosaics (one PDF per class) of the training images the
+        adaptive learner selected, and of the test images (the remaining ones, scored leave-one-out) grouped by
+        predicted class with right/wrong frames. Needs image_files_csv (written beside the feature table by the
+        image extractors: row -> image file) and image_root. Returns {'training': {...}, 'test': {...}}."""
+        import prediction_mosaic as PM
+        files = pd.read_csv(self.image_files_csv)
+        X, y = np.asarray(self.X_full, float), np.asarray(self.y_full, float)
+        if len(files) != len(X):
+            raise ValueError(f"{len(files)} image files for {len(X)} rows: the table and the images do not match")
+        root = getattr(self, 'image_root', None) or os.path.dirname(os.path.abspath(self.image_files_csv))
+        names = {float(k): str(v) for k, v in (getattr(self, 'class_labels', None) or {}).items()}
+        name = lambda v: names.get(float(v), str(v))
+        out_dir = out_dir or os.path.join(self.visualization_root() if hasattr(self, 'visualization_root')
+                                          else 'visualizations', 'image_mosaics')
+        os.makedirs(out_dir, exist_ok=True)
+        tr = np.asarray(sorted(set(int(i) for i in self.best_training_indices)), int)
+        te = np.setdiff1d(np.arange(len(X)), tr)
+        written = {}
+        # training images: grouped by their class
+        dtr = pd.DataFrame({"file": files["file"].values[tr], "class": [name(v) for v in y[tr]],
+                            "round_added": [self._round_added(i) for i in tr]})
+        csv_tr = os.path.join(out_dir, "training_images.csv")
+        dtr.to_csv(csv_tr, index=False)
+        print(f"🧩 Mosaics of the {len(tr):,} training images chosen by adaptive learning (one PDF per class):")
+        written['training'] = PM.make_mosaics(dtr, image_root=root, out_dir=os.path.join(out_dir, "training"),
+                                              class_col="class", sort="file", csv_path=csv_tr,
+                                              title=f"{self.dataset_name}: training images (adaptive selection)")
+        # test images: the remaining ones, predicted with their own count left out
+        if len(te):
+            P = self._pool_proba(X[te], y[te])
+            codes = np.array(sorted(names) if names else sorted(np.unique(y)), float)
+            pred = codes[np.asarray(P).argmax(1)]
+            dte = pd.DataFrame({"file": files["file"].values[te], "Prediction": [name(v) for v in pred],
+                                "Confidence": np.asarray(P).max(1), "true_class": [name(v) for v in y[te]]})
+            csv_te = os.path.join(out_dir, "test_images_predictions.csv")
+            dte.to_csv(csv_te, index=False)
+            ok = (dte["Prediction"] == dte["true_class"]).mean()
+            print(f"🧩 Mosaics of the {len(te):,} test images (remaining data, leave-one-out; accuracy {ok:.4f}), "
+                  f"one PDF per predicted class, misclassified first:")
+            written['test'] = PM.make_mosaics(dte, image_root=root, out_dir=os.path.join(out_dir, "test"),
+                                              sort=sort, csv_path=csv_te,
+                                              title=f"{self.dataset_name}: test images (remaining data)")
+        self.last_training_mosaics = written
+        return written
+
+    def _round_added(self, i):
+        """The adaptive round in which object i joined the training set (0 = initial selection)."""
+        for r, idx in enumerate(getattr(self, 'training_history', []) or []):
+            if i in set(int(v) for v in idx):
+                return r
+        return None
 
     def _generate_adaptive_learning_report(self):
         """Generate comprehensive adaptive learning report with accurate accuracies."""
@@ -4230,6 +4323,60 @@ class AdaptiveCTDBNN:
             traceback.print_exc()
             return False
 
+    def predict_images(self, path, pipeline_pkl=None, output_path=None, mosaics=True, mosaic_sort="confidence"):
+        """Predict new images with the trained model. path: a folder of class sub-folders (the true classes are
+        then compared with the predictions), a folder of image files, or one image. pipeline_pkl: the feature
+        extractor saved when the training images were turned into features (<features>_pipeline.pkl); by default
+        the one recorded with this model. Writes a CSV (file, Prediction, Confidence, Top_1..3, true_class) and
+        returns it as a DataFrame."""
+        import image_features as IF
+        pipeline_pkl = pipeline_pkl or getattr(self, 'image_pipeline_path', None)
+        if not pipeline_pkl or not os.path.exists(pipeline_pkl):
+            raise ValueError("No saved feature extractor for these images: give the <features>_pipeline.pkl written "
+                             "when the training images were turned into features (pipeline_pkl= / --pipeline).")
+        os.makedirs("predictions", exist_ok=True)
+        name = os.path.basename(os.path.normpath(path))
+        feats_csv, has_truth = IF.features_for_prediction(
+            path, pipeline_pkl, out_csv=os.path.join("predictions", f"{name}_features.csv"))
+        output_path = output_path or os.path.join("predictions", f"{self.dataset_name}_{name}_image_predictions.csv")
+        df = self.model.predict_on_file(filepath=feats_csv, output_file=output_path)
+        if df is None:
+            df = pd.read_csv(output_path)
+        # the core works with the wrapper's class codes: give the class names back
+        names = {float(k): v for k, v in (getattr(self, 'class_labels', None) or {}).items()}
+        if names:
+            def _name(v):
+                try:
+                    return names.get(float(v), v)
+                except (TypeError, ValueError):
+                    return v
+            for c in ["Prediction", "Top_1_Prediction", "Top_2_Prediction", "Top_3_Prediction"]:
+                if c in df.columns:
+                    df[c] = df[c].map(_name)
+        keep = [c for c in ["file", "Prediction", "Confidence", "Top_1_Prediction", "Top_1_Confidence",
+                            "Top_2_Prediction", "Top_2_Confidence", "Top_3_Prediction", "Top_3_Confidence",
+                            "true_class"] if c in df.columns]
+        df = df[keep + [c for c in df.columns if c not in keep]]
+        df.to_csv(output_path, index=False)
+        print(f"🔮 {len(df):,} images predicted: {output_path}")
+        if has_truth and "true_class" in df.columns:
+            ok = df["Prediction"].astype(str).values == df["true_class"].astype(str).values
+            print(f"   accuracy against the class folders: {ok.mean():.4f} ({int(ok.sum())} of {len(df)})")
+            print(pd.crosstab(df["true_class"], df["Prediction"], rownames=["true"], colnames=["predicted"]).to_string())
+        print("   Prediction counts: " + ", ".join(f"{k} {v}" for k, v in df["Prediction"].value_counts().items()))
+        self.last_mosaics = {}
+        if mosaics:                      # one PDF per predicted class, for checking the predictions by eye
+            try:
+                import prediction_mosaic as PM
+                root = path if os.path.isdir(path) else os.path.dirname(os.path.abspath(path))
+                mdir = os.path.join(os.path.dirname(output_path) or ".", f"{os.path.basename(output_path)[:-4]}_mosaics")
+                print(f"🧩 PDF mosaics per predicted class (file names link to the images; header links to the table):")
+                self.last_mosaics = PM.make_mosaics(df, image_root=root, out_dir=mdir, csv_path=output_path,
+                                                    sort=mosaic_sort, title=self.dataset_name)
+            except Exception as e:
+                print(f"⚠️ PDF mosaics not made: {e}")
+        return df
+
     def update_hyperparameters(self, ctdbnn_config: Dict, adaptive_config: Dict):
         """
         Update model hyperparameters scientifically.
@@ -4322,7 +4469,14 @@ _GUI_LONG_ACTIONS = {
     'topcat_open_data': 'Sending data to TOPCAT', 'topcat_send_predictions': 'Sending predictions to TOPCAT',
     'topcat_import': 'Importing a table', 'topcat_save_table': 'Saving the table', 'topcat_add_column': 'Adding a column',
     'topcat_quick': 'Adding columns', 'topcat_refresh_stats': 'Computing column statistics',
+    'cand_train': 'Learning from the classified images', 'cand_select': 'Selecting candidates',
+    'cand_update': 'Adding verdicts and retraining', 'cand_load': 'Loading a candidate selector',
+    'cand_purity': 'Measuring purity from verdicts', 'run_pipeline': 'Run', 'predict_images': 'Predicting images',
 }
+# actions that show the Training tab's log while they run
+_GUI_RUN_PAGE_ACTIONS = {'run_pipeline', 'load_image_folder', 'run_cdbnn_model', 'run_other_model', 'initialize_model',
+                         'run_adaptive_learning', 'start_fresh_training', 'evaluate_model', 'test_model', 'predict_file',
+                         'predict_images'}
 
 
 class AdaptiveCTDBNNGUI:
@@ -4399,9 +4553,11 @@ class AdaptiveCTDBNNGUI:
         # Long actions run with the window kept alive and their progress in the output box (see _run_busy)
         self._busy_label, self._busy_started, self._busy_depth = None, 0.0, 0
         self._in_pump, self._last_pump, self._console = False, 0.0, None
+        self._pending_images = None              # image folder chosen but not yet processed (press Run)
         for _name, _label in _GUI_LONG_ACTIONS.items():
             if hasattr(self, _name):
-                setattr(self, _name, self._busy_wrapper(getattr(self, _name), _label))
+                setattr(self, _name, self._busy_wrapper(getattr(self, _name), _label,
+                                                        run_page=_name in _GUI_RUN_PAGE_ACTIONS))
 
         self.setup_gui()
         self._install_console()
@@ -4433,11 +4589,16 @@ class AdaptiveCTDBNNGUI:
         self.topcat_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.topcat_tab, text="🔭 TOPCAT & Columns")
 
+        # Candidate selection in new survey data
+        self.cand_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.cand_tab, text="🎯 Candidates")
+
         # Setup each tab
         self.setup_data_tab()
         self.setup_hyperparameters_tab()
         self.setup_training_tab()
         self.setup_topcat_tab()
+        self.setup_candidates_tab()
 
         # Status bar
         self.status_var = tk.StringVar(value="Ready")
@@ -4457,8 +4618,10 @@ class AdaptiveCTDBNNGUI:
         ttk.Button(dataset_frame, text="Browse", command=self.browse_data_file).grid(row=0, column=2, padx=5)
         ttk.Button(dataset_frame, text="Load Data", command=self.load_data_file).grid(row=0, column=3, padx=5)
         ttk.Button(dataset_frame, text="Image Folder...", command=self.load_images_with_cdbnn).grid(row=0, column=4, padx=5)
-        ttk.Label(dataset_frame, text="Images: one sub-folder per class, named after the class",
-                  foreground="gray").grid(row=1, column=1, sticky=tk.W, padx=5)
+        ttk.Button(dataset_frame, text="▶ Run", command=self.run_pipeline).grid(row=0, column=5, padx=5)
+        ttk.Label(dataset_frame, text="Images: one sub-folder per class, named after the class. Image Folder only "
+                                      "reads the folder; ▶ Run extracts the features and trains (progress on the "
+                                      "Training tab)", foreground="gray").grid(row=1, column=1, sticky=tk.W, padx=5)
         ttk.Label(dataset_frame, text="Epochs:").grid(row=1, column=3, sticky=tk.E, padx=5)
         ttk.Entry(dataset_frame, textvariable=self.cdbnn_epochs_var, width=6).grid(row=1, column=4, sticky=tk.W, padx=5)
         # image feature extractor
@@ -4694,6 +4857,7 @@ class AdaptiveCTDBNNGUI:
         control_frame = ttk.LabelFrame(self.training_tab, text="Model Control", padding="10")
         control_frame.pack(fill=tk.X, pady=5)
 
+        ttk.Button(control_frame, text="▶ Run", command=self.run_pipeline, width=8).pack(side=tk.LEFT, padx=2)
         ttk.Button(control_frame, text="Initialize Model",
                   command=self.initialize_model, width=15).pack(side=tk.LEFT, padx=2)
         ttk.Button(control_frame, text="Run Adaptive Learning",
@@ -4725,6 +4889,11 @@ class AdaptiveCTDBNNGUI:
                   command=self.predict_file, width=12).pack(side=tk.LEFT, padx=2)
         ttk.Button(prediction_frame, text="Test Model",
                   command=self.test_model, width=12).pack(side=tk.LEFT, padx=2)
+        ttk.Button(prediction_frame, text="Predict Images...",
+                  command=self.predict_images, width=16).pack(side=tk.LEFT, padx=2)
+        ttk.Label(prediction_frame, foreground="gray",
+                  text="images: a folder (class sub-folders give the accuracy too) or files; the features are made "
+                       "with the extractor saved at training").pack(side=tk.LEFT, padx=6)
 
         # Visualizations frame
         viz_frame = ttk.LabelFrame(self.training_tab, text="Visualizations", padding="10")
@@ -4823,6 +4992,7 @@ class AdaptiveCTDBNNGUI:
         # Create a notebook for output and results
         output_notebook = ttk.Notebook(self.training_tab)
         output_notebook.pack(fill=tk.BOTH, expand=True, pady=5)
+        self.output_notebook = output_notebook
 
         # Output frame
         output_frame = ttk.Frame(output_notebook)
@@ -4859,7 +5029,7 @@ class AdaptiveCTDBNNGUI:
         and goes through cdbnn feature extraction first."""
         file_path = self.data_file_var.get()
         if file_path and os.path.isdir(file_path):
-            return self.load_image_folder(file_path)
+            return self.stage_image_folder(file_path)
         if not file_path or not os.path.exists(file_path):
             messagebox.showwarning("Warning", "Please select a valid data file.")
             return
@@ -5411,6 +5581,9 @@ Data Types:
                     self.selection_strategy_var.set(adaptive_config.get('sample_selection_strategy', 'kl_divergence'))
 
                 self.log_output(f"📂 Loaded configuration from: {config_file}")
+                if 'adaptive_learning' in config:
+                    self.log_output(f"   adaptive settings from that file: up to {self.max_rounds_var.get()} rounds, "
+                                    f"patience {self.config_vars['adaptive_patience'].get()} (change them on the Training tab)")
             else:
                 self.log_output("ℹ️ No existing configuration found. Using defaults.")
 
@@ -5495,6 +5668,39 @@ Data Types:
         except Exception as e:
             self.log_output(f"❌ Error applying hyperparameters: {e}")
             traceback.print_exc()
+
+    def _sync_adaptive_settings(self):
+        """Copy the adaptive-learning settings shown in the window (rounds, patience, objects per round, ...) into
+        the model, and say which ones the run will use. Before this, a change made after the data were loaded only
+        reached the model through 'Apply Hyperparameters'."""
+        if self.adaptive_model is None:
+            return
+        def num(var, cast, default):
+            try:
+                return cast(var.get())
+            except Exception:
+                return default
+        cv = self.config_vars
+        new = {
+            'max_adaptive_rounds': num(self.max_rounds_var, int, 20),
+            'max_samples_per_round': num(self.max_samples_var, int, 2),
+            'initial_samples_per_class': num(self.initial_samples_var, int, 5),
+        }
+        for key, var, cast in [('patience', 'adaptive_patience', int), ('min_improvement', 'adaptive_min_improvement', float),
+                               ('holdout_fraction', 'adaptive_holdout_fraction', float)]:
+            if var in cv:
+                new[key] = num(cv[var], cast, self.adaptive_model.adaptive_config.get(key))
+        if hasattr(self, 'selection_strategy_var'):
+            new['sample_selection_strategy'] = self.selection_strategy_var.get()
+        old = {k: self.adaptive_model.adaptive_config.get(k) for k in new}
+        self.adaptive_model.adaptive_config.update(new)
+        self.adaptive_model.config['adaptive_learning'] = self.adaptive_model.adaptive_config
+        changed = [f"{k} {old[k]} → {v}" for k, v in new.items() if old[k] != v]
+        a = self.adaptive_model.adaptive_config
+        self.log_output(f"⚙️ Adaptive learning: up to {a['max_adaptive_rounds']} rounds, {a['max_samples_per_round']} "
+                        f"objects added per class per round, {a['initial_samples_per_class']} to start; stops early "
+                        f"after {a['patience']} rounds without improvement (min. {a['min_improvement']}) or when no "
+                        f"remaining object is misclassified" + (f"  [updated: {', '.join(changed)}]" if changed else ""))
 
     def initialize_model(self):
         """Initialize the model."""
@@ -5668,6 +5874,8 @@ Data Types:
             return
 
         try:
+            # the run uses what the window shows now, not the values from when the data were loaded
+            self._sync_adaptive_settings()
             self.log_output("🚀 Starting adaptive learning with KL-divergence...")
             self.log_output("🔬 Using orthogonalization in each training round")
 
@@ -5743,6 +5951,53 @@ Data Types:
             except Exception as e:
                 self.log_output(f"❌ Error during file prediction: {e}")
                 traceback.print_exc()
+
+    def predict_images(self):
+        """Predict new images with the trained model: the saved feature extractor turns them into the same
+        features, CT-DBNN classifies them, and the table goes to predictions/."""
+        if not self.model_trained or self.adaptive_model is None:
+            messagebox.showwarning("Predict images", "Train a model on images first (Data tab: Image Folder, then ▶ Run), "
+                                                     "or load a saved one.")
+            return
+        folder = filedialog.askdirectory(title="Images to predict: a folder of images, or of class sub-folders")
+        if not folder:
+            return
+        pipe = getattr(self.adaptive_model, 'image_pipeline_path', None) or getattr(self, '_image_pipeline', None)
+        if not pipe or not os.path.exists(pipe):
+            pipe = filedialog.askopenfilename(title="Feature extractor saved at training (<features>_pipeline.pkl)",
+                                              filetypes=[("Pipeline", "*_pipeline.pkl"), ("All files", "*.*")])
+            if not pipe:
+                return
+            self.adaptive_model.image_pipeline_path = pipe
+        try:
+            self.log_output(f"🔮 Predicting the images in {folder} (extractor {os.path.basename(pipe)})")
+            df = self.adaptive_model.predict_images(folder, pipe)
+            self.results_text.config(state=tk.NORMAL)
+            self.results_text.delete(1.0, tk.END)
+            self.results_text.insert(tk.END, f"🔮 PREDICTIONS for {folder}\n" + "=" * 60 + "\n\n")
+            if "true_class" in df.columns:
+                ok = df["Prediction"].astype(str).values == df["true_class"].astype(str).values
+                self.results_text.insert(tk.END, f"accuracy against the class folders: {ok.mean():.4f} "
+                                                 f"({int(ok.sum())} of {len(df)})\n\n")
+                self.results_text.insert(tk.END, pd.crosstab(df["true_class"], df["Prediction"], rownames=["true"],
+                                                             colnames=["predicted"]).to_string() + "\n\n")
+            self.results_text.insert(tk.END, df.head(200).to_string(index=False))
+            self.results_text.config(state=tk.DISABLED)
+            mos = getattr(self.adaptive_model, 'last_mosaics', {}) or {}
+            if mos:
+                self.log_output(f"🧩 {len(mos)} PDF mosaic(s), one per predicted class, in "
+                                f"{os.path.dirname(next(iter(mos.values())))}")
+                self.results_text.config(state=tk.NORMAL)
+                self.results_text.insert(tk.END, "\n\nPDF mosaics (one per predicted class):\n" +
+                                         "\n".join(f"  {k}: {v}" for k, v in mos.items()))
+                self.results_text.config(state=tk.DISABLED)
+                if messagebox.askyesno("Predict images", f"{len(df):,} images predicted. Open the folder of the "
+                                                         f"{len(mos)} PDF mosaics (one per predicted class)?"):
+                    self._open_folder(os.path.dirname(next(iter(mos.values()))))
+            self.log_output(f"✅ {len(df):,} images predicted; table in predictions/ (see the Results tab)")
+        except Exception as e:
+            self.log_output(f"❌ Image prediction failed: {e}")
+            traceback.print_exc()
 
     def test_model(self):
         """Test the model on current data."""
@@ -5945,7 +6200,89 @@ Data Types:
         """Choose an image folder (one sub-folder per class, named after the class) and load its cdbnn features."""
         folder = filedialog.askdirectory(title="Image folder: one sub-folder per class, named after the class")
         if folder:
-            self.load_image_folder(folder)
+            self.stage_image_folder(folder)
+
+    def stage_image_folder(self, folder):
+        """Read an image folder (class sub-folders) and wait: nothing is extracted or trained until ▶ Run."""
+        import dbnn_models
+        try:
+            root, counts = dbnn_models.scan_image_folder(folder)
+        except Exception as e:
+            self.log_output(f"❌ {e}")
+            messagebox.showwarning("Image folder", str(e))
+            return False
+        self._pending_images = os.path.abspath(folder)
+        self._cdbnn_last_folder = folder
+        self.data_file_var.set(folder)
+        n = sum(counts.values())
+        msg = (f"🖼️ Image folder ready: {n:,} images in {len(counts)} classes: " +
+               ", ".join(f"{k} ({v})" for k, v in counts.items()) +
+               f"\n   Features: {self.image_extractor_var.get()}, preset {self.image_preset_var.get()}. "
+               f"Choose the model on the Training tab and press ▶ Run: the features are extracted, the model is "
+               f"initialised and trained, and the progress is shown in the Output Log.")
+        self.log_output(msg)
+        try:
+            self.data_info_text.config(state=tk.NORMAL)
+            self.data_info_text.delete(1.0, tk.END)
+            self.data_info_text.insert(tk.END, msg + "\n")
+            self.data_info_text.config(state=tk.DISABLED)
+            self.status_var.set(f"Images ready ({n:,} in {len(counts)} classes): press ▶ Run")
+        except (tk.TclError, AttributeError):
+            pass
+        return True
+
+    def run_pipeline(self):
+        """▶ Run: everything still to do, in order, with the Output Log in view: image features (if an image
+        folder is waiting), feature selection, model initialisation (CT-DBNN), adaptive learning."""
+        if self._pending_images:
+            folder = self._pending_images
+            self.log_output(f"▶ Run: step 1, extracting image features from {folder}")
+            if not self.load_image_folder(folder):
+                return
+            self._pending_images = None
+        if not self.data_loaded:
+            if self.data_file_var.get() and os.path.isfile(self.data_file_var.get()):
+                self.log_output("▶ Run: loading the data file")
+                self.load_data_file()
+            if not self.data_loaded:
+                messagebox.showwarning("Run", "Load a data file or choose an image folder on the Data tab first.")
+                return
+        model = self.model_choice_var.get()
+        if model == "cdbnn (images)":
+            model = self.cdbnn_classifier_var.get()
+            self.model_choice_var.set(model)
+        if self.adaptive_model is None:
+            self.log_output("▶ Run: applying the feature selection")
+            self.apply_feature_selection()
+        if model == "CT-DBNN":
+            self.log_output("▶ Run: initialising CT-DBNN (likelihoods from all objects)")
+            self.initialize_model()
+        if getattr(self, '_image_files', None) and self.adaptive_model is not None:
+            self.adaptive_model.image_files_csv, self.adaptive_model.image_root = self._image_files
+            self.adaptive_model.image_pipeline_path = getattr(self, '_image_pipeline', None)
+        self.log_output(f"▶ Run: adaptive learning with {model}")
+        self.run_adaptive_learning()
+        mos = getattr(self.adaptive_model, 'last_training_mosaics', None) if self.adaptive_model else None
+        if mos:
+            d = os.path.dirname(next(iter(mos.get('training', {}).values()), '') or '')
+            self.log_output(f"🧩 PDF mosaics of the training and test images: {os.path.dirname(d)}")
+        self.log_output("✅ Run finished: results in the Results tab and the visualisation buttons above")
+
+    def _apply_image_bin_floor(self, csv):
+        """Image features: bins per feature at least ceil(sqrt(pixels per image)) (written by the extractor)."""
+        try:
+            import json
+            info = json.load(open(csv[:-4] + "_image_info.json"))
+            floor = int(info["min_bins"])
+            if "ctdbnn_resol" in self.config_vars:
+                cur = int(self.config_vars["ctdbnn_resol"].get() or 0)
+                if cur < floor:
+                    self.config_vars["ctdbnn_resol"].set(str(floor))
+                    self.log_output(f"🔢 Resolution raised from {cur} to {floor} bins: ceil(sqrt({info['pixels']} pixels per image))")
+                else:
+                    self.log_output(f"🔢 Resolution {cur} bins (image floor ceil(sqrt(pixels)) = {floor})")
+        except Exception:
+            pass
 
     def load_image_folder(self, folder):
         """Images in class-named sub-folders -> IDBNN cdbnn.py autoencoder features -> loaded as the data,
@@ -5975,6 +6312,16 @@ Data Types:
                 self.target_var.set(target)
                 self.apply_feature_selection()
                 self._cdbnn_loaded_from = os.path.abspath(folder)
+                self._apply_image_bin_floor(csv)
+                import image_features as _IF
+                self._image_pipeline = _IF.pipeline_for(csv)
+                if self.adaptive_model is not None and self._image_pipeline:
+                    self.adaptive_model.image_pipeline_path = os.path.abspath(self._image_pipeline)
+                self._image_files = (os.path.abspath(csv[:-4] + "_files.csv"), os.path.abspath(folder)) \
+                    if os.path.exists(csv[:-4] + "_files.csv") else None
+                if self.adaptive_model is not None and os.path.exists(csv[:-4] + "_files.csv"):
+                    self.adaptive_model.image_files_csv = os.path.abspath(csv[:-4] + "_files.csv")
+                    self.adaptive_model.image_root = os.path.abspath(folder)
                 self.log_output(f"✅ {self.image_extractor_var.get()} features loaded from {csv}; choose a model and run")
                 return True
             idbnn = dbnn_models.find_idbnn(self.idbnn_dir_var.get())
@@ -6083,6 +6430,212 @@ Data Types:
             traceback.print_exc()
 
     # ------------------------------------------------------------------ TOPCAT tab
+    # ------------------------------------------------------------------ candidate selection
+    def setup_candidates_tab(self):
+        """Learn from classified images, then select candidates in new survey data (candidate_selection.py)."""
+        tab = self.cand_tab
+        V = lambda v="": tk.StringVar(value=v)
+        self.cand_vars = {k: V(v) for k, v in {
+            "labelled": "", "label_col": "", "file_col": "file", "lab_cutouts": "",
+            "new_mode": "cutouts", "catalogue": "", "cutouts": "", "new_file_col": "file", "fields": "",
+            "ra": "ra", "dec": "dec", "x": "", "y": "", "size": "64",
+            "preset": "general", "purity": "0.95", "bins": "auto", "rounds": "10", "out": "candidates",
+            "model": "candidate_selector.pkl", "verdicts": ""}.items()}
+        self.cand_members = {m: tk.BooleanVar(value=m in ("pretrained", "descriptors"))
+                             for m in ("pretrained", "vicreg", "descriptors", "pixels")}
+        self.cand_prior_shift = tk.BooleanVar(value=True)
+        self.cand_selector = None
+        cv = self.cand_vars
+
+        def row(parent, label, key, width=50, browse=None):
+            r = ttk.Frame(parent); r.pack(fill=tk.X, pady=1)
+            ttk.Label(r, text=label, width=24).pack(side=tk.LEFT)
+            ttk.Entry(r, textvariable=cv[key], width=width).pack(side=tk.LEFT, padx=2)
+            if browse == "dir":
+                ttk.Button(r, text="Browse", command=lambda: cv[key].set(filedialog.askdirectory() or cv[key].get())).pack(side=tk.LEFT)
+            elif browse == "file":
+                ttk.Button(r, text="Browse", command=lambda: cv[key].set(filedialog.askopenfilename() or cv[key].get())).pack(side=tk.LEFT)
+            elif browse == "files":
+                ttk.Button(r, text="Browse", command=lambda: cv[key].set(";".join(filedialog.askopenfilenames()) or cv[key].get())).pack(side=tk.LEFT)
+            return r
+
+        warn = ttk.Label(tab, foreground="#a15c00", wraplength=1100, justify=tk.LEFT, text=(
+            "⚠ The classes given to new objects are machine predictions. Purity is measured on the classified "
+            "(training) images and transfers to a new survey only if it resembles the training survey: read the "
+            "domain-shift warning, look at the 'novel' objects, and vet a random sample before using candidates."))
+        warn.pack(fill=tk.X, padx=6, pady=(6, 2))
+
+        f1 = ttk.LabelFrame(tab, text="1. Learn from classified images", padding="6")
+        f1.pack(fill=tk.X, padx=6, pady=3)
+        row(f1, "Classified images:", "labelled", browse="dir")
+        ttk.Label(f1, foreground="gray", text="a folder with one sub-folder per class, or a catalogue file with a "
+                  "label column (then give the label and file columns and the cutout folder)").pack(anchor=tk.W)
+        r = ttk.Frame(f1); r.pack(fill=tk.X, pady=1)
+        for lab, key, w in [("label column:", "label_col", 12), ("file column:", "file_col", 10), ("cutout folder:", "lab_cutouts", 30)]:
+            ttk.Label(r, text=lab).pack(side=tk.LEFT, padx=(4, 2)); ttk.Entry(r, textvariable=cv[key], width=w).pack(side=tk.LEFT)
+        r = ttk.Frame(f1); r.pack(fill=tk.X, pady=2)
+        ttk.Label(r, text="Committee (all must agree):").pack(side=tk.LEFT)
+        for m, txt in [("pretrained", "pretrained DINOv2"), ("vicreg", "VICReg (GPU)"), ("descriptors", "morphology descriptors"), ("pixels", "pixels")]:
+            ttk.Checkbutton(r, text=txt, variable=self.cand_members[m]).pack(side=tk.LEFT, padx=4)
+        r = ttk.Frame(f1); r.pack(fill=tk.X, pady=2)
+        ttk.Label(r, text="Preset:").pack(side=tk.LEFT)
+        ttk.Combobox(r, textvariable=cv["preset"], values=["general", "morphology"], width=11, state="readonly").pack(side=tk.LEFT, padx=2)
+        for lab, key in [("Target purity:", "purity"), ("Bins:", "bins"), ("Rounds:", "rounds")]:
+            ttk.Label(r, text=lab).pack(side=tk.LEFT, padx=(10, 2)); ttk.Entry(r, textvariable=cv[key], width=6).pack(side=tk.LEFT)
+        ttk.Button(r, text="🧠 Learn and calibrate", command=self.cand_train).pack(side=tk.LEFT, padx=10)
+
+        f2 = ttk.LabelFrame(tab, text="2. Select candidates in new data", padding="6")
+        f2.pack(fill=tk.X, padx=6, pady=3)
+        r = ttk.Frame(f2); r.pack(fill=tk.X)
+        ttk.Radiobutton(r, text="Cutouts + catalogue", variable=cv["new_mode"], value="cutouts").pack(side=tk.LEFT)
+        ttk.Radiobutton(r, text="Field images + catalogue (cutouts made here)", variable=cv["new_mode"], value="fields").pack(side=tk.LEFT, padx=10)
+        row(f2, "Catalogue (CSV/FITS/VOT):", "catalogue", browse="file")
+        r = row(f2, "Cutout folder:", "cutouts", 36, browse="dir")
+        ttk.Label(r, text="file column:").pack(side=tk.LEFT, padx=(8, 2)); ttk.Entry(r, textvariable=cv["new_file_col"], width=10).pack(side=tk.LEFT)
+        row(f2, "Field images (; separated):", "fields", browse="files")
+        r = ttk.Frame(f2); r.pack(fill=tk.X, pady=1)
+        for lab, key in [("RA column:", "ra"), ("Dec column:", "dec"), ("or x column:", "x"), ("y column:", "y"), ("cutout size:", "size")]:
+            ttk.Label(r, text=lab).pack(side=tk.LEFT, padx=(4, 2)); ttk.Entry(r, textvariable=cv[key], width=8).pack(side=tk.LEFT)
+        r = ttk.Frame(f2); r.pack(fill=tk.X, pady=2)
+        ttk.Checkbutton(r, text="re-weight for the new survey's class mix", variable=self.cand_prior_shift).pack(side=tk.LEFT)
+        ttk.Label(r, text="Output folder:").pack(side=tk.LEFT, padx=(10, 2)); ttk.Entry(r, textvariable=cv["out"], width=20).pack(side=tk.LEFT)
+        ttk.Button(r, text="🎯 Select candidates", command=self.cand_select).pack(side=tk.LEFT, padx=10)
+
+        f3 = ttk.LabelFrame(tab, text="3. Vet and refine", padding="6")
+        f3.pack(fill=tk.X, padx=6, pady=3)
+        r = ttk.Frame(f3); r.pack(fill=tk.X)
+        ttk.Button(r, text="🖼 Open vetting page", command=lambda: self._cand_open("vetting_html")).pack(side=tk.LEFT, padx=2)
+        ttk.Button(r, text="📄 Open static gallery", command=lambda: self._cand_open("gallery_html")).pack(side=tk.LEFT, padx=2)
+        ttk.Button(r, text="📝 Open report", command=lambda: self._cand_open("report")).pack(side=tk.LEFT, padx=2)
+        ttk.Button(r, text="🔭 Send to TOPCAT", command=self.cand_topcat).pack(side=tk.LEFT, padx=2)
+        r = row(f3, "Verdicts CSV:", "verdicts", 36, browse="file")
+        ttk.Button(r, text="📏 Measure purity (random sample)", command=self.cand_purity).pack(side=tk.LEFT, padx=4)
+        ttk.Button(r, text="➕ Add verdicts and retrain", command=self.cand_update).pack(side=tk.LEFT, padx=4)
+        r = row(f3, "Selector file:", "model", 36)
+        ttk.Button(r, text="💾 Save", command=self.cand_save).pack(side=tk.LEFT, padx=2)
+        ttk.Button(r, text="📂 Load", command=self.cand_load).pack(side=tk.LEFT, padx=2)
+        ttk.Label(f3, foreground="gray", wraplength=1100, justify=tk.LEFT, text=(
+            "Vetting page: a / r / u on a card accepts, rejects or marks it unsure; choosing another class relabels "
+            "it; 'Download verdicts.csv' saves the verdicts (columns object, verdict, class; any other tool can write "
+            "the same file). Vet the 'random sample' tab to MEASURE purity, the 'uncertain' tab to IMPROVE the model; "
+            "never quote a purity from the uncertain ones.")).pack(anchor=tk.W, pady=(4, 0))
+
+    def _cand_log(self, m):
+        self.log_output(str(m))
+
+    def _cand_need(self):
+        if self.cand_selector is None:
+            messagebox.showwarning("Candidates", "Learn from classified images first (step 1), or load a selector.")
+            return False
+        return True
+
+    def cand_train(self):
+        import candidate_selection as CS
+        cv = self.cand_vars
+        src = cv["labelled"].get().strip()
+        if not src:
+            messagebox.showwarning("Candidates", "Choose the classified images (a folder of class sub-folders or a catalogue).")
+            return
+        members = [m for m, v in self.cand_members.items() if v.get()]
+        if not members:
+            messagebox.showwarning("Candidates", "Tick at least one committee member.")
+            return
+        try:
+            imgs, labels, _ = CS.load_labelled(src, cv["label_col"].get().strip() or None, cv["file_col"].get().strip(),
+                                               cv["lab_cutouts"].get().strip() or None, log=self._cand_log)
+            sel = CS.CandidateSelector(members, cv["preset"].get(), float(cv["purity"].get()),
+                                       bins=(None if cv["bins"].get().strip().lower() in ("", "auto") else int(cv["bins"].get())), rounds=int(cv["rounds"].get()))
+            sel.fit(imgs, labels, log=self._cand_log)
+            self.cand_selector = sel
+            self.log_output("✅ Learned and calibrated; next: step 2, select candidates in new data")
+        except Exception as e:
+            self.log_output(f"❌ Learning failed: {e}")
+
+    def cand_select(self):
+        import candidate_selection as CS
+        if not self._cand_need():
+            return
+        cv = self.cand_vars
+        try:
+            cat = cv["catalogue"].get().strip()
+            if cv["new_mode"].get() == "fields":
+                fields = [f for f in cv["fields"].get().split(";") if f.strip()]
+                sky = bool(cv["ra"].get().strip() and cv["dec"].get().strip()) and not cv["x"].get().strip()
+                imgs, catdf = CS.make_cutouts(fields, cat, int(cv["size"].get()),
+                                              cv["ra"].get().strip() if sky else None, cv["dec"].get().strip() if sky else None,
+                                              cv["x"].get().strip() or None, cv["y"].get().strip() or None, log=self._cand_log)
+            else:
+                imgs, catdf = CS.load_cutouts(cv["cutouts"].get().strip() or os.path.dirname(cat), cat,
+                                              cv["new_file_col"].get().strip(), log=self._cand_log)
+            self.cand_selector.select(imgs, catdf, prior_shift=bool(self.cand_prior_shift.get()), log=self._cand_log)
+            self.cand_paths = self.cand_selector.write_outputs(cv["out"].get().strip() or "candidates", log=self._cand_log)
+            self.log_output(self.cand_selector.report_["summary"].round(3).to_string(index=False))
+            self.log_output("✅ Candidates selected; open the vetting page (step 3)")
+        except Exception as e:
+            self.log_output(f"❌ Selection failed: {e}")
+
+    def _cand_open(self, key):
+        p = getattr(self, "cand_paths", {}).get(key)
+        if not p:
+            messagebox.showinfo("Candidates", "Select candidates first (step 2).")
+            return
+        import webbrowser
+        webbrowser.open("file://" + os.path.abspath(p))
+
+    def cand_topcat(self):
+        p = getattr(self, "cand_paths", {}).get("votable")
+        if not p:
+            messagebox.showinfo("Candidates", "Select candidates first (step 2).")
+            return
+        if CTOP is None:
+            self.log_output("❌ ctdbnn_topcat.py is not available")
+            return
+        try:
+            tc = getattr(self, "topcat", None) or CTOP.TOPCATIntegration()
+            msg = tc.open_in_topcat(self.cand_selector.result_, name="candidates", fmt="vot",
+                                    use_samp=bool(self.use_samp_var.get()))
+            self.log_output(f"🔭 {msg}")
+        except Exception as e:
+            self.log_output(f"❌ TOPCAT: {e}")
+
+    def cand_purity(self):
+        if not self._cand_need():
+            return
+        v = self.cand_vars["verdicts"].get().strip()
+        if not v:
+            messagebox.showwarning("Candidates", "Choose the verdicts CSV (from the random-sample tab).")
+            return
+        try:
+            self.log_output("Purity from the vetted random sample (95 % interval):\n" +
+                            self.cand_selector.vetted_purity(v).round(3).to_string(index=False))
+        except Exception as e:
+            self.log_output(f"❌ {e}")
+
+    def cand_update(self):
+        if not self._cand_need():
+            return
+        v = self.cand_vars["verdicts"].get().strip()
+        if not v:
+            messagebox.showwarning("Candidates", "Choose the verdicts CSV.")
+            return
+        try:
+            self.cand_selector.add_verdicts(v, log=self._cand_log)
+            self.log_output("✅ Retrained with the vetted objects; run step 2 again for the new candidates")
+        except Exception as e:
+            self.log_output(f"❌ {e}")
+
+    def cand_save(self):
+        if self._cand_need():
+            self.log_output(f"💾 Selector saved: {self.cand_selector.save(self.cand_vars['model'].get().strip())}")
+
+    def cand_load(self):
+        import candidate_selection as CS
+        try:
+            self.cand_selector = CS.CandidateSelector.load(self.cand_vars["model"].get().strip())
+            self.log_output(f"📂 Selector loaded: classes {self.cand_selector.classes_}, members {self.cand_selector.members}")
+        except Exception as e:
+            self.log_output(f"❌ {e}")
+
     def setup_topcat_tab(self):
         tab = self.topcat_tab
         if CTOP is None:
@@ -6353,8 +6906,10 @@ Data Types:
         finally:
             self._in_pump = False
 
-    def _busy_wrapper(self, fn, label):
+    def _busy_wrapper(self, fn, label, run_page=False):
         def run(*args, **kwargs):
+            if run_page and self._busy_label is None:
+                self._show_run_page()
             return self._run_busy(label, fn, *args, **kwargs)
         run.__name__ = getattr(fn, '__name__', 'action')
         return run
@@ -6382,6 +6937,29 @@ Data Types:
                 self.status_var.set(f"Ready ({label.lower()} took {took:.0f} s)")
             except tk.TclError:
                 pass
+
+    def _open_folder(self, folder):
+        try:
+            import subprocess, platform
+            if platform.system() == "Windows":
+                os.startfile(folder)
+            elif platform.system() == "Darwin":
+                subprocess.Popen(["open", folder])
+            else:
+                subprocess.Popen(["xdg-open", folder])
+        except Exception as e:
+            self.log_output(f"⚠️ Could not open {folder}: {e}")
+
+    def _show_run_page(self):
+        """Bring the Training tab and its Output Log to the front, so a run's progress can be followed."""
+        try:
+            self.notebook.select(self.training_tab)
+            if getattr(self, 'output_notebook', None) is not None:
+                self.output_notebook.select(0)
+            self.output_text.see(tk.END)
+            self.root.update_idletasks()
+        except (tk.TclError, AttributeError):
+            pass
 
     def _on_close(self):
         if self._busy_label is not None:
@@ -6632,6 +7210,10 @@ def run_command_line():
     open_viz = False
     model_choice = 'ct'
     images_dir = None
+    predict_images_dir = None       # --predict-images DIR: classify new images with the trained model
+    pipeline_file = None            # --pipeline FILE: the feature extractor saved at training
+    make_mosaics = True             # PDF mosaic per predicted class with --predict-images (--no-mosaics: off)
+    load_model_file = None          # --load-model FILE: predict with a saved model instead of training
     idbnn_dir = 'IDBNN'
     cdbnn_epochs = 20
     image_features = 'cdbnn'
@@ -6716,6 +7298,9 @@ def run_command_line():
         elif arg == "--rounds":
             adaptive_options['max_adaptive_rounds'] = int(need_value(i))
             i += 2
+        elif arg == "--patience":
+            adaptive_options['patience'] = int(need_value(i))
+            i += 2
         elif arg == "--samples-per-round":
             adaptive_options['max_samples_per_round'] = int(need_value(i))
             i += 2
@@ -6746,6 +7331,18 @@ def run_command_line():
         elif arg == "--images":
             images_dir = need_value(i)
             i += 2
+        elif arg == "--predict-images":
+            predict_images_dir = need_value(i)
+            i += 2
+        elif arg == "--no-mosaics":
+            make_mosaics = False
+            i += 1
+        elif arg == "--pipeline":
+            pipeline_file = need_value(i)
+            i += 2
+        elif arg == "--load-model":
+            load_model_file = need_value(i)
+            i += 2
         elif arg == "--idbnn-dir":
             idbnn_dir = need_value(i)
             i += 2
@@ -6754,8 +7351,8 @@ def run_command_line():
             i += 2
         elif arg == "--image-features":
             image_features = need_value(i)
-            if image_features not in ('cdbnn', 'pretrained', 'vicreg'):
-                print("❌ --image-features must be cdbnn, pretrained or vicreg")
+            if image_features not in ('cdbnn', 'pretrained', 'vicreg', 'descriptors', 'pixels'):
+                print("❌ --image-features must be cdbnn, pretrained, vicreg, descriptors or pixels")
                 return
             i += 2
         elif arg == "--image-preset":
@@ -6837,6 +7434,13 @@ def run_command_line():
     if adaptive_options:
         config.setdefault('adaptive_learning', {}).update(adaptive_options)
 
+    if load_model_file and predict_images_dir:        # prediction only, with a saved model
+        m = AdaptiveCTDBNN("predict", config)
+        if not m.load_model(load_model_file):
+            return
+        m.predict_images(predict_images_dir, pipeline_file, mosaics=make_mosaics)
+        return
+
     if file_path and os.path.isdir(file_path):        # a folder of class sub-folders is an image set
         images_dir, file_path = file_path, None
     if model_choice == 'cdbnn':
@@ -6851,6 +7455,16 @@ def run_command_line():
             epochs=cdbnn_epochs if image_features == 'cdbnn' else image_epochs, preset=image_preset,
             n_features=image_nfeat, use_labels=image_labels)
         features = None
+        try:                                    # image features: at least ceil(sqrt(pixels per image)) bins
+            import json
+            info = json.load(open(file_path[:-4] + "_image_info.json"))
+            cur = int(phase_options.get('resol', 128))
+            if cur < int(info["min_bins"]):
+                phase_options['resol'] = int(info["min_bins"])
+                config['resol'] = int(info["min_bins"])
+                print(f"🔢 bins per feature raised from {cur} to {info['min_bins']}: ceil(sqrt({info['pixels']} pixels per image))")
+        except Exception:
+            pass
     if model_choice in ('convex', 'adbnn'):
         if not file_path or not target_column:
             print("❌ --model convex/adbnn needs --csv and --target (or --images)")
@@ -6894,6 +7508,13 @@ def run_command_line():
     if fresh:
         adaptive_model.reset_for_fresh_training()
     adaptive_model.visualizer.output_dir = os.path.join(viz_dir, dataset_name)
+    if images_dir:
+        import image_features as _IF
+        adaptive_model.image_pipeline_path = pipeline_file or (os.path.abspath(_IF.pipeline_for(file_path))
+                                                               if _IF.pipeline_for(file_path) else None)
+        if os.path.exists(file_path[:-4] + "_files.csv"):
+            adaptive_model.image_files_csv = os.path.abspath(file_path[:-4] + "_files.csv")
+            adaptive_model.image_root = os.path.abspath(images_dir)
 
     loaded = adaptive_model.load_and_preprocess_data(file_path=file_path,
                                                      target_column=target_column,
@@ -6917,6 +7538,11 @@ def run_command_line():
 
     # Save model automatically
     adaptive_model.save_model()
+    if predict_images_dir:
+        try:
+            adaptive_model.predict_images(predict_images_dir, pipeline_file, mosaics=make_mosaics)
+        except Exception as e:
+            print(f"❌ Image prediction: {e}")
 
     written_extra = []
     if animate:
@@ -6979,7 +7605,9 @@ Options:
   --target COL, -t COL       Specify target column name
   --features F1,F2,...       Specify features to use (comma-separated)
   --initLH                   Compute likelihoods only and freeze (no training)
-  --rounds N                 Maximum adaptive rounds
+  --rounds N                 Maximum adaptive rounds (an upper limit: the run also stops after
+                             'patience' rounds without improvement, or when no remaining object is misclassified)
+  --patience N               Rounds without improvement before stopping (default 10)
   --bins N                   Bins per feature (default 128; at least 64 recommended)
   --holdout F                Share set aside as an external check (default 0: none). By default the
                              likelihoods use ALL the data, adaptive learning selects its training set from
@@ -6995,13 +7623,28 @@ Options:
   --idbnn-dir DIR            Folder of a clone of github.com/sajeethphilip/IDBNN (default IDBNN)
   --cdbnn-epochs N           Autoencoder training epochs for --images (default 20)
   --image-features E         Feature extractor for --images: cdbnn (IDBNN autoencoder, default),
-                             pretrained (frozen DINOv2, or an ImageNet ResNet; no training) or
-                             vicreg (a CNN trained on the images by VICReg self-supervision)
+                             pretrained (frozen DINOv2, or an ImageNet ResNet; no training),
+                             vicreg (a CNN trained on the images by VICReg self-supervision),
+                             descriptors (11 morphology numbers) or pixels (pixel PCA); no training for the last two
   --image-preset P           general (default) or morphology: orientation- and colour-free features
                              plus rotation-invariant shape descriptors (spirals vs rings, bars)
   --image-n-features N       Features kept for pretrained/vicreg (default 16)
   --image-labels             Use the class labels (discriminant directions; supervised contrast for vicreg)
   --image-epochs N           VICReg training epochs (default 100 on a GPU, 40 on a CPU)
+
+Predicting new images (pretrained, vicreg, descriptors, pixels; the extractor fitted on the training images is
+saved as <features>_pipeline.pkl and applied unchanged to the new ones):
+  --predict-images DIR       After training on --images, classify the images in DIR (a folder of images, or of
+                             class sub-folders: then the accuracy and truth table are printed too)
+  --load-model FILE          With --predict-images: predict with a saved model instead of training
+  --pipeline FILE            The saved extractor, if it is not the one recorded with the model
+  Output: predictions/<data>_<DIR>_image_predictions.csv (file, Prediction, Confidence, Top_1..3, true_class)
+          and, beside it, one PDF mosaic per predicted class (clickable file names; links to the CSV and folder)
+  --no-mosaics               Do not make the PDF mosaics
+  (mosaics of any predictions table: python prediction_mosaic.py table.csv --images DIR)
+
+Candidate selection in new survey data (learn from classified images, calibrate purity, select, vet, refine):
+  the 🎯 Candidates tab of the window, or: python candidate_selection.py train|select|update --help
   --samples-per-round N      Maximum samples added per class per round
   --help, -h                 Show this help message
 

@@ -22,7 +22,7 @@ import zipfile
 import numpy as np
 import pandas as pd
 
-__version__ = "2026.12.24.5"
+__version__ = "2026.12.26.1"
 
 # ----------------------------------------------------------------------------------------- memory
 # Peak memory of the adaptive wrapper, measured on Wine, breast cancer and digits: 6-10 times one float64
@@ -136,7 +136,7 @@ class TutorialResult:
 
 
 def run_tutorial(name, df, target, features=None, *, budget_gb=2.5, bins=None, preferred_bins=128,
-                 rounds=20, per_round=5, initial_per_class=5, patience=8, phase_mode="imposed",
+                 min_bins=None, rounds=20, per_round=5, initial_per_class=5, patience=8, phase_mode="imposed",
                  map_features=None, grid_n=60, view_max=2500, holdout=0.0, seed=42,
                  out_dir="tutorial_outputs", backend="numba", log=print):
     """Adaptive CT-DBNN on df[features] -> df[target], recording every round. Returns a TutorialResult with
@@ -148,6 +148,20 @@ def run_tutorial(name, df, target, features=None, *, budget_gb=2.5, bins=None, p
     min_count = int(df[target].value_counts().median() * (1 - holdout))   # all objects are counted (holdout 0)
     if bins is None:
         bins, why = pick_bins(n, K, budget_gb, preferred_bins, min_count)
+        if min_bins and bins < min_bins:
+            # image data: at least ceil(sqrt(N)) bins (image_features.min_image_bins), within the memory budget
+            if estimate_gb(n, K, min_bins) <= budget_gb:
+                bins, why = int(min_bins), f"the image floor ceil(sqrt(N)) = {int(min_bins)}"
+            else:
+                fit = [b for b in range(int(min_bins), bins, -1) if estimate_gb(n, K, b) <= budget_gb]
+                b2 = fit[0] if fit else bins
+                log(f"{name}: the image floor of {int(min_bins)} bins needs about {estimate_gb(n, K, min_bins):.1f} GB, "
+                    f"over the {budget_gb} GB budget (MEMORY_GB); using {b2} bins. Raise MEMORY_GB for the full floor.")
+                bins, why = b2, "the image floor, cut to the memory budget"
+            per = min_count / bins ** 2
+            if per < 1:
+                log(f"   note: {bins} bins leave about {per:.2f} objects of a median class per pair cell; "
+                    f"bin_scan(...) shows what the finer bins do on these data.")
     else:
         why = "set by hand"
     est = estimate_gb(n, K, bins)
@@ -217,31 +231,51 @@ def run_tutorial(name, df, target, features=None, *, budget_gb=2.5, bins=None, p
     res.class_names = [str(am.class_labels[c]) for c in res.class_codes]
     n_rounds = len(getattr(am, "replay", []))
     best = getattr(am, "best_round", None)
-    log(f"   {n_rounds} rounds in {res.seconds:.0f} s; best round R{best} with "
+    why = getattr(am, "stop_reason", None)
+    log(f"   {n_rounds} rounds of up to {rounds} in {res.seconds:.0f} s"
+        + (f" (stopped: {why})" if why else "") + f"; best round R{best} with "
         f"{len(am.best_training_indices)} training objects")
     return res
 
 
-def bin_scan(df, target, bins_list, features=None, seed=0, backend="numba"):
-    """How fine a grid the data can support: one CT-DBNN per bin count, likelihoods counted from all the
-    objects and the weights trained on all of them; each object is then scored with its own counts left out
-    (leave-one-out), the Bayesian estimate of how it does on objects like these."""
-    import ct_dbnn
+def bin_scan(df, target, bins_list, features=None, seed=42, backend="numba", rounds=10, per_round=5,
+             initial_per_class=5, patience=8, workdir="tutorial_outputs/bin_scan"):
+    """How fine a grid the data can support, judged by CT-DBNN's own adaptive protocol: one adaptive run per bin
+    count (likelihoods from all objects, adaptive training set), scored on the remaining objects, each with its own
+    count left out. No cross-validation: the remaining objects' labels never train the weights. With enough rounds
+    the remaining accuracy reaches 1 at any bin count (failures keep moving into training), so read it with the
+    number of training objects it took."""
+    import contextlib, io
+    import adaptive_ctdbnn as A
     features = list(features or [c for c in df.columns if c != target])
-    d = df[features + [target]].dropna(subset=[target])
-    codes = {c: i + 1 for i, c in enumerate(sorted(d[target].astype(str).unique()))}
-    y = d[target].astype(str).map(codes).values.astype(float)
-    X = d[features].astype(float).fillna(-99999).values
+    d = df[features + [target]].dropna(subset=[target]).reset_index(drop=True)
+    os.makedirs(workdir, exist_ok=True)
+    path = os.path.abspath(os.path.join(workdir, "bin_scan_input.csv"))
+    d.to_csv(path, index=False)
+    n_med = float(d[target].value_counts().median())
     rows = []
     for nb in bins_list:
-        with quiet():
-            m = ct_dbnn.make_core_model({"resol": nb, "parallel_processing": False, "backend": backend})
-            m.compute_likelihoods_only(X, y, features)
-            m.train(X, y)
-            P = m.predict_proba_counted(X, y)
-            acc = float(np.mean(np.asarray(sorted(codes.values()), float)[P.argmax(1)] == y))
-        n_med = float(pd.Series(y).value_counts().median())
-        rows.append({"bins": nb, "accuracy (leave-one-out)": round(acc, 4),
+        cfg = {"parallel_processing": False, "backend": backend, "resol": int(nb), "max_adaptive_rounds": rounds,
+               "max_samples_per_round": per_round, "initial_samples_per_class": initial_per_class,
+               "patience": patience, "holdout_fraction": 0.0, "random_state": seed, "epoch_capture": "off",
+               "reuse_label_map": False, "enable_visualization": False}
+        here = os.getcwd()
+        try:
+            os.chdir(workdir)
+            with contextlib.redirect_stdout(io.StringIO()), quiet():
+                am = A.AdaptiveCTDBNN(f"binscan_{nb}", cfg)
+                am.load_and_preprocess_data(path, target_column=target)
+                am.adaptive_learn()
+                X, y = np.asarray(am.X_full, float), np.asarray(am.y_full, float)
+                P = am.model.predict_proba_counted(X, y)
+        finally:
+            os.chdir(here)
+        codes = np.asarray(sorted(np.unique(y)), float)
+        rem = np.ones(len(y), bool)
+        rem[np.asarray(am.best_training_indices, int)] = False
+        acc = float(np.mean(codes[P.argmax(1)][rem] == y[rem]))
+        rows.append({"bins": nb, "accuracy, remaining data (adaptive, leave-one-out)": round(acc, 4),
+                     "training objects": int((~rem).sum()),
                      "median class: objects per pair cell": round(n_med / nb ** 2, 2)})
     return pd.DataFrame(rows).set_index("bins")
 
@@ -283,21 +317,6 @@ def final_results(res):
                      rownames=["true"], colnames=["predicted"], dropna=False)
     rec = pd.Series(p == y[h]).groupby([names[codes.index(v)] for v in y[h]]).mean().reindex(names)
     return float(np.mean(p == y[h])), cm, rec
-
-
-def reference_accuracy(res):
-    """The same model with its weights trained on every object, each object scored leave-one-out: what a
-    training set of all the data gives, for comparison with the adaptive subset."""
-    import ct_dbnn
-    am = res.am
-    X, y = np.asarray(am.X_full, float), np.asarray(am.y_full, float)
-    with quiet(os.path.join(res.out, "run.log")):
-        m = ct_dbnn.make_core_model(dict(am.ctdbnn_config))
-        m.compute_likelihoods_only(X, y, am.feature_names)
-        m.train(X, y)
-        P = m.predict_proba_counted(X, y)
-    codes = np.array(sorted(float(c) for c in am.class_labels), float)
-    return float(np.mean(codes[P.argmax(1)] == y)), len(X)
 
 
 # ----------------------------------------------------------------------------------------- replay
@@ -408,9 +427,9 @@ def replay_figure(res, title=None, height=640):
                   row=1, col=1)
     n_static = len(fig.data)
 
-    for t in map_traces(len(R) - 1):
+    for t in map_traces(0):                     # opens at the first round; Play runs forward
         fig.add_trace(t, row=1, col=1)
-    st = side_traces(len(R) - 1)
+    st = side_traces(0)
     fig.add_trace(st[0], row=1, col=2)
     fig.add_trace(st[1], row=2, col=2)
     fig.add_trace(st[2], row=3, col=2)
@@ -429,11 +448,11 @@ def replay_figure(res, title=None, height=640):
                                                              transition=dict(duration=0))]) for l in labels]
     fig.update_layout(
         height=height, barmode="stack", template="plotly_white",
-        title_text=(title or res.name) + f"  |  {labels[-1]}", title_font_size=15, title_y=0.985,
+        title_text=(title or res.name) + f"  |  {labels[0]}", title_font_size=15, title_y=0.985,
         legend=dict(orientation="h", x=0, y=0.955, yanchor="top", yref="container", font=dict(size=11),
                     traceorder="normal"),
         margin=dict(l=60, r=20, t=110, b=120),
-        sliders=[dict(active=len(R) - 1, steps=steps, x=0.12, len=0.88, y=-0.06, yanchor="top",
+        sliders=[dict(active=0, steps=steps, x=0.12, len=0.88, y=-0.06, yanchor="top",
                       currentvalue=dict(prefix="round ", font=dict(size=12)))],
         updatemenus=[dict(type="buttons", x=0.0, y=-0.06, xanchor="left", yanchor="top", direction="left",
                           buttons=[dict(label="▶ Play", method="animate",
@@ -512,7 +531,7 @@ def orthogonalisation_figure(res, level="epochs", round_label=None, height=560):
                            showlegend=False, hoverinfo="skip"),
                 go.Heatmap(z=C, x=names, y=names, zmin=0, zmax=1, colorscale="Greys", showscale=False,
                            text=np.round(C, 2), texttemplate="%{text}" if len(names) <= 10 else None)]
-    d0 = dyn(len(snaps) - 1)
+    d0 = dyn(0)                                 # opens at the first epoch / round; Play runs forward
     fig.add_trace(d0[0], row=1, col=1)
     fig.add_trace(d0[1], row=1, col=2)
     fig.add_trace(d0[2], row=2, col=2)
@@ -523,7 +542,7 @@ def orthogonalisation_figure(res, level="epochs", round_label=None, height=560):
     fig.update_layout(height=height, template="plotly_white", title_text=f"{res.name}: orthogonalisation {what}",
                       title_y=0.985, margin=dict(l=60, r=20, t=90, b=150),
                       legend=dict(orientation="h", x=0.55, y=0.93, yref="container", yanchor="top", font=dict(size=11)),
-                      sliders=[dict(active=len(snaps) - 1, steps=steps, x=0.12, len=0.88, y=-0.2, yanchor="top")],
+                      sliders=[dict(active=0, steps=steps, x=0.12, len=0.88, y=-0.2, yanchor="top")],
                       updatemenus=[dict(type="buttons", x=0.0, y=-0.2, xanchor="left", yanchor="top", direction="left",
                                         buttons=[dict(label="▶ Play", method="animate",
                                                       args=[None, dict(frame=dict(duration=350, redraw=True),
@@ -1051,7 +1070,7 @@ def other_tools(res, cv=5, seed=0, max_svm=10000):
     """Standard classifiers on exactly the data CT-DBNN saw (same objects, same features), two ways:
     'same training set': trained on CT-DBNN's adaptive training set, tested on the same remaining objects
     (compare with CT-DBNN's accuracy on the remaining data); '5-fold CV': trained and tested by 5-fold
-    cross-validation over all objects (compare with CT-DBNN's 'weights from all objects', leave-one-out).
+    cross-validation over all objects (for the other tools only; CT-DBNN keeps its adaptive protocol).
     The SVM's cross-validation is skipped above max_svm objects (too slow on a laptop).
     Returns (table, predictions on the remaining objects by tool, test rows)."""
     import warnings
@@ -1317,6 +1336,8 @@ def _score(text):
 
 def inferences(summary, tie=0.01):
     """What the summary table shows, computed from it (so the text always matches the run).
+    CT-DBNN is judged only by its adaptive protocol: likelihoods from all objects, an adaptive training set, the
+    remaining objects scored leave-one-out. Cross-validation is used only for the other models.
     Returns (comparison table, figure, list of markdown bullet strings)."""
     import matplotlib.pyplot as plt
     rows = []
@@ -1328,66 +1349,58 @@ def inferences(summary, tie=0.01):
         rows.append({
             "run": r["tutorial"], "objects": int(r["objects"]),
             "training share": r["training objects"] / r["objects"],
-            "CT-DBNN, remaining data": r["accuracy, remaining data"],
-            "CT-DBNN, all objects (LOO)": r["weights from all objects"],
-            "best tool, same training set": s_same, "best tool, 5-fold CV": t_cv, "tool": t_name,
+            "CT-DBNN, adaptive (remaining data)": r["accuracy, remaining data"],
+            "best tool, same training set": s_same, "same-set tool": s_name,
+            "best tool, 5-fold CV": t_cv, "tool": t_name,
             "best CNN, 5-fold CV": c_cv, "CNN": c_name, "best published": p_val, "published by": p_name,
             "extractor": r.get("extractor", np.nan)})
     T_ = pd.DataFrame(rows)
-    T_["gap to best tool (CV)"] = T_["CT-DBNN, all objects (LOO)"] - T_["best tool, 5-fold CV"]
+    ct = "CT-DBNN, adaptive (remaining data)"
+    T_["difference to best tool, same objects"] = T_[ct] - T_["best tool, same training set"]
+    T_["difference to best tool's CV"] = T_[ct] - T_["best tool, 5-fold CV"]
     notes = []
-    fair = T_.dropna(subset=["best tool, 5-fold CV"])
-    if len(fair):
-        on_par = fair[fair["gap to best tool (CV)"].abs() <= tie]
-        ahead = fair[fair["gap to best tool (CV)"] > tie]
-        behind = fair[fair["gap to best tool (CV)"] < -tie]
-        notes.append(
-            f"**Like for like** (CT-DBNN with weights from all objects, scored leave-one-out, against the best of seven "
-            f"standard classifiers in 5-fold cross-validation, on the same features): CT-DBNN is within "
-            f"{100 * tie:.0f} percentage point of the best tool in **{len(on_par)} of {len(fair)}** runs, ahead in {len(ahead)}, behind in "
-            f"{len(behind)}; median difference {fair['gap to best tool (CV)'].median():+.3f}.")
-        if len(behind):
-            worst = behind.sort_values("gap to best tool (CV)").head(3)
-            notes.append("Largest shortfalls: " + "; ".join(
-                f"{w['run']} ({w['CT-DBNN, all objects (LOO)']:.3f} against {w['tool']} {w['best tool, 5-fold CV']:.3f})"
-                for _, w in worst.iterrows()) + ". Where every tool is low on the same features, the features are weak; "
-                "where only CT-DBNN is low, the binning is the likely cause (too few objects per pair cell, or "
-                "structure finer than the bins): more bins, more data or better features are the levers.")
-        if len(ahead):
-            notes.append("CT-DBNN is ahead on: " + "; ".join(
-                f"{w['run']} ({w['gap to best tool (CV)']:+.3f})" for _, w in ahead.iterrows()) + ".")
     same = T_.dropna(subset=["best tool, same training set"])
     if len(same):
-        wins = int((same["CT-DBNN, remaining data"] > same["best tool, same training set"] + tie).sum())
+        d = same["difference to best tool, same objects"]
         notes.append(
-            f"**On CT-DBNN's own small training set**, CT-DBNN beats every other tool trained on the same objects in "
-            f"{wins} of {len(same)} runs, using a median of {same['training share'].median():.0%} of the objects "
-            f"for training. This is partly by construction: CT-DBNN's likelihoods are counted from all objects (the "
-            f"Bayesian use of all the data), so its remaining objects are not new to it, while the other tools learn "
-            f"only from the training set, and that set was picked for CT-DBNN: mostly hard objects near the class "
-            f"boundaries, a poor sample for a tool that sees nothing else. It shows what the counts from all the "
-            f"data buy, not that the classifier is better.")
-    gap_rem = (T_["CT-DBNN, remaining data"] - T_["CT-DBNN, all objects (LOO)"]).dropna()
-    if len(gap_rem):
+            f"**Same training objects, same test objects**: the other tools are trained on CT-DBNN's adaptive "
+            f"training set (a median of {same['training share'].median():.0%} of the objects) and tested on the "
+            f"same remaining objects. CT-DBNN is ahead in **{int((d > tie).sum())} of {len(same)}** runs, within "
+            f"{100 * tie:.0f} point in {int((d.abs() <= tie).sum())}, behind in {int((d < -tie).sum())} (median "
+            f"{d.median():+.3f}). Part of the lead is by design: CT-DBNN's likelihoods are counted from all objects "
+            f"(each remaining object with its own count removed), the Bayesian use of all the data, while the other "
+            f"tools learn only from the training set, which was chosen for CT-DBNN.")
+    fair = T_.dropna(subset=["best tool, 5-fold CV"])
+    if len(fair):
+        d = fair["difference to best tool's CV"]
         notes.append(
-            f"**Remaining-data accuracy is optimistic as a general figure**: it exceeds the all-objects "
-            f"leave-one-out accuracy in {int((gap_rem > tie).sum())} of {len(gap_rem)} runs (median "
-            f"{gap_rem.median():+.3f}), because adaptive learning moves the hard objects into training and leaves the "
-            f"easy ones to be tested. Quote it as 'accuracy on the objects the training set represents', and the "
-            f"all-objects figure for the population as a whole.")
+            f"**Against the other tools' own best protocol** (5-fold cross-validation over all objects, for the "
+            f"other tools only; CT-DBNN keeps its adaptive protocol, so the test objects differ): CT-DBNN is ahead "
+            f"in {int((d > tie).sum())} of {len(fair)} runs, within {100 * tie:.0f} point in "
+            f"{int((d.abs() <= tie).sum())}, behind in {int((d < -tie).sum())} (median {d.median():+.3f}).")
+        behind = fair[d < -tie]
+        if len(behind):
+            worst = behind.sort_values("difference to best tool's CV").head(3)
+            notes.append("Largest shortfalls: " + "; ".join(
+                f"{w['run']} ({w[ct]:.3f} against {w['tool']} {w['best tool, 5-fold CV']:.3f})"
+                for _, w in worst.iterrows()) + ". Where every tool is low on the same features, the features are "
+                "weak; where only CT-DBNN is low, look at the bins and the size of the training set.")
+    notes.append(
+        "**What the CT-DBNN figure means**: accuracy on the objects left out of the adaptive training set, each "
+        "scored with its own count removed. Adaptive learning moves the hard objects into training, so this is the "
+        "accuracy on the objects the training set represents; the training objects themselves are not scored.")
     img = T_.dropna(subset=["best CNN, 5-fold CV"])
     if len(img):
         notes.append(
-            "**Images**: the convolutional networks, which see every pixel, reach " + "; ".join(
-                f"{w['run']}: {w['best CNN, 5-fold CV']:.3f} against CT-DBNN {w['CT-DBNN, all objects (LOO)']:.3f}"
+            "**Images**: the convolutional networks (5-fold CV), which see every pixel, reach " + "; ".join(
+                f"{w['run']}: {w['best CNN, 5-fold CV']:.3f} against CT-DBNN {w[ct]:.3f}"
                 for _, w in img.iterrows()) +
             ". CT-DBNN sees only the extracted features, so the gap measures mainly what the extractor loses: "
             "CT-DBNN can only be as good as its features.")
         ex = T_.dropna(subset=["extractor"])
         if ex["extractor"].nunique() > 1:
             base = ex["run"].str.rsplit(":", n=1).str[0]
-            piv = ex.assign(base=base).pivot_table(index="base", columns="extractor",
-                                                   values="CT-DBNN, all objects (LOO)")
+            piv = ex.assign(base=base).pivot_table(index="base", columns="extractor", values=ct)
             if {"cdbnn", "pca"} <= set(piv.columns):
                 better = (piv["cdbnn"] > piv["pca"] + tie).sum()
                 notes.append(
@@ -1400,19 +1413,19 @@ def inferences(summary, tie=0.01):
     if len(pub):
         notes.append(
             "**Published results** (other protocols, often the whole data set or another split, so context only): " +
-            "; ".join(f"{w['run']}: CT-DBNN {w['CT-DBNN, all objects (LOO)']:.3f}, best published "
+            "; ".join(f"{w['run']}: CT-DBNN {w[ct]:.3f}, best published "
                       f"{w['best published']:.3f} ({w['published by']})" for _, w in pub.iterrows()) + ".")
     # figure
     T_ = T_.reset_index(drop=True)
-    fig, ax = plt.subplots(figsize=(9, 0.55 * len(T_) + 1.4))
+    fig, ax = plt.subplots(figsize=(9, 0.6 * len(T_) + 1.4))
     yy = np.arange(len(T_))
-    series = [("CT-DBNN, all objects (LOO)", "#f47230"), ("best tool, 5-fold CV", "#257de0"),
+    series = [(ct, "#f47230"), ("best tool, same training set", "#a8a8a8"), ("best tool, 5-fold CV", "#257de0"),
               ("best CNN, 5-fold CV", "#00b894")]
-    h = 0.26
+    h = 0.2
     for i, (col, c) in enumerate(series):
         v = T_[col].values.astype(float)
         ok = np.isfinite(v)
-        ax.barh(yy[ok] + (i - 1) * h, v[ok], height=h, color=c, label=col)
+        ax.barh(yy[ok] + (i - 1.5) * h, v[ok], height=h, color=c, label=col)
     pv = T_["best published"].values.astype(float)
     okp = np.isfinite(pv)
     ax.scatter(pv[okp], yy[okp], marker="D", s=40, color="#222", zorder=3, label="best published (other protocol)")
@@ -1425,7 +1438,7 @@ def inferences(summary, tie=0.01):
     ax.legend(fontsize=8, loc="lower left", bbox_to_anchor=(0, 1.0), ncol=2, frameon=False)
     ax.spines[["top", "right"]].set_visible(False)
     fig.tight_layout()
-    show = T_[["run", "training share", "CT-DBNN, remaining data", "CT-DBNN, all objects (LOO)",
-               "best tool, same training set", "best tool, 5-fold CV", "tool", "gap to best tool (CV)",
+    show = T_[["run", "training share", ct, "best tool, same training set", "best tool, 5-fold CV", "tool",
+               "difference to best tool, same objects", "difference to best tool's CV",
                "best CNN, 5-fold CV", "best published"]].round(3)
     return show, fig, notes
