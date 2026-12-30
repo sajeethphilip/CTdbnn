@@ -20,7 +20,8 @@ import numpy as np
 import pandas as pd
 from typing import List, Dict, Tuple, Any, Optional
 import json
-__version__ = "2026.12.26.1"   # checked by CT_DBNN_Colab_Demo.ipynb
+import pickle
+__version__ = "2026.12.30.3"   # checked by CT_DBNN_Colab_Demo.ipynb
 import threading
 import os
 import time
@@ -112,7 +113,8 @@ class ModelSerializer:
             return None
         import shutil
         folder = os.path.dirname(os.path.abspath(filepath)) if filepath else "Models"
-        dst = os.path.join(folder, f"{dataset_name}_pipeline.pkl")
+        stem = os.path.splitext(os.path.basename(filepath))[0] if filepath else dataset_name
+        dst = os.path.join(folder, f"{stem}_pipeline.pkl")
         if os.path.abspath(src) != os.path.abspath(dst):
             shutil.copyfile(src, dst)
         return os.path.basename(dst)
@@ -160,10 +162,9 @@ class ModelSerializer:
                 adaptive_model.save_label_map()
 
             # Save adaptive learning state separately in JSON format with dataset prefix
-            adaptive_state_file = os.path.join(
-                os.path.dirname(filepath),
-                f"{dataset_name}_adaptive_state.json"
-            )
+            # named after the model file (Galaxy_morphology.bin -> Galaxy_morphology_adaptive_state.json), so the
+            # loader finds it whatever the data set was called
+            adaptive_state_file = os.path.splitext(filepath)[0] + "_adaptive_state.json"
 
             adaptive_state = {
                 'dataset_name': adaptive_model.dataset_name,
@@ -214,6 +215,92 @@ class ModelSerializer:
             return False
 
     @staticmethod
+    def _find_state(filepath):
+        """The adaptive-state file of a model file: <model>_adaptive_state.json beside it; for models saved
+        before the state file was named after the model, the state file in the same folder written at the
+        same time (within 5 minutes of the .bin, the closest one). None if there is none."""
+        own = os.path.splitext(filepath)[0] + "_adaptive_state.json"
+        if os.path.exists(own):
+            return own
+        import glob
+        t = os.path.getmtime(filepath)
+        best = None
+        for c in glob.glob(os.path.join(os.path.dirname(os.path.abspath(filepath)), "*_adaptive_state.json")):
+            other_bin = c[:-len("_adaptive_state.json")] + ".bin"
+            if os.path.exists(other_bin) and os.path.abspath(other_bin) != os.path.abspath(filepath):
+                continue                               # belongs to another model file
+            dt = abs(os.path.getmtime(c) - t)
+            if dt <= 300 and (best is None or dt < best[0]):
+                best = (dt, c)
+        if best:
+            print(f"📁 Adaptive state found by save time: {best[1]}")
+            return best[1]
+        return None
+
+    @staticmethod
+    def _find_pipeline(filepath, dataset_name=None):
+        """The image feature extractor beside a model file: <model>_pipeline.pkl, <dataset>_pipeline.pkl, or
+        the only *_pipeline.pkl in that folder. None if there is none (the GUI then asks for it)."""
+        import glob
+        folder = os.path.dirname(os.path.abspath(filepath))
+        for c in [os.path.splitext(filepath)[0] + "_pipeline.pkl",
+                  os.path.join(folder, f"{dataset_name}_pipeline.pkl") if dataset_name else None]:
+            if c and os.path.exists(c):
+                return c
+        found = glob.glob(os.path.join(folder, "*_pipeline.pkl"))
+        return found[0] if len(found) == 1 else None
+
+    @staticmethod
+    def _restore_labels(adaptive_model, filepath):
+        """Class names (code -> label) from <model>_labels.json, else Models/<dataset>_labels.json, else the
+        labels the core model kept."""
+        for lm in [os.path.splitext(filepath)[0] + "_labels.json",
+                   os.path.join(os.path.dirname(os.path.abspath(filepath)), f"{adaptive_model.dataset_name}_labels.json"),
+                   os.path.join("Models", f"{adaptive_model.dataset_name}_labels.json")]:
+            if os.path.exists(lm):
+                try:
+                    with open(lm) as f:
+                        entries = json.load(f).get('labels', [])
+                    adaptive_model.class_labels = {float(e['code']): e['label'] for e in entries}
+                    print(f"🏷️ Class names from {lm}")
+                    return
+                except Exception as e:
+                    print(f"⚠️ Could not read the label map {lm}: {e}")
+        ol = getattr(adaptive_model.model, 'original_labels', None)
+        if ol:
+            adaptive_model.class_labels = {float(k): v for k, v in ol.items()}
+
+    @staticmethod
+    def _load_core_only(filepath):
+        """A model file without its adaptive state: the .bin holds the whole trained classifier (likelihoods,
+        weights, bins, feature names, configuration), which is all that prediction needs. The adaptive history
+        (rounds, training indices) is not available."""
+        print(f"ℹ️ No adaptive-state file for {os.path.basename(filepath)}: loading the classifier from the "
+              f"model file alone (enough for prediction; the round history is not restored)")
+        with open(filepath, 'rb') as f:
+            state = pickle.load(f)
+        if not isinstance(state, dict) or 'global_anti_net' not in state:
+            return None, f"Not a CT-DBNN model file: {filepath}"
+        meta = state.get('model_metadata') or {}
+        dataset_name = meta.get('data_name')
+        if not dataset_name or dataset_name == 'unknown_dataset':
+            dataset_name = os.path.splitext(os.path.basename(filepath))[0]
+        adaptive_model = AdaptiveCTDBNN(dataset_name, {'ctdbnn_config': dict(state.get('config') or {})})
+        adaptive_model.model.load_model(filepath)
+        adaptive_model.feature_names = list(state.get('feature_names') or [])
+        adaptive_model.selected_features = list(state.get('selected_features') or adaptive_model.feature_names)
+        adaptive_model.target_column = state.get('target_column_name') or state.get('target_name') or 'target'
+        ModelSerializer._restore_labels(adaptive_model, filepath)
+        pipe = ModelSerializer._find_pipeline(filepath, dataset_name)
+        if pipe:
+            adaptive_model.image_pipeline_path = pipe
+            print(f"🖼️ Image feature extractor: {pipe}")
+        adaptive_model.loaded_without_state = True
+        print(f"✅ Classifier loaded from {filepath}: {len(adaptive_model.feature_names)} features, "
+              f"{len(getattr(adaptive_model, 'class_labels', {}) or {})} classes")
+        return adaptive_model, "Model loaded (classifier only, no adaptive state)"
+
+    @staticmethod
     def load_model(filepath: str):
         """
         Load a complete adaptive model state from ct_dbnn's binary file.
@@ -231,9 +318,9 @@ class ModelSerializer:
             print(f"📂 Loading model from: {filepath}")
 
             # Load adaptive state first to get dataset name
-            adaptive_state_file = filepath.replace('.bin', '_adaptive_state.json')
-            if not os.path.exists(adaptive_state_file):
-                return None, f"Adaptive state file not found: {adaptive_state_file}"
+            adaptive_state_file = ModelSerializer._find_state(filepath)
+            if adaptive_state_file is None:
+                return ModelSerializer._load_core_only(filepath)
 
             with open(adaptive_state_file, 'r') as f:
                 adaptive_state = json.load(f)
@@ -264,12 +351,17 @@ class ModelSerializer:
             adaptive_model.selected_features = adaptive_state.get('selected_features', [])
             if adaptive_state.get('class_labels'):
                 adaptive_model.class_labels = {float(k): v for k, v in adaptive_state['class_labels'].items()}
+            if not getattr(adaptive_model, 'class_labels', None):
+                ModelSerializer._restore_labels(adaptive_model, filepath)
             pipe = adaptive_state.get('image_pipeline')
+            cand = None
             if pipe:                                   # stored beside the model file
                 cand = pipe if os.path.isabs(pipe) else os.path.join(os.path.dirname(os.path.abspath(filepath)), pipe)
-                if os.path.exists(cand):
-                    adaptive_model.image_pipeline_path = cand
-                    print(f"🖼️ Image feature extractor: {cand}")
+            if not cand or not os.path.exists(cand):
+                cand = ModelSerializer._find_pipeline(filepath, dataset_name)
+            if cand:
+                adaptive_model.image_pipeline_path = cand
+                print(f"🖼️ Image feature extractor: {cand}")
 
             print(f"✅ Model loaded successfully from {filepath}")
             print(f"📊 Feature names restored: {adaptive_model.feature_names}")
@@ -2883,7 +2975,8 @@ class AdaptiveCTDBNN:
         histories). The loaded data and its label coding are kept: they are inputs, not training results."""
         config = dict(getattr(self, 'ctdbnn_config', {}) or {})
         if getattr(self, 'model', None) is not None and getattr(self.model, 'config', None):
-            for k in ('resol', 'backend', 'torch_device', 'torch_dtype', 'likelihood_form', 'phase_mode'):
+            for k in ('resol', 'backend', 'torch_device', 'torch_dtype', 'likelihood_form', 'phase_mode',
+                      'max_epochs', 'learning_rate', 'boost_patience'):
                 if k in self.model.config:
                     config[k] = self.model.config[k]
         out_dir = getattr(getattr(self, 'visualizer', None), 'output_dir', None)
@@ -4528,7 +4621,9 @@ class AdaptiveCTDBNNGUI:
         # Model choice: CT-DBNN (this program), Convex-T DBNN (convex_dbnn.py), IDBNN adbnn (via dbnn_models.py)
         self.model_choice_var = tk.StringVar(value="CT-DBNN")
         self.idbnn_dir_var = tk.StringVar(value="IDBNN")
-        self.cdbnn_epochs_var = tk.StringVar(value="20")
+        self.cdbnn_epochs_var = tk.StringVar(value="")          # image extractor's own training (cdbnn, VICReg)
+        self.train_epochs_var = tk.StringVar(value="100")      # CT-DBNN training epochs per round: Data tab
+                                                               # 'Epochs' and Hyperparameters 'Max Epochs' are one value
         # image feature extractor: cdbnn's autoencoder, a pretrained network (DINOv2) or VICReg self-supervision
         self.image_extractor_var = tk.StringVar(value="cdbnn autoencoder (IDBNN)")
         self.image_preset_var = tk.StringVar(value="general")
@@ -4623,7 +4718,7 @@ class AdaptiveCTDBNNGUI:
                                       "reads the folder; ▶ Run extracts the features and trains (progress on the "
                                       "Training tab)", foreground="gray").grid(row=1, column=1, sticky=tk.W, padx=5)
         ttk.Label(dataset_frame, text="Epochs:").grid(row=1, column=3, sticky=tk.E, padx=5)
-        ttk.Entry(dataset_frame, textvariable=self.cdbnn_epochs_var, width=6).grid(row=1, column=4, sticky=tk.W, padx=5)
+        ttk.Entry(dataset_frame, textvariable=self.train_epochs_var, width=6).grid(row=1, column=4, sticky=tk.W, padx=5)
         # image feature extractor
         img_row = ttk.Frame(dataset_frame)
         img_row.grid(row=2, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
@@ -4637,12 +4732,16 @@ class AdaptiveCTDBNNGUI:
         ttk.Label(img_row, text="Features:").pack(side=tk.LEFT, padx=(10, 2))
         ttk.Entry(img_row, textvariable=self.image_nfeat_var, width=4).pack(side=tk.LEFT, padx=2)
         ttk.Checkbutton(img_row, text="use labels", variable=self.image_use_labels_var).pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Label(img_row, text="Extractor epochs:").pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Entry(img_row, textvariable=self.cdbnn_epochs_var, width=5).pack(side=tk.LEFT, padx=2)
         ttk.Label(dataset_frame, foreground="gray", justify=tk.LEFT,
                   text="pretrained: frozen DINOv2 (or ImageNet ResNet), no training. VICReg: a CNN trained on these "
                        "images without labels. morphology: orientation- and colour-free features plus shape\n"
                        "descriptors (spirals vs rings, bars). Features: the total kept, the 11 descriptors included. use "
-                       "labels: discriminant directions (and supervised contrast for VICReg).\nEpochs: cdbnn's "
-                       "(default 20) or VICReg's (20 = default: 100 on a GPU, 40 on a CPU)."
+                       "labels: discriminant directions (and supervised contrast for VICReg).\nEpochs: CT-DBNN training "
+                       "epochs per adaptive round, for tables and images alike (the same value as Max Epochs on the "
+                       "Hyperparameters tab). Extractor epochs: training of the cdbnn\nautoencoder (blank: 20) or "
+                       "VICReg (blank: 100 on a GPU, 40 on a CPU); pretrained, descriptors and pixels train nothing."
                   ).grid(row=3, column=0, columnspan=5, sticky=tk.W, padx=5)
 
         # Feature selection frame
@@ -4743,7 +4842,7 @@ class AdaptiveCTDBNNGUI:
 
         for i, (key, label, default, help_text) in enumerate(core_params):
             ttk.Label(core_frame, text=label).grid(row=i, column=0, sticky=tk.W, padx=5, pady=2)
-            var = tk.StringVar(value=default)
+            var = self.train_epochs_var if key == "max_epochs" else tk.StringVar(value=default)
             entry = ttk.Entry(core_frame, textvariable=var, width=12)
             entry.grid(row=i, column=1, padx=5, pady=2)
             ttk.Label(core_frame, text=help_text, foreground="gray").grid(row=i, column=2, sticky=tk.W, padx=5, pady=2)
@@ -5533,6 +5632,23 @@ Data Types:
             messagebox.showerror("Error", f"Visualization failed: {str(e)}")
 
     def load_configuration_for_file(self, file_path):
+        """Load configuration for specific data file. Epochs, rounds and patience that the user has typed (values
+        other than the defaults) are kept: a saved file does not overwrite them."""
+        typed = [(v, v.get()) for v, d in [(self.train_epochs_var, "100"), (self.max_rounds_var, "20"),
+                                           (self.config_vars.get("adaptive_patience"), "10")]
+                 if v is not None and v.get().strip() not in ("", d)]
+        try:
+            self._load_configuration_for_file(file_path)
+        finally:
+            for v, val in typed:
+                if v.get() != val:
+                    v.set(val)
+            if typed:
+                self.log_output("⚙️ Kept your settings over the saved file's: epochs " + self.train_epochs_var.get() +
+                                ", rounds " + self.max_rounds_var.get() + ", patience " +
+                                self.config_vars["adaptive_patience"].get())
+
+    def _load_configuration_for_file(self, file_path):
         """Load configuration for specific data file."""
         try:
             config_file = self.get_config_file_path(file_path)
@@ -5692,6 +5808,15 @@ Data Types:
                 new[key] = num(cv[var], cast, self.adaptive_model.adaptive_config.get(key))
         if hasattr(self, 'selection_strategy_var'):
             new['sample_selection_strategy'] = self.selection_strategy_var.get()
+        ep = num(self.train_epochs_var, int, None)
+        if ep and ep > 0 and getattr(self.adaptive_model, 'model', None) is not None:
+            core = self.adaptive_model.model.config
+            if core.get('max_epochs') != ep:
+                self.log_output(f"⚙️ Training epochs per round: {core.get('max_epochs')} → {ep}")
+            core['max_epochs'] = ep
+            self.adaptive_model.config.setdefault('ctdbnn_config', {})['max_epochs'] = ep
+            self.log_output(f"⚙️ CT-DBNN: up to {ep} epochs per round (a round ends earlier after "
+                            f"{core.get('boost_patience', 15)} epochs without progress)")
         old = {k: self.adaptive_model.adaptive_config.get(k) for k in new}
         self.adaptive_model.adaptive_config.update(new)
         self.adaptive_model.config['adaptive_learning'] = self.adaptive_model.adaptive_config
@@ -5956,9 +6081,11 @@ Data Types:
         """Predict new images with the trained model: the saved feature extractor turns them into the same
         features, CT-DBNN classifies them, and the table goes to predictions/."""
         if not self.model_trained or self.adaptive_model is None:
-            messagebox.showwarning("Predict images", "Train a model on images first (Data tab: Image Folder, then ▶ Run), "
-                                                     "or load a saved one.")
-            return
+            if not messagebox.askyesno("Predict images", "No model is loaded. Load a saved model (.bin) now?\n"
+                                                         "(Or train one: Data tab, Image Folder, then ▶ Run.)"):
+                return
+            if not self._load_model_file():
+                return
         folder = filedialog.askdirectory(title="Images to predict: a folder of images, or of class sub-folders")
         if not folder:
             return
@@ -6091,6 +6218,10 @@ Data Types:
 
     def load_model(self):
         """Load a model."""
+        self._load_model_file()
+
+    def _load_model_file(self):
+        """Ask for a saved model and load it; True when a model is ready for prediction."""
         file_path = filedialog.askopenfilename(
             title="Load Model",
             initialdir="Models",
@@ -6099,23 +6230,33 @@ Data Types:
 
         if file_path:
             try:
-                self.adaptive_model = AdaptiveCTDBNN()
-                success = self.adaptive_model.load_model(file_path)
+                model = AdaptiveCTDBNN()
+                success = model.load_model(file_path)
 
                 if success:
+                    self.adaptive_model = model
+                    pipe = getattr(model, 'image_pipeline_path', None)
+                    self.log_output(f"🖼️ Image feature extractor: {pipe}" if pipe else
+                                    "ℹ️ No image feature extractor beside the model; Predict Images will ask for "
+                                    "the <features>_pipeline.pkl")
+                    if getattr(model, 'loaded_without_state', False):
+                        self.log_output("ℹ️ No adaptive-state file: classifier loaded from the .bin alone (prediction "
+                                        "works; the round history is not available)")
                     self.model_trained = True
                     self.data_loaded = True
                     self.log_output(f"✅ Model loaded from: {file_path}")
                     self.log_output(f"🏆 Loaded model accuracy: {self.adaptive_model.best_accuracy:.4f}")
                     self.log_output(f"🔧 Feature names: {self.adaptive_model.feature_names}")
                     self.log_output(f"🎯 Target column: {self.adaptive_model.target_column}")
+                    return True
 
                 else:
-                    self.log_output(f"❌ Failed to load model")
+                    self.log_output(f"❌ Failed to load model {file_path} (see the messages above)")
 
             except Exception as e:
                 self.log_output(f"❌ Error loading model: {e}")
                 traceback.print_exc()
+        return False
 
     def exit_application(self):
         """Exit the application."""
@@ -6123,30 +6264,40 @@ Data Types:
             self.root.quit()
 
     def start_fresh_training(self):
-        """Discard every result of earlier training (weights, likelihoods, class vectors, a model loaded
-        from file, the adaptive training set and histories) and run adaptive learning from scratch."""
-        if self.model_choice_var.get() == "cdbnn (images)" and (not self.data_loaded or self.adaptive_model is None):
+        """Start Fresh Training: the same steps as ▶ Run, for tables and images alike, but with every result of
+        earlier training discarded first (weights, likelihoods, class vectors, a model loaded from file, the
+        adaptive training set and histories). Images are features like any table once extracted: a waiting image
+        folder is turned into features first, an image folder already processed keeps its features (and its
+        bin floor, PDF mosaics and saved extractor), and the data are never re-read."""
+        if (self.model_choice_var.get() == "cdbnn (images)" and not self._pending_images
+                and (not self.data_loaded or self.adaptive_model is None)):
             return self.run_cdbnn_model()
-        if not self.data_loaded or self.adaptive_model is None:
-            messagebox.showwarning("Warning", "Please load data and apply feature selection first "
-                                              "(for images: choose 'cdbnn (images)' in the Model box and press Run, "
-                                              "or use Image Folder on the Data tab).")
-            return
-        if self.model_choice_var.get() == "CT-DBNN":
-            if not messagebox.askyesno("Start fresh training",
-                                       "Discard the current CT-DBNN weights, likelihoods and adaptive training "
-                                       "set, and train from scratch? The loaded data are kept."):
+        if not self._pending_images and not self._has_training_data():
+            if not (self.data_file_var.get() and os.path.isfile(self.data_file_var.get())):
+                messagebox.showwarning("Start fresh training",
+                                       "No data to train on: load a data file, or choose an image folder, on the "
+                                       "Data tab first. (A model loaded from file carries no training data.)")
                 return
-            try:
-                self.apply_hyperparameters()
-            except Exception:
-                pass
-            self.adaptive_model.reset_for_fresh_training()
-            self.model_trained = False
-            self.log_output("🆕 Fresh start: earlier training discarded")
-        else:
-            self.log_output(f"🆕 {self.model_choice_var.get()} always starts from scratch")
-        self.run_adaptive_learning()
+            self.data_loaded = False             # a loaded model without data: read the data file again
+            self.adaptive_model = None           # and build the model on it (feature selection as on the Data tab)
+            self.log_output(f"📂 The current model has no training data: reading {self.data_file_var.get()} again")
+        if not messagebox.askyesno("Start fresh training",
+                                   "Discard the current weights, likelihoods and adaptive training set, and train "
+                                   "from scratch? The data (table or extracted image features) are kept."):
+            return
+        self.run_pipeline(fresh=True)
+
+    def _images_current(self):
+        """True when the loaded data are the features of the image folder processed last (not a table loaded
+        since): only then do the image bin floor, PDF mosaics and saved extractor apply."""
+        c = getattr(self, '_image_csv', None)
+        f = self.data_file_var.get()
+        return bool(c and f and os.path.abspath(f) == c)
+
+    def _has_training_data(self):
+        am = self.adaptive_model
+        return bool(self.data_loaded and am is not None and getattr(am, 'X_full', None) is not None
+                    and getattr(am, 'original_data', None) is not None)
 
     def _loaded_table(self):
         am = self.adaptive_model
@@ -6183,7 +6334,8 @@ Data Types:
                 path = f"adbnn_{name}_input.csv"
                 df[feats + [target]].to_csv(path, index=False)
                 res = dbnn_models.run_adbnn(path, target, self.idbnn_dir_var.get(), feats, out_dir=f"adbnn_{name}",
-                                            bins=bins, rounds=rounds, log=log)
+                                            bins=bins, rounds=rounds, epochs=int(self.train_epochs_var.get() or 100),
+                                            log=log)
             self.results_text.config(state=tk.NORMAL)
             self.results_text.delete(1.0, tk.END)
             self.results_text.insert(tk.END, f"🏆 {choice} RESULTS\n" + "=" * 60 + "\n\n")
@@ -6231,9 +6383,10 @@ Data Types:
             pass
         return True
 
-    def run_pipeline(self):
+    def run_pipeline(self, fresh=False):
         """▶ Run: everything still to do, in order, with the Output Log in view: image features (if an image
-        folder is waiting), feature selection, model initialisation (CT-DBNN), adaptive learning."""
+        folder is waiting), feature selection, model initialisation (CT-DBNN), adaptive learning. fresh=True
+        (Start Fresh Training) discards all earlier training before the model is initialised."""
         if self._pending_images:
             folder = self._pending_images
             self.log_output(f"▶ Run: step 1, extracting image features from {folder}")
@@ -6254,10 +6407,20 @@ Data Types:
         if self.adaptive_model is None:
             self.log_output("▶ Run: applying the feature selection")
             self.apply_feature_selection()
+        if self._images_current():
+            self._apply_image_bin_floor(self.data_file_var.get())     # image features: bins >= sqrt(pixels)
+        if fresh and self.adaptive_model is not None:
+            if model == "CT-DBNN":
+                self.apply_hyperparameters()
+                self.adaptive_model.reset_for_fresh_training()
+                self.model_trained = False
+                self.log_output("🆕 Fresh start: earlier training discarded; the data are kept")
+            else:
+                self.log_output(f"🆕 {model} always starts from scratch")
         if model == "CT-DBNN":
             self.log_output("▶ Run: initialising CT-DBNN (likelihoods from all objects)")
             self.initialize_model()
-        if getattr(self, '_image_files', None) and self.adaptive_model is not None:
+        if self._images_current() and getattr(self, '_image_files', None) and self.adaptive_model is not None:
             self.adaptive_model.image_files_csv, self.adaptive_model.image_root = self._image_files
             self.adaptive_model.image_pipeline_path = getattr(self, '_image_pipeline', None)
         self.log_output(f"▶ Run: adaptive learning with {model}")
@@ -6302,7 +6465,7 @@ Data Types:
             if method != "cdbnn":
                 ep = self.cdbnn_epochs_var.get().strip()
                 csv, target = dbnn_models.extract_image_features(
-                    folder, method, epochs=(int(ep) if ep and method == "vicreg" and ep != "20" else None),
+                    folder, method, epochs=(int(ep) if ep and method == "vicreg" else None),
                     preset=self.image_preset_var.get(), n_features=int(self.image_nfeat_var.get() or 16),
                     use_labels=bool(self.image_use_labels_var.get()),
                     log=lambda m: (self.log_output(str(m)), self.root.update_idletasks()))
@@ -6312,6 +6475,7 @@ Data Types:
                 self.target_var.set(target)
                 self.apply_feature_selection()
                 self._cdbnn_loaded_from = os.path.abspath(folder)
+                self._image_csv = os.path.abspath(csv)     # the features now loaded came from images
                 self._apply_image_bin_floor(csv)
                 import image_features as _IF
                 self._image_pipeline = _IF.pipeline_for(csv)
@@ -6339,7 +6503,7 @@ Data Types:
             self.log_output(f"📁 IDBNN folder: {idbnn}")
             self.log_output(f"🖼️ Extracting cdbnn features from {folder} ...")
             csv, target = dbnn_models.extract_cdbnn_features(
-                folder, self.idbnn_dir_var.get(), epochs=int(self.cdbnn_epochs_var.get() or 20),
+                folder, self.idbnn_dir_var.get(), epochs=int(self.cdbnn_epochs_var.get().strip() or 20),
                 log=lambda m: (self.log_output(str(m)), self.root.update_idletasks()))
             self.data_file_var.set(csv)
             self.target_var.set(target)
@@ -7720,7 +7884,7 @@ if __name__ == "__main__":
     ║                 Thelliyoor 689544, India                    ║
     ║         Complex Tensor + Parallel + Orthogonisation         ║
     ║           TENSOR EVOLUTION ANIMATION ADDED                  ║
-    ║                 implementation: deepseek                    ║
+    ║          implementation: deepseek and Claude                ║
     ╚═════════════════════════════════════════════════════════════╝
     """)
     main()
