@@ -40,7 +40,7 @@ import time
 import numpy as np
 import pandas as pd
 
-__version__ = "2026.12.24.5"
+__version__ = "2026.12.25.3"
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:                    # convex_dbnn.py and run_adbnn.py sit beside this file
     sys.path.insert(0, _HERE)
@@ -351,7 +351,8 @@ def extract_cdbnn_features(image_dir, idbnn_dir, data_name=None, work_dir="cdbnn
 
 
 IMAGE_EXTRACTORS = {"cdbnn": "cdbnn autoencoder (IDBNN)", "pretrained": "pretrained network (DINOv2)",
-                    "vicreg": "self-supervised CNN (VICReg)"}
+                    "vicreg": "self-supervised CNN (VICReg)", "descriptors": "morphology descriptors (no training)",
+                    "pixels": "pixel PCA (no training)"}
 
 
 def extract_image_features(image_dir, method="cdbnn", idbnn_dir="IDBNN", epochs=None, preset="general",

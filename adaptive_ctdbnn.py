@@ -21,7 +21,7 @@ import pandas as pd
 from typing import List, Dict, Tuple, Any, Optional
 import json
 import pickle
-__version__ = "2026.12.30.3"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2026.12.31.4"   # checked by CT_DBNN_Colab_Demo.ipynb
 import threading
 import os
 import time
@@ -96,6 +96,21 @@ def read_table_any(path):
     if CTOP is not None:
         return CTOP.read_table(path)
     return pd.read_csv(path)
+
+
+# One set of defaults for the window, the command line and the tutorial notebook (which imports these), so that
+# the same data give the same result wherever they are run.
+ADAPTIVE_DEFAULTS = {
+    "max_adaptive_rounds": 20,         # most rounds; a run stops earlier on patience or when nothing is misclassified
+    "patience": 10,                    # rounds without improvement before stopping
+    "min_improvement": 0.001,
+    "max_samples_per_round": 25,       # objects added per class per round (most)
+    "initial_samples_per_class": 5,
+}
+CORE_DEFAULTS = {
+    "resol": 128,                      # bins per feature (images: at least ceil(sqrt(pixels per image)))
+    "max_epochs": 100,                 # training epochs per round
+}
 
 
 class ModelSerializer:
@@ -2854,13 +2869,13 @@ class AdaptiveCTDBNN:
         # Scientific default configuration
         default_config = {
             "enable_adaptive": True,
-            "initial_samples_per_class": 5,
-            "max_adaptive_rounds": 20,
-            "patience": 10,
-            "min_improvement": 0.001,
+            "initial_samples_per_class": ADAPTIVE_DEFAULTS["initial_samples_per_class"],
+            "max_adaptive_rounds": ADAPTIVE_DEFAULTS["max_adaptive_rounds"],
+            "patience": ADAPTIVE_DEFAULTS["patience"],
+            "min_improvement": ADAPTIVE_DEFAULTS["min_improvement"],
             "enable_acid_test": True,
             "divergence_threshold": 0.1,
-            "max_samples_per_round": 2,
+            "max_samples_per_round": ADAPTIVE_DEFAULTS["max_samples_per_round"],
             "sample_selection_strategy": "margin",
             "class_balancing": True,
             "hard_sample_mining": True,
@@ -3874,6 +3889,12 @@ class AdaptiveCTDBNN:
                     print(f"🔄 No improvement - Patience: {patience_counter}/{patience}")
 
             # Scientific stopping criteria
+            if ct_dbnn.STOP_TRAINING.is_set():
+                print(f"🛑 STOPPED BY THE USER after round {round_num}: the best round so far (round "
+                      f"{self.best_round}) gives the final model")
+                self.stop_reason = "stopped by the user"
+                break
+
             if patience_counter >= patience:
                 print(f"🛑 PATIENCE EXCEEDED: No improvement for {patience} rounds "
                       f"(stopped at round {round_num} of up to {max_rounds}; raise 'patience' to run longer)")
@@ -3914,6 +3935,10 @@ class AdaptiveCTDBNN:
         # Train final model with ONLY the accumulated best samples
         print(f"🎯 Training final model with {len(X_train_best)} accumulated samples...")
         print(f"📊 Final training set class distribution: {np.unique(y_train_best, return_counts=True)}")
+
+        if ct_dbnn.STOP_TRAINING.is_set():         # a Stop ended the rounds: the final model still has to be
+            ct_dbnn.STOP_TRAINING.clear()          # trained on the best round's set (press Stop again to cut it)
+            print("⏹ Training the final model on the best round's objects (press Stop again to end it early)")
 
         # Ensure proper freeze state for final training
         self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=False)
@@ -4562,9 +4587,7 @@ _GUI_LONG_ACTIONS = {
     'topcat_open_data': 'Sending data to TOPCAT', 'topcat_send_predictions': 'Sending predictions to TOPCAT',
     'topcat_import': 'Importing a table', 'topcat_save_table': 'Saving the table', 'topcat_add_column': 'Adding a column',
     'topcat_quick': 'Adding columns', 'topcat_refresh_stats': 'Computing column statistics',
-    'cand_train': 'Learning from the classified images', 'cand_select': 'Selecting candidates',
-    'cand_update': 'Adding verdicts and retraining', 'cand_load': 'Loading a candidate selector',
-    'cand_purity': 'Measuring purity from verdicts', 'run_pipeline': 'Run', 'predict_images': 'Predicting images',
+    'run_pipeline': 'Run', 'predict_images': 'Predicting images',
 }
 # actions that show the Training tab's log while they run
 _GUI_RUN_PAGE_ACTIONS = {'run_pipeline', 'load_image_folder', 'run_cdbnn_model', 'run_other_model', 'initialize_model',
@@ -4617,7 +4640,7 @@ class AdaptiveCTDBNNGUI:
         # Learned orthogonality settings
         self.phase_mode_var = tk.StringVar(value="imposed")
         self.likelihood_form_var = tk.StringVar(value="class_conditional")
-        self.backend_var = tk.StringVar(value="numba")
+        self.backend_var = tk.StringVar(value="auto")       # torch on a GPU, else numba
         # Model choice: CT-DBNN (this program), Convex-T DBNN (convex_dbnn.py), IDBNN adbnn (via dbnn_models.py)
         self.model_choice_var = tk.StringVar(value="CT-DBNN")
         self.idbnn_dir_var = tk.StringVar(value="IDBNN")
@@ -4686,7 +4709,7 @@ class AdaptiveCTDBNNGUI:
 
         # Candidate selection in new survey data
         self.cand_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.cand_tab, text="🎯 Candidates")
+        self.notebook.add(self.cand_tab, text="🔭 Surveys & Candidates")
 
         # Setup each tab
         self.setup_data_tab()
@@ -4714,9 +4737,11 @@ class AdaptiveCTDBNNGUI:
         ttk.Button(dataset_frame, text="Load Data", command=self.load_data_file).grid(row=0, column=3, padx=5)
         ttk.Button(dataset_frame, text="Image Folder...", command=self.load_images_with_cdbnn).grid(row=0, column=4, padx=5)
         ttk.Button(dataset_frame, text="▶ Run", command=self.run_pipeline).grid(row=0, column=5, padx=5)
+        ttk.Button(dataset_frame, text="⏹ Stop", command=self.stop_training).grid(row=0, column=6, padx=5)
+        ttk.Button(dataset_frame, text="🔭 Surveys...", command=self.open_survey_workbench).grid(row=0, column=7, padx=5)
         ttk.Label(dataset_frame, text="Images: one sub-folder per class, named after the class. Image Folder only "
-                                      "reads the folder; ▶ Run extracts the features and trains (progress on the "
-                                      "Training tab)", foreground="gray").grid(row=1, column=1, sticky=tk.W, padx=5)
+                                      "reads the folder; ▶ Run extracts the features, ▶ Run again trains; "
+                                      "⏹ Stop ends training at the end of the epoch", foreground="gray").grid(row=1, column=1, sticky=tk.W, padx=5)
         ttk.Label(dataset_frame, text="Epochs:").grid(row=1, column=3, sticky=tk.E, padx=5)
         ttk.Entry(dataset_frame, textvariable=self.train_epochs_var, width=6).grid(row=1, column=4, sticky=tk.W, padx=5)
         # image feature extractor
@@ -4965,6 +4990,7 @@ class AdaptiveCTDBNNGUI:
                   command=self.evaluate_model, width=15).pack(side=tk.LEFT, padx=2)
         ttk.Button(control_frame, text="Start Fresh Training",
                   command=self.start_fresh_training, width=20).pack(side=tk.LEFT, padx=2)
+        ttk.Button(control_frame, text="⏹ Stop", command=self.stop_training, width=8).pack(side=tk.LEFT, padx=2)
 
         model_frame = ttk.LabelFrame(self.training_tab, text="Model", padding="10")
         model_frame.pack(fill=tk.X, pady=5)
@@ -5672,7 +5698,7 @@ Data Types:
 
                     self.phase_mode_var.set(ctdbnn_config.get('phase_mode', 'imposed'))
                     self.likelihood_form_var.set(ctdbnn_config.get('likelihood_form', 'class_conditional'))
-                    self.backend_var.set(ctdbnn_config.get('backend', 'numba'))
+                    self.backend_var.set(ctdbnn_config.get("backend", "auto"))
                     self.phase_seed_var.set(str(ctdbnn_config.get('phase_seed', 42)))
                     self.phase_rate_var.set(str(ctdbnn_config.get('phase_learning_rate', 0.3)))
                     self.use_complex_var.set(ctdbnn_config.get('use_complex_tensor', True))
@@ -6263,6 +6289,19 @@ Data Types:
         if messagebox.askokcancel("Exit", "Are you sure you want to exit?"):
             self.root.quit()
 
+    def stop_training(self):
+        """⏹ Stop: CT-DBNN training ends at the end of the current epoch, the adaptive rounds end after it, and
+        the final model is trained on the best round's objects (press Stop again to cut that short too)."""
+        if self._busy_label is None:
+            self.log_output("⏹ Nothing is running")
+            return
+        ct_dbnn.STOP_TRAINING.set()
+        self.log_output(f"⏹ Stop requested ({self._busy_label}): training ends at the end of this epoch")
+        try:
+            self.status_var.set("Stopping at the end of this epoch...")
+        except Exception:
+            pass
+
     def start_fresh_training(self):
         """Start Fresh Training: the same steps as ▶ Run, for tables and images alike, but with every result of
         earlier training discarded first (weights, likelihoods, class vectors, a model loaded from file, the
@@ -6286,6 +6325,18 @@ Data Types:
                                    "from scratch? The data (table or extracted image features) are kept."):
             return
         self.run_pipeline(fresh=True)
+
+    def _selection_changed(self):
+        """True when the target or the ticked features on the Data tab differ from those of the current model."""
+        am = self.adaptive_model
+        if am is None or getattr(am, 'X_full', None) is None:
+            return False
+        try:
+            ticked = [c for c, v in self.feature_vars.items() if v.get() and c != self.target_var.get()]
+            used = list(getattr(am, 'selected_features', None) or am.feature_names or [])
+            return bool(ticked) and (set(ticked) != set(used) or self.target_var.get() != am.target_column)
+        except Exception:
+            return False
 
     def _images_current(self):
         """True when the loaded data are the features of the image folder processed last (not a table loaded
@@ -6370,8 +6421,8 @@ Data Types:
         msg = (f"🖼️ Image folder ready: {n:,} images in {len(counts)} classes: " +
                ", ".join(f"{k} ({v})" for k, v in counts.items()) +
                f"\n   Features: {self.image_extractor_var.get()}, preset {self.image_preset_var.get()}. "
-               f"Choose the model on the Training tab and press ▶ Run: the features are extracted, the model is "
-               f"initialised and trained, and the progress is shown in the Output Log.")
+               f"Press ▶ Run to extract the features; then check the feature selection and settings and press "
+               f"▶ Run again to train (progress in the Output Log; ⏹ Stop ends training at the end of the epoch).")
         self.log_output(msg)
         try:
             self.data_info_text.config(state=tk.NORMAL)
@@ -6389,10 +6440,19 @@ Data Types:
         (Start Fresh Training) discards all earlier training before the model is initialised."""
         if self._pending_images:
             folder = self._pending_images
-            self.log_output(f"▶ Run: step 1, extracting image features from {folder}")
+            self.log_output(f"▶ Run: extracting image features from {folder}")
             if not self.load_image_folder(folder):
                 return
             self._pending_images = None
+            # stop here: the features are now loaded, so their settings (feature selection, bins, epochs,
+            # rounds, hyperparameters) can be set before training
+            self.log_output("✅ Image features extracted and loaded. Check the feature selection (Data tab) and the "
+                            "settings (Hyperparameters, Training), then press ▶ Run again to train.")
+            try:
+                self.status_var.set("Features ready: press ▶ Run to train")
+            except Exception:
+                pass
+            return
         if not self.data_loaded:
             if self.data_file_var.get() and os.path.isfile(self.data_file_var.get()):
                 self.log_output("▶ Run: loading the data file")
@@ -6404,7 +6464,7 @@ Data Types:
         if model == "cdbnn (images)":
             model = self.cdbnn_classifier_var.get()
             self.model_choice_var.set(model)
-        if self.adaptive_model is None:
+        if self.adaptive_model is None or self._selection_changed():
             self.log_output("▶ Run: applying the feature selection")
             self.apply_feature_selection()
         if self._images_current():
@@ -6596,209 +6656,45 @@ Data Types:
     # ------------------------------------------------------------------ TOPCAT tab
     # ------------------------------------------------------------------ candidate selection
     def setup_candidates_tab(self):
-        """Learn from classified images, then select candidates in new survey data (candidate_selection.py)."""
+        """The 🔭 Surveys tab: opens the Survey Workbench (survey_workbench.py), a window of its own for querying
+        archives, downloading cutouts, and learning, selecting and vetting candidates."""
         tab = self.cand_tab
-        V = lambda v="": tk.StringVar(value=v)
-        self.cand_vars = {k: V(v) for k, v in {
-            "labelled": "", "label_col": "", "file_col": "file", "lab_cutouts": "",
-            "new_mode": "cutouts", "catalogue": "", "cutouts": "", "new_file_col": "file", "fields": "",
-            "ra": "ra", "dec": "dec", "x": "", "y": "", "size": "64",
-            "preset": "general", "purity": "0.95", "bins": "auto", "rounds": "10", "out": "candidates",
-            "model": "candidate_selector.pkl", "verdicts": ""}.items()}
-        self.cand_members = {m: tk.BooleanVar(value=m in ("pretrained", "descriptors"))
-                             for m in ("pretrained", "vicreg", "descriptors", "pixels")}
-        self.cand_prior_shift = tk.BooleanVar(value=True)
-        self.cand_selector = None
-        cv = self.cand_vars
+        box = ttk.Frame(tab, padding=20)
+        box.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(box, text="🔭 Survey Workbench", font=("TkDefaultFont", 14, "bold")).pack(anchor=tk.W)
+        ttk.Label(box, wraplength=1000, justify=tk.LEFT, text=(
+            "A window of its own for the path from an archive to vetted candidates:\n\n"
+            "  1. Query tables: SDSS, Gaia, SIMBAD, VizieR, IRSA, NOIRLab Astro Data Lab, NED, MAST or any TAP "
+            "service, by cone or in ADQL/SQL; cross-match with VizieR; open local tables.\n"
+            "  2. Images: cutouts around every row (SDSS, Legacy Surveys, Pan-STARRS, any HiPS survey, SkyView), "
+            "into one folder per class when a label column is given.\n"
+            "  3. Candidates: learn from classified objects (images, catalogue columns, or both), calibrate on a "
+            "set-aside share, select candidates in new data, vet them in the browser, retrain.\n\n"
+            "Every table can be loaded here as data or sent to TOPCAT, and every cutout folder used as this "
+            "window's Image Folder. The work runs in the background, so both windows stay usable.")).pack(anchor=tk.W, pady=8)
+        ttk.Button(box, text="🔭 Open the Survey Workbench", command=self.open_survey_workbench).pack(anchor=tk.W, pady=6)
+        ttk.Label(box, foreground="gray", text="Also from the command line: python survey_workbench.py; "
+                  "python survey_query.py --help; python candidate_selection.py --help").pack(anchor=tk.W)
 
-        def row(parent, label, key, width=50, browse=None):
-            r = ttk.Frame(parent); r.pack(fill=tk.X, pady=1)
-            ttk.Label(r, text=label, width=24).pack(side=tk.LEFT)
-            ttk.Entry(r, textvariable=cv[key], width=width).pack(side=tk.LEFT, padx=2)
-            if browse == "dir":
-                ttk.Button(r, text="Browse", command=lambda: cv[key].set(filedialog.askdirectory() or cv[key].get())).pack(side=tk.LEFT)
-            elif browse == "file":
-                ttk.Button(r, text="Browse", command=lambda: cv[key].set(filedialog.askopenfilename() or cv[key].get())).pack(side=tk.LEFT)
-            elif browse == "files":
-                ttk.Button(r, text="Browse", command=lambda: cv[key].set(";".join(filedialog.askopenfilenames()) or cv[key].get())).pack(side=tk.LEFT)
-            return r
-
-        warn = ttk.Label(tab, foreground="#a15c00", wraplength=1100, justify=tk.LEFT, text=(
-            "⚠ The classes given to new objects are machine predictions. Purity is measured on the classified "
-            "(training) images and transfers to a new survey only if it resembles the training survey: read the "
-            "domain-shift warning, look at the 'novel' objects, and vet a random sample before using candidates."))
-        warn.pack(fill=tk.X, padx=6, pady=(6, 2))
-
-        f1 = ttk.LabelFrame(tab, text="1. Learn from classified images", padding="6")
-        f1.pack(fill=tk.X, padx=6, pady=3)
-        row(f1, "Classified images:", "labelled", browse="dir")
-        ttk.Label(f1, foreground="gray", text="a folder with one sub-folder per class, or a catalogue file with a "
-                  "label column (then give the label and file columns and the cutout folder)").pack(anchor=tk.W)
-        r = ttk.Frame(f1); r.pack(fill=tk.X, pady=1)
-        for lab, key, w in [("label column:", "label_col", 12), ("file column:", "file_col", 10), ("cutout folder:", "lab_cutouts", 30)]:
-            ttk.Label(r, text=lab).pack(side=tk.LEFT, padx=(4, 2)); ttk.Entry(r, textvariable=cv[key], width=w).pack(side=tk.LEFT)
-        r = ttk.Frame(f1); r.pack(fill=tk.X, pady=2)
-        ttk.Label(r, text="Committee (all must agree):").pack(side=tk.LEFT)
-        for m, txt in [("pretrained", "pretrained DINOv2"), ("vicreg", "VICReg (GPU)"), ("descriptors", "morphology descriptors"), ("pixels", "pixels")]:
-            ttk.Checkbutton(r, text=txt, variable=self.cand_members[m]).pack(side=tk.LEFT, padx=4)
-        r = ttk.Frame(f1); r.pack(fill=tk.X, pady=2)
-        ttk.Label(r, text="Preset:").pack(side=tk.LEFT)
-        ttk.Combobox(r, textvariable=cv["preset"], values=["general", "morphology"], width=11, state="readonly").pack(side=tk.LEFT, padx=2)
-        for lab, key in [("Target purity:", "purity"), ("Bins:", "bins"), ("Rounds:", "rounds")]:
-            ttk.Label(r, text=lab).pack(side=tk.LEFT, padx=(10, 2)); ttk.Entry(r, textvariable=cv[key], width=6).pack(side=tk.LEFT)
-        ttk.Button(r, text="🧠 Learn and calibrate", command=self.cand_train).pack(side=tk.LEFT, padx=10)
-
-        f2 = ttk.LabelFrame(tab, text="2. Select candidates in new data", padding="6")
-        f2.pack(fill=tk.X, padx=6, pady=3)
-        r = ttk.Frame(f2); r.pack(fill=tk.X)
-        ttk.Radiobutton(r, text="Cutouts + catalogue", variable=cv["new_mode"], value="cutouts").pack(side=tk.LEFT)
-        ttk.Radiobutton(r, text="Field images + catalogue (cutouts made here)", variable=cv["new_mode"], value="fields").pack(side=tk.LEFT, padx=10)
-        row(f2, "Catalogue (CSV/FITS/VOT):", "catalogue", browse="file")
-        r = row(f2, "Cutout folder:", "cutouts", 36, browse="dir")
-        ttk.Label(r, text="file column:").pack(side=tk.LEFT, padx=(8, 2)); ttk.Entry(r, textvariable=cv["new_file_col"], width=10).pack(side=tk.LEFT)
-        row(f2, "Field images (; separated):", "fields", browse="files")
-        r = ttk.Frame(f2); r.pack(fill=tk.X, pady=1)
-        for lab, key in [("RA column:", "ra"), ("Dec column:", "dec"), ("or x column:", "x"), ("y column:", "y"), ("cutout size:", "size")]:
-            ttk.Label(r, text=lab).pack(side=tk.LEFT, padx=(4, 2)); ttk.Entry(r, textvariable=cv[key], width=8).pack(side=tk.LEFT)
-        r = ttk.Frame(f2); r.pack(fill=tk.X, pady=2)
-        ttk.Checkbutton(r, text="re-weight for the new survey's class mix", variable=self.cand_prior_shift).pack(side=tk.LEFT)
-        ttk.Label(r, text="Output folder:").pack(side=tk.LEFT, padx=(10, 2)); ttk.Entry(r, textvariable=cv["out"], width=20).pack(side=tk.LEFT)
-        ttk.Button(r, text="🎯 Select candidates", command=self.cand_select).pack(side=tk.LEFT, padx=10)
-
-        f3 = ttk.LabelFrame(tab, text="3. Vet and refine", padding="6")
-        f3.pack(fill=tk.X, padx=6, pady=3)
-        r = ttk.Frame(f3); r.pack(fill=tk.X)
-        ttk.Button(r, text="🖼 Open vetting page", command=lambda: self._cand_open("vetting_html")).pack(side=tk.LEFT, padx=2)
-        ttk.Button(r, text="📄 Open static gallery", command=lambda: self._cand_open("gallery_html")).pack(side=tk.LEFT, padx=2)
-        ttk.Button(r, text="📝 Open report", command=lambda: self._cand_open("report")).pack(side=tk.LEFT, padx=2)
-        ttk.Button(r, text="🔭 Send to TOPCAT", command=self.cand_topcat).pack(side=tk.LEFT, padx=2)
-        r = row(f3, "Verdicts CSV:", "verdicts", 36, browse="file")
-        ttk.Button(r, text="📏 Measure purity (random sample)", command=self.cand_purity).pack(side=tk.LEFT, padx=4)
-        ttk.Button(r, text="➕ Add verdicts and retrain", command=self.cand_update).pack(side=tk.LEFT, padx=4)
-        r = row(f3, "Selector file:", "model", 36)
-        ttk.Button(r, text="💾 Save", command=self.cand_save).pack(side=tk.LEFT, padx=2)
-        ttk.Button(r, text="📂 Load", command=self.cand_load).pack(side=tk.LEFT, padx=2)
-        ttk.Label(f3, foreground="gray", wraplength=1100, justify=tk.LEFT, text=(
-            "Vetting page: a / r / u on a card accepts, rejects or marks it unsure; choosing another class relabels "
-            "it; 'Download verdicts.csv' saves the verdicts (columns object, verdict, class; any other tool can write "
-            "the same file). Vet the 'random sample' tab to MEASURE purity, the 'uncertain' tab to IMPROVE the model; "
-            "never quote a purity from the uncertain ones.")).pack(anchor=tk.W, pady=(4, 0))
-
-    def _cand_log(self, m):
-        self.log_output(str(m))
-
-    def _cand_need(self):
-        if self.cand_selector is None:
-            messagebox.showwarning("Candidates", "Learn from classified images first (step 1), or load a selector.")
-            return False
-        return True
-
-    def cand_train(self):
-        import candidate_selection as CS
-        cv = self.cand_vars
-        src = cv["labelled"].get().strip()
-        if not src:
-            messagebox.showwarning("Candidates", "Choose the classified images (a folder of class sub-folders or a catalogue).")
-            return
-        members = [m for m, v in self.cand_members.items() if v.get()]
-        if not members:
-            messagebox.showwarning("Candidates", "Tick at least one committee member.")
-            return
+    def open_survey_workbench(self):
+        """Open (or bring forward) the Survey Workbench window."""
+        wb = getattr(self, "workbench", None)
         try:
-            imgs, labels, _ = CS.load_labelled(src, cv["label_col"].get().strip() or None, cv["file_col"].get().strip(),
-                                               cv["lab_cutouts"].get().strip() or None, log=self._cand_log)
-            sel = CS.CandidateSelector(members, cv["preset"].get(), float(cv["purity"].get()),
-                                       bins=(None if cv["bins"].get().strip().lower() in ("", "auto") else int(cv["bins"].get())), rounds=int(cv["rounds"].get()))
-            sel.fit(imgs, labels, log=self._cand_log)
-            self.cand_selector = sel
-            self.log_output("✅ Learned and calibrated; next: step 2, select candidates in new data")
-        except Exception as e:
-            self.log_output(f"❌ Learning failed: {e}")
-
-    def cand_select(self):
-        import candidate_selection as CS
-        if not self._cand_need():
-            return
-        cv = self.cand_vars
+            if wb is not None and wb.win.winfo_exists():
+                wb.win.deiconify()
+                wb.win.lift()
+                return wb
+        except Exception:
+            pass
         try:
-            cat = cv["catalogue"].get().strip()
-            if cv["new_mode"].get() == "fields":
-                fields = [f for f in cv["fields"].get().split(";") if f.strip()]
-                sky = bool(cv["ra"].get().strip() and cv["dec"].get().strip()) and not cv["x"].get().strip()
-                imgs, catdf = CS.make_cutouts(fields, cat, int(cv["size"].get()),
-                                              cv["ra"].get().strip() if sky else None, cv["dec"].get().strip() if sky else None,
-                                              cv["x"].get().strip() or None, cv["y"].get().strip() or None, log=self._cand_log)
-            else:
-                imgs, catdf = CS.load_cutouts(cv["cutouts"].get().strip() or os.path.dirname(cat), cat,
-                                              cv["new_file_col"].get().strip(), log=self._cand_log)
-            self.cand_selector.select(imgs, catdf, prior_shift=bool(self.cand_prior_shift.get()), log=self._cand_log)
-            self.cand_paths = self.cand_selector.write_outputs(cv["out"].get().strip() or "candidates", log=self._cand_log)
-            self.log_output(self.cand_selector.report_["summary"].round(3).to_string(index=False))
-            self.log_output("✅ Candidates selected; open the vetting page (step 3)")
-        except Exception as e:
-            self.log_output(f"❌ Selection failed: {e}")
-
-    def _cand_open(self, key):
-        p = getattr(self, "cand_paths", {}).get(key)
-        if not p:
-            messagebox.showinfo("Candidates", "Select candidates first (step 2).")
-            return
-        import webbrowser
-        webbrowser.open("file://" + os.path.abspath(p))
-
-    def cand_topcat(self):
-        p = getattr(self, "cand_paths", {}).get("votable")
-        if not p:
-            messagebox.showinfo("Candidates", "Select candidates first (step 2).")
-            return
-        if CTOP is None:
-            self.log_output("❌ ctdbnn_topcat.py is not available")
-            return
-        try:
-            tc = getattr(self, "topcat", None) or CTOP.TOPCATIntegration()
-            msg = tc.open_in_topcat(self.cand_selector.result_, name="candidates", fmt="vot",
-                                    use_samp=bool(self.use_samp_var.get()))
-            self.log_output(f"🔭 {msg}")
-        except Exception as e:
-            self.log_output(f"❌ TOPCAT: {e}")
-
-    def cand_purity(self):
-        if not self._cand_need():
-            return
-        v = self.cand_vars["verdicts"].get().strip()
-        if not v:
-            messagebox.showwarning("Candidates", "Choose the verdicts CSV (from the random-sample tab).")
-            return
-        try:
-            self.log_output("Purity from the vetted random sample (95 % interval):\n" +
-                            self.cand_selector.vetted_purity(v).round(3).to_string(index=False))
-        except Exception as e:
-            self.log_output(f"❌ {e}")
-
-    def cand_update(self):
-        if not self._cand_need():
-            return
-        v = self.cand_vars["verdicts"].get().strip()
-        if not v:
-            messagebox.showwarning("Candidates", "Choose the verdicts CSV.")
-            return
-        try:
-            self.cand_selector.add_verdicts(v, log=self._cand_log)
-            self.log_output("✅ Retrained with the vetted objects; run step 2 again for the new candidates")
-        except Exception as e:
-            self.log_output(f"❌ {e}")
-
-    def cand_save(self):
-        if self._cand_need():
-            self.log_output(f"💾 Selector saved: {self.cand_selector.save(self.cand_vars['model'].get().strip())}")
-
-    def cand_load(self):
-        import candidate_selection as CS
-        try:
-            self.cand_selector = CS.CandidateSelector.load(self.cand_vars["model"].get().strip())
-            self.log_output(f"📂 Selector loaded: classes {self.cand_selector.classes_}, members {self.cand_selector.members}")
-        except Exception as e:
-            self.log_output(f"❌ {e}")
+            import survey_workbench
+        except ImportError as e:
+            messagebox.showerror("Survey Workbench", f"survey_workbench.py could not be loaded: {e}\n"
+                                 "Put survey_workbench.py and survey_query.py beside adaptive_ctdbnn.py.")
+            return None
+        self.workbench = survey_workbench.SurveyWorkbench(self.root, app=self)
+        self.log_output("🔭 Survey Workbench opened")
+        return self.workbench
 
     def setup_topcat_tab(self):
         tab = self.topcat_tab
@@ -7085,6 +6981,8 @@ Data Types:
                 return None
             return fn(*args, **kwargs)           # called from inside the running action
         self._busy_label, self._busy_started = label, time.time()
+        ct_dbnn.STOP_TRAINING.clear()              # a new action starts: an earlier Stop no longer applies
+        ct_dbnn.EPOCH_CALLBACK = lambda e: self._pump()
         try:
             self.root.config(cursor="watch")
         except tk.TclError:
@@ -7468,6 +7366,9 @@ def run_command_line():
         elif arg == "--samples-per-round":
             adaptive_options['max_samples_per_round'] = int(need_value(i))
             i += 2
+        elif arg == "--initial-per-class":
+            adaptive_options['initial_samples_per_class'] = int(need_value(i))
+            i += 2
         elif arg in ("--visualize-phases", "--visualize-orthogonality"):
             visualize_phases = True
             i += 1
@@ -7808,13 +7709,15 @@ saved as <features>_pipeline.pkl and applied unchanged to the new ones):
   (mosaics of any predictions table: python prediction_mosaic.py table.csv --images DIR)
 
 Candidate selection in new survey data (learn from classified images, calibrate purity, select, vet, refine):
-  the 🎯 Candidates tab of the window, or: python candidate_selection.py train|select|update --help
-  --samples-per-round N      Maximum samples added per class per round
+  the 🔭 Survey Workbench of the window (query archives, cutouts, candidates), or:
+  python survey_workbench.py | python survey_query.py --help | python candidate_selection.py --help
+  --samples-per-round N      Maximum samples added per class per round (default 25)
+  --initial-per-class N      Objects per class in the first training set (default 5)
   --help, -h                 Show this help message
 
 Orthogonality (each round trains fresh on its selected samples):
-  --backend B                numba (default): compiled CPU code; torch: PyTorch, on the GPU when
-                             present (needs ct_dbnn_torch.py and torch); auto: torch if a GPU is found
+  --backend B                auto (default): torch on a GPU, else numba; numba: compiled CPU code;
+                             torch: PyTorch, on the GPU when present (needs ct_dbnn_torch.py and torch)
   --torch-device D           cuda, cuda:1, mps, cpu or auto (default)
   --torch-dtype T            float64 (default, matches numba to round-off) or float32 (faster)
   --label-map JSON           Reuse a saved label map so class labels keep their codes

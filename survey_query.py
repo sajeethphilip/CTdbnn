@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""
+survey_query.py — one way to get tables and images from astronomical surveys, for CT-DBNN
+==========================================================================================
+
+Tables (catalogues) and images (cutouts) from the main survey archives, through astropy, astroquery and
+pyvo where they help, and plain HTTP where an archive offers a simple web interface:
+
+  tables  SDSS (SkyServer SQL), Gaia (ESA TAP), SIMBAD (TAP), VizieR (any catalogue, by cone or TAP),
+          IRSA (AllWISE, 2MASS, ... TAP), NOIRLab Astro Data Lab (Legacy Surveys, ... TAP), NED,
+          MAST catalogues (Pan-STARRS, TIC, GALEX, ...), and any other TAP service by its URL.
+          Queries by cone (an object name or RA/Dec and a radius) or by the archive's own query language
+          (ADQL for TAP services, SQL for SkyServer); each service fills in a template to start from.
+          Cross-match of a table with any VizieR catalogue (CDS X-Match).
+  images  cutouts around every row of a table: SDSS colour JPEG, Legacy Surveys (JPEG or FITS),
+          Pan-STARRS colour, any HiPS survey through hips2fits (DSS2, 2MASS, AllWISE, ...), SkyView.
+          With a label column the cutouts go into one sub-folder per class: the layout that
+          adaptive_ctdbnn.py's Image Folder and the candidate selection read. A catalogue of the cutouts
+          (cutouts.csv: file, ra, dec, label, the table's other columns) is written beside them.
+
+Everything returns pandas DataFrames, so a result can be saved (CSV, VOTable, FITS), loaded as data in
+adaptive_ctdbnn.py, sent to TOPCAT (ctdbnn_topcat.py) or used for candidate selection.
+
+Command line:
+  python survey_query.py services
+  python survey_query.py table   --service gaia  --name "M 31" --radius 5 --limit 2000 --out gaia.csv
+  python survey_query.py table   --service sdss  --query "SELECT TOP 100 ra, dec, class FROM SpecObj" --out s.csv
+  python survey_query.py xmatch  --table s.csv --catalogue vizier:I/355/gaiadr3 --radius 2 --out sx.csv
+  python survey_query.py cutouts --table s.csv --service legacy --label-col class --size 64 --out-dir cut/
+
+The archives must be reachable from the machine (they are public; a firewall or proxy can block them).
+"""
+
+import os
+import sys
+import io
+import time
+import threading
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import numpy as np
+import pandas as pd
+
+__version__ = "2026.12.31.4"
+
+USER_AGENT = f"CT-DBNN survey_query/{__version__} (+https://github.com/sajeethphilip)"
+
+
+def _log(msg, log):
+    if log is not None:
+        log(msg)
+
+
+def need(*modules, log=print):
+    """Import the given modules, installing the missing ones on the fly (dbnn_env), as the rest of CT-DBNN."""
+    import importlib, importlib.util
+    missing = sorted({m.split(".")[0] for m in modules if importlib.util.find_spec(m.split(".")[0]) is None})
+    if missing:
+        try:
+            import dbnn_env
+            _log(f"🔧 Installing {', '.join(missing)} ...", log)
+            dbnn_env.install_here(missing, images=False, log=lambda m: _log(m, log))
+            importlib.invalidate_caches()
+        except Exception as e:
+            raise ImportError(f"{', '.join(missing)} missing and could not be installed ({e}); "
+                              f"pip install {' '.join(missing)}")
+    return [importlib.import_module(m) for m in modules]
+
+
+def _session():
+    import requests
+    s = requests.Session()
+    s.headers["User-Agent"] = USER_AGENT
+    return s
+
+
+def _get(url, params=None, timeout=120, retries=2, stream=False, session=None):
+    """HTTP GET with a few retries on network errors and 5xx answers. Raises on failure."""
+    import requests
+    s = session or _session()
+    last = None
+    for attempt in range(retries + 1):
+        try:
+            r = s.get(url, params=params, timeout=timeout, stream=stream)
+            if r.status_code >= 500 and attempt < retries:
+                last = RuntimeError(f"HTTP {r.status_code} from {url}")
+                time.sleep(2 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            return r
+        except requests.RequestException as e:
+            last = e
+            if attempt < retries:
+                time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"{urllib.parse.urlsplit(url).netloc}: {last}")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# positions
+# ---------------------------------------------------------------------------------------------------------
+
+def resolve(name, log=print):
+    """Object name -> (ra, dec) in degrees (CDS Sesame, through astropy)."""
+    coordinates, = need("astropy.coordinates", log=log)
+    c = coordinates.SkyCoord.from_name(name)
+    _log(f"📍 {name}: RA {c.ra.deg:.6f}, Dec {c.dec.deg:.6f}", log)
+    return float(c.ra.deg), float(c.dec.deg)
+
+
+def parse_position(text, log=print):
+    """'M 31', '10.68 41.27', '00:42:44.3 +41:16:09' or '10.68,41.27' -> (ra, dec) in degrees."""
+    t = str(text).strip()
+    parts = t.replace(",", " ").split()
+    try:
+        if len(parts) == 2:
+            return float(parts[0]), float(parts[1])
+    except ValueError:
+        pass
+    if len(parts) in (2, 6) and any(ch in t for ch in ":hms"):
+        coordinates, units = need("astropy.coordinates", "astropy.units", log=log)
+        c = coordinates.SkyCoord(t, unit=(units.hourangle, units.deg))
+        return float(c.ra.deg), float(c.dec.deg)
+    return resolve(t, log)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# table services
+# ---------------------------------------------------------------------------------------------------------
+
+class TableService:
+    """A catalogue service: how to run a query in its own language, and a cone-search template."""
+
+    def __init__(self, key, label, kind, url=None, language="ADQL", cone=None, note="", catalog_hint=None,
+                 mirrors=()):
+        self.key, self.label, self.kind, self.url = key, label, kind, url
+        self.mirrors = list(mirrors)             # tried in turn when the main address fails
+        self.language, self.cone_template, self.note, self.catalog_hint = language, cone, note, catalog_hint
+
+    def cone(self, ra, dec, radius_arcmin, limit=1000, catalog=None):
+        """The query text for a cone search (to show in the editor and to run)."""
+        if self.cone_template is None:
+            return ""
+        return self.cone_template.format(ra=ra, dec=dec, r_deg=radius_arcmin / 60.0, r_arcmin=radius_arcmin,
+                                         limit=int(limit), catalog=catalog or self.catalog_hint or "")
+
+
+def _tap_cone(table, racol="ra", deccol="dec"):
+    """A TAP cone search on a table (template: {ra}, {dec}, {r_deg}, {limit} are filled in later)."""
+    return ("SELECT TOP {limit} *, DISTANCE(POINT('ICRS', %s, %s), POINT('ICRS', {ra}, {dec})) AS dist_deg\n"
+            "FROM %s\nWHERE 1 = CONTAINS(POINT('ICRS', %s, %s), CIRCLE('ICRS', {ra}, {dec}, {r_deg}))\n"
+            "ORDER BY dist_deg") % (racol, deccol, table, racol, deccol)
+
+
+SERVICES = {s.key: s for s in [
+    TableService("sdss", "SDSS DR18 (SkyServer SQL)", "skyserver",
+                 "https://skyserver.sdss.org/dr18/SkyServerWS/SearchTools/SqlSearch", "SQL",
+                 "SELECT TOP {limit} p.objID, p.ra, p.dec, p.type, p.u, p.g, p.r, p.i, p.z,\n"
+                 "       p.petroR50_r, p.petroR90_r, s.class, s.subClass, s.z AS redshift, n.distance AS dist_arcmin\n"
+                 "FROM dbo.fGetNearbyObjEq({ra}, {dec}, {r_arcmin}) AS n\n"
+                 "JOIN PhotoObj AS p ON p.objID = n.objID\n"
+                 "LEFT JOIN SpecObj AS s ON s.bestObjID = p.objID\nORDER BY n.distance",
+                 "SDSS photometry and spectroscopy (SQL Server dialect: TOP, functions dbo.fGet...)."),
+    TableService("gaia", "Gaia DR3 (ESA TAP)", "tap", "https://gea.esac.esa.int/tap-server/tap", "ADQL",
+                 "SELECT TOP {limit} source_id, ra, dec, parallax, parallax_error, pmra, pmdec, ruwe,\n"
+                 "       phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag, bp_rp, radial_velocity,\n"
+                 "       classprob_dsc_combmod_quasar, classprob_dsc_combmod_galaxy, classprob_dsc_combmod_star,\n"
+                 "       DISTANCE(POINT('ICRS', ra, dec), POINT('ICRS', {ra}, {dec})) AS dist_deg\n"
+                 "FROM gaiadr3.gaia_source\n"
+                 "WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {r_deg}))\nORDER BY dist_deg",
+                 "Astrometry, photometry, astrophysical parameters (gaiadr3.gaia_source and more)."),
+    TableService("simbad", "SIMBAD (CDS TAP)", "tap", "https://simbad.cds.unistra.fr/simbad/sim-tap", "ADQL",
+                 "SELECT TOP {limit} main_id, ra, dec, otype, sp_type, rvz_redshift, galdim_majaxis,\n"
+                 "       DISTANCE(POINT('ICRS', ra, dec), POINT('ICRS', {ra}, {dec})) AS dist_deg\n"
+                 "FROM basic\nWHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {r_deg}))\n"
+                 "ORDER BY dist_deg", "Identifications and object types (otype) of known objects.",
+                 mirrors=["https://simbad.idia.ac.za/simbad/sim-tap", "https://simbad.cfa.harvard.edu/simbad/sim-tap"]),
+    TableService("vizier", "VizieR (any catalogue)", "vizier", "https://tapvizier.cds.unistra.fr/TAPVizieR/tap",
+                 "ADQL", None, "Give the catalogue (e.g. I/355/gaiadr3, II/246/out, J/ApJS/...) for a cone; "
+                 "the query box takes ADQL on TAPVizieR (table names in double quotes).",
+                 catalog_hint="II/246/out"),
+    TableService("irsa", "IRSA (AllWISE, 2MASS, ... TAP)", "tap", "https://irsa.ipac.caltech.edu/TAP", "ADQL",
+                 _tap_cone("allwise_p3as_psd"), "Infrared catalogues; tables: allwise_p3as_psd, fp_psc (2MASS), ..."),
+    TableService("datalab", "NOIRLab Astro Data Lab (Legacy Surveys, ... TAP)", "tap",
+                 "https://datalab.noirlab.edu/tap", "ADQL", _tap_cone("ls_dr10.tractor"),
+                 "Legacy Surveys DR10 Tractor catalogue, DES, SMASH, ..."),
+    TableService("ned", "NED (cone)", "ned", None, "", "", "Extragalactic objects and redshifts (cone only)."),
+    TableService("mast", "MAST catalogues (Pan-STARRS, TIC, GALEX, ...; cone)", "mast", None, "", "",
+                 "Give the catalogue name: Panstarrs, TIC, Ctl, Gaia, Galex, Hsc, ...", catalog_hint="Panstarrs"),
+    TableService("tap", "Any TAP service (URL)", "tap", None, "ADQL",
+                 _tap_cone("your_schema.your_table"), "Give the service URL and write the ADQL."),
+]}
+
+
+def _skyserver_sql(url, sql, limit, log):
+    """SkyServer's SqlSearch (CSV). Its answer starts with a '#Table1' line."""
+    r = _get(url, params={"cmd": sql, "format": "csv"}, timeout=300)
+    text = r.text
+    if text.lstrip().lower().startswith(("<!doctype", "<html")) or "error" in text[:200].lower():
+        raise RuntimeError("SkyServer: " + " ".join(text.split())[:400])
+    lines = text.splitlines()
+    if lines and lines[0].startswith("#Table"):
+        lines = lines[1:]
+    df = pd.read_csv(io.StringIO("\n".join(lines)))
+    num = df.select_dtypes("number").columns
+    flagged = int(df[num].isin([-9999, -999]).sum().sum())
+    if flagged:                                 # SDSS marks missing values with -9999 (or -999)
+        df[num] = df[num].mask(df[num].isin([-9999, -999]))
+        _log(f"   {flagged:,} values of -9999 / -999 (SDSS: missing) set to NaN", log)
+    return df
+
+
+def _tap(url, adql, limit, log, upload=None):
+    pyvo, = need("pyvo", log=log)
+    svc = pyvo.dal.TAPService(url)
+    kw = {"maxrec": int(limit)} if limit else {}
+    if upload is not None:
+        kw["uploads"] = upload
+    try:
+        res = svc.run_sync(adql, **kw)
+    except Exception as e:
+        if "time" in str(e).lower() or "limit" in str(e).lower():       # long queries: the async route
+            _log("   synchronous query refused; running it asynchronously", log)
+            res = svc.run_async(adql, **kw)
+        else:
+            raise
+    t = res.to_table()
+    return _to_frame(t)
+
+
+def _to_frame(t):
+    """astropy Table -> DataFrame (masked values as NaN, bytes as text, multidimensional columns dropped)."""
+    keep = [c for c in t.colnames if len(t[c].shape) <= 1]
+    t = t[keep]
+    df = t.to_pandas()
+    for c in df.columns:
+        if df[c].dtype == object:
+            df[c] = df[c].map(lambda v: v.decode() if isinstance(v, bytes) else v)
+    return df
+
+
+def query_table(service="gaia", *, position=None, ra=None, dec=None, radius_arcmin=2.0, query=None,
+                limit=1000, catalog=None, tap_url=None, log=print):
+    """Run a query and return a DataFrame. Either a cone (position: a name or 'ra dec'; or ra/dec in degrees,
+    radius in arcmin) or a query in the service's own language (query=...; templates: SERVICES[s].cone(...))."""
+    s = SERVICES[service] if isinstance(service, str) else service
+    if query is None or not str(query).strip():
+        if ra is None or dec is None:
+            if position is None:
+                raise ValueError("give a position (name or RA Dec) or a query")
+            ra, dec = parse_position(position, log)
+    t0 = time.time()
+    _log(f"🔭 {s.label}: " + (f"cone RA {ra:.5f} Dec {dec:.5f}, {radius_arcmin:g}′" if not query else
+                               "query " + " ".join(str(query).split())[:160]), log)
+    if s.kind == "skyserver":
+        df = _skyserver_sql(s.url, query or s.cone(ra, dec, radius_arcmin, limit), limit, log)
+    elif s.kind == "tap":
+        urls = [tap_url] if tap_url else [s.url] + s.mirrors
+        if not urls[0]:
+            raise ValueError("give the TAP service URL")
+        for k, url in enumerate(urls):
+            try:
+                df = _tap(url, query or s.cone(ra, dec, radius_arcmin, limit), limit, log)
+                break
+            except Exception as e:
+                if k == len(urls) - 1 or "ADQL" in str(e) or "syntax" in str(e).lower():
+                    raise
+                _log(f"   {urllib.parse.urlsplit(url).netloc} failed ({str(e)[:120]}); trying the mirror "
+                     f"{urllib.parse.urlsplit(urls[k + 1]).netloc}", log)
+    elif s.kind == "vizier":
+        if query:
+            df = _tap(s.url, query, limit, log)
+        else:
+            vz, coord, units = need("astroquery.vizier", "astropy.coordinates", "astropy.units", log=log)
+            res = None
+            for k, server in enumerate(["vizier.cds.unistra.fr", "vizier.cfa.harvard.edu", "vizier.iucaa.in"]):
+                try:
+                    V = vz.Vizier(columns=["**", "+_r"], row_limit=int(limit) if limit else -1, vizier_server=server)
+                    res = V.query_region(coord.SkyCoord(ra, dec, unit="deg"), radius=radius_arcmin * units.arcmin,
+                                         catalog=catalog or s.catalog_hint)
+                    break
+                except Exception as e:
+                    if k == 2:
+                        raise
+                    _log(f"   {server} failed ({str(e)[:100]}); trying a mirror", log)
+            if len(res) == 0:
+                df = pd.DataFrame()
+            else:
+                if len(res) > 1:
+                    _log(f"   {len(res)} tables in that catalogue; using the first ({res.keys()[0]})", log)
+                df = _to_frame(res[0])
+    elif s.kind == "ned":
+        ned, coord, units = need("astroquery.ipac.ned", "astropy.coordinates", "astropy.units", log=log)
+        df = _to_frame(ned.Ned.query_region(coord.SkyCoord(ra, dec, unit="deg"), radius=radius_arcmin * units.arcmin))
+        if limit:
+            df = df.head(int(limit))
+    elif s.kind == "mast":
+        mast, coord, units = need("astroquery.mast", "astropy.coordinates", "astropy.units", log=log)
+        df = _to_frame(mast.Catalogs.query_region(coord.SkyCoord(ra, dec, unit="deg"),
+                                                  radius=radius_arcmin * units.arcmin,
+                                                  catalog=catalog or s.catalog_hint))
+        if limit:
+            df = df.head(int(limit))
+    else:
+        raise ValueError(f"unknown service kind {s.kind}")
+    _log(f"   {len(df):,} rows, {len(df.columns)} columns in {time.time() - t0:.1f} s", log)
+    return df
+
+
+def crossmatch(df, catalogue="vizier:I/355/gaiadr3", radius_arcsec=2.0, ra_col=None, dec_col=None, log=print):
+    """Cross-match a table (RA/Dec columns) with a VizieR catalogue or SIMBAD through CDS X-Match; the
+    result has the table's columns, the matched catalogue's columns and angDist (arcsec), nearest only."""
+    xm, units, table = need("astroquery.xmatch", "astropy.units", "astropy.table", log=log)
+    ra_col = ra_col or find_column(df, ("ra", "raj2000", "ra_icrs", "_raj2000", "radeg"))
+    dec_col = dec_col or find_column(df, ("dec", "dej2000", "de_icrs", "_dej2000", "dedeg"))
+    if ra_col is None or dec_col is None:
+        raise ValueError("no RA/Dec columns found: give ra_col and dec_col")
+    t = table.Table.from_pandas(df.reset_index(drop=True).assign(_row=np.arange(len(df))))
+    _log(f"🔗 X-Match {len(df):,} rows with {catalogue} within {radius_arcsec}″", log)
+    res = _to_frame(xm.XMatch.query(cat1=t, cat2=catalogue, max_distance=radius_arcsec * units.arcsec,
+                                    colRA1=ra_col, colDec1=dec_col))
+    res = res.sort_values("angDist").drop_duplicates("_row").sort_values("_row")
+    _log(f"   {len(res):,} of {len(df):,} rows matched", log)
+    return res.drop(columns="_row").reset_index(drop=True)
+
+
+def find_column(df, names):
+    low = {c.lower(): c for c in df.columns}
+    for n in names:
+        if n.lower() in low:
+            return low[n.lower()]
+    return None
+
+
+def save_table(df, path, log=print):
+    """CSV/TSV, VOTable (.vot/.xml), FITS (.fits), parquet, by the extension."""
+    ext = os.path.splitext(path)[1].lower()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    if ext in (".csv", ""):
+        df.to_csv(path, index=False)
+    elif ext in (".tsv", ".txt"):
+        df.to_csv(path, index=False, sep="\t")
+    elif ext == ".parquet":
+        df.to_parquet(path, index=False)
+    else:
+        table, = need("astropy.table", log=log)
+        t = table.Table.from_pandas(df)
+        t.write(path, format={".vot": "votable", ".xml": "votable", ".fits": "fits", ".fit": "fits"}.get(ext, "ascii.ecsv"),
+                overwrite=True)
+    _log(f"💾 {len(df):,} rows -> {path}", log)
+    return path
+
+
+# ---------------------------------------------------------------------------------------------------------
+# image services
+# ---------------------------------------------------------------------------------------------------------
+
+HIPS_SURVEYS = ["CDS/P/DSS2/color", "CDS/P/SDSS9/color", "CDS/P/PanSTARRS/DR1/color-z-zg-g", "CDS/P/2MASS/color",
+                "CDS/P/allWISE/color", "CDS/P/DES-DR2/ColorIRG", "CDS/P/GALEXGR6_7/color", "CDS/P/Fermi/color"]
+
+
+class ImageService:
+    def __init__(self, key, label, formats, default_scale, note=""):
+        self.key, self.label, self.formats, self.default_scale, self.note = key, label, formats, default_scale, note
+
+
+IMAGE_SERVICES = {s.key: s for s in [
+    ImageService("sdss", "SDSS colour (JPEG)", ["jpg"], 0.396, "SDSS footprint only; scale in arcsec/pixel"),
+    ImageService("legacy", "Legacy Surveys DR10 (JPEG or FITS)", ["jpg", "fits"], 0.262,
+                 "layer ls-dr10 (or ls-dr9, sdss, unwise-neo7, ...); FITS: g, r, z planes"),
+    ImageService("panstarrs", "Pan-STARRS DR2 colour (JPEG)", ["jpg"], 0.25, "dec > -30°; gri colour"),
+    ImageService("hips", "Any HiPS survey (CDS hips2fits)", ["jpg", "png", "fits"], 1.0,
+                 "DSS2, SDSS9, 2MASS, AllWISE, DES, GALEX, ... (the HiPS ID)"),
+    ImageService("skyview", "SkyView (NASA; FITS)", ["fits"], 1.0, "survey names as SkyView lists them: DSS, 2MASS-J, WISE 3.4, ..."),
+]}
+
+
+def cutout_url(service, ra, dec, size=64, scale=None, fmt="jpg", layer="ls-dr10", hips="CDS/P/DSS2/color",
+               bands="grz"):
+    """The URL of one cutout (None for services that need a client: Pan-STARRS's two steps, SkyView)."""
+    s = IMAGE_SERVICES[service]
+    scale = float(scale or s.default_scale)
+    if service == "sdss":
+        return ("https://skyserver.sdss.org/dr18/SkyServerWS/ImgCutout/getjpeg?" +
+                urllib.parse.urlencode({"ra": ra, "dec": dec, "scale": scale, "width": size, "height": size}))
+    if service == "legacy":
+        q = {"ra": ra, "dec": dec, "layer": layer, "pixscale": scale, "size": size}
+        if fmt == "fits":
+            q["bands"] = bands
+        return f"https://www.legacysurvey.org/viewer/cutout.{'fits' if fmt == 'fits' else 'jpg'}?" + urllib.parse.urlencode(q)
+    if service == "hips":
+        return ("https://alasky.cds.unistra.fr/hips-image-services/hips2fits?" +
+                urllib.parse.urlencode({"hips": hips, "ra": ra, "dec": dec, "width": size, "height": size,
+                                        "fov": size * scale / 3600.0, "projection": "TAN",
+                                        "format": {"jpg": "jpg", "png": "png", "fits": "fits"}[fmt]}))
+    return None
+
+
+def _panstarrs_jpeg(ra, dec, size, scale, session):
+    """Pan-STARRS: list the g, r, i stack images, then ask fitscut for a colour JPEG (0.25″/pixel natively)."""
+    r = _get("https://ps1images.stsci.edu/cgi-bin/ps1filenames.py", {"ra": ra, "dec": dec, "filters": "gri"},
+             timeout=60, session=session)
+    tab = pd.read_csv(io.StringIO(r.text), sep=r"\s+")
+    if tab.empty:
+        raise RuntimeError("outside the Pan-STARRS footprint")
+    files = {f: n for f, n in zip(tab["filter"], tab["filename"])}
+    native = int(round(size * float(scale) / 0.25))
+    q = {"ra": ra, "dec": dec, "size": native, "output_size": size, "format": "jpg",
+         "red": files["i"], "green": files["r"], "blue": files["g"]}
+    return _get("https://ps1images.stsci.edu/cgi-bin/fitscut.cgi", q, timeout=120, session=session).content
+
+
+def _skyview_fits(ra, dec, size, scale, survey, log):
+    sv, coord, units = need("astroquery.skyview", "astropy.coordinates", "astropy.units", log=None)
+    hdus = sv.SkyView.get_images(position=coord.SkyCoord(ra, dec, unit="deg"), survey=[survey], pixels=size,
+                                 width=size * float(scale) * units.arcsec, height=size * float(scale) * units.arcsec)
+    buf = io.BytesIO()
+    hdus[0].writeto(buf)
+    return buf.getvalue()
+
+
+def _safe(name):
+    keep = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(name)).strip("._")
+    return keep or "unlabelled"
+
+
+def download_cutouts(df, out_dir, service="legacy", ra_col=None, dec_col=None, label_col=None, id_col=None,
+                     size=64, scale=None, fmt="jpg", layer="ls-dr10", hips="CDS/P/DSS2/color",
+                     skyview_survey="DSS", workers=4, skip_existing=True, stop=None, log=print):
+    """A cutout around every row of df, saved in out_dir (with label_col: out_dir/<label>/, the class-folder
+    layout of adaptive_ctdbnn.py and candidate selection). Writes out_dir/cutouts.csv: the rows with a file
+    column (relative to out_dir) and a status column; returns that table. stop: a threading.Event."""
+    s = IMAGE_SERVICES[service]
+    if fmt not in s.formats:
+        fmt = s.formats[0]
+    ra_col = ra_col or find_column(df, ("ra", "raj2000", "ra_icrs", "_raj2000", "radeg", "ra_deg"))
+    dec_col = dec_col or find_column(df, ("dec", "dej2000", "de_icrs", "_dej2000", "dedeg", "dec_deg"))
+    if ra_col is None or dec_col is None:
+        raise ValueError(f"no RA/Dec columns found in {list(df.columns)[:15]}: give ra_col and dec_col")
+    os.makedirs(out_dir, exist_ok=True)
+    rows = df.reset_index(drop=True).copy()
+    ext = {"jpg": ".jpg", "png": ".png", "fits": ".fits"}[fmt]
+    files = []
+    for i, r in rows.iterrows():
+        ident = _safe(r[id_col]) if id_col and id_col in rows.columns else f"obj{i:06d}"
+        sub = _safe(r[label_col]) if label_col and label_col in rows.columns and pd.notna(r[label_col]) else ""
+        files.append(os.path.join(sub, ident + ext) if sub else ident + ext)
+    rows["file"], rows["status"] = files, ""
+    session = _session()
+    t0 = time.time()
+    _log(f"🖼 {len(rows):,} cutouts from {s.label}, {size}×{size} px at {float(scale or s.default_scale):g}″/px "
+         f"({fmt}) -> {out_dir}" + (f", one sub-folder per {label_col}" if label_col else ""), log)
+
+    def one(i):
+        if stop is not None and stop.is_set():
+            return i, "stopped"
+        path = os.path.join(out_dir, rows.at[i, "file"])
+        if skip_existing and os.path.exists(path) and os.path.getsize(path) > 0:
+            return i, "ok (existing)"
+        ra, dec = float(rows.at[i, ra_col]), float(rows.at[i, dec_col])
+        if not (np.isfinite(ra) and np.isfinite(dec)):
+            return i, "no position"
+        try:
+            if service == "panstarrs":
+                data = _panstarrs_jpeg(ra, dec, size, scale or s.default_scale, session)
+            elif service == "skyview":
+                data = _skyview_fits(ra, dec, size, scale or s.default_scale, skyview_survey, log)
+            else:
+                data = _get(cutout_url(service, ra, dec, size, scale, fmt, layer, hips), timeout=120,
+                            session=session).content
+            if len(data) < 200 or data[:15].lower().startswith((b"<!doctype", b"<html")):
+                return i, "no image (outside the survey?)"
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+            return i, "ok"
+        except Exception as e:
+            return i, f"failed: {str(e)[:120]}"
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+        futs = [ex.submit(one, i) for i in range(len(rows))]
+        for f in as_completed(futs):
+            i, st = f.result()
+            rows.at[i, "status"] = st
+            done += 1
+            if done % 25 == 0 or done == len(rows):
+                ok = rows["status"].str.startswith("ok").sum()
+                _log(f"   {done:,}/{len(rows):,} ({ok:,} ok) {time.time() - t0:.0f} s", log)
+    ok = rows["status"].str.startswith("ok")
+    rows.to_csv(os.path.join(out_dir, "cutouts.csv"), index=False)
+    bad = rows.loc[~ok, "status"].value_counts()
+    _log(f"✅ {int(ok.sum()):,} of {len(rows):,} cutouts in {out_dir} (catalogue: cutouts.csv)" +
+         ("; " + ", ".join(f"{n} {k}" for k, n in bad.items()) if len(bad) else ""), log)
+    return rows
+
+
+# ---------------------------------------------------------------------------------------------------------
+# command line
+# ---------------------------------------------------------------------------------------------------------
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description="Tables and cutouts from astronomical surveys (CT-DBNN)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("services", help="list the services")
+    t = sub.add_parser("table", help="a cone search or a query")
+    t.add_argument("--service", default="gaia", choices=list(SERVICES))
+    t.add_argument("--name", help="object name or 'ra dec'"); t.add_argument("--radius", type=float, default=2.0, help="arcmin")
+    t.add_argument("--query", help="query text (ADQL, or SQL for sdss); @file reads it from a file")
+    t.add_argument("--catalog", help="VizieR or MAST catalogue"); t.add_argument("--tap-url")
+    t.add_argument("--limit", type=int, default=1000); t.add_argument("--out", default="query.csv")
+    x = sub.add_parser("xmatch", help="cross-match a table with a VizieR catalogue (CDS X-Match)")
+    x.add_argument("--table", required=True); x.add_argument("--catalogue", default="vizier:I/355/gaiadr3")
+    x.add_argument("--radius", type=float, default=2.0, help="arcsec"); x.add_argument("--ra"); x.add_argument("--dec")
+    x.add_argument("--out", default="xmatch.csv")
+    c = sub.add_parser("cutouts", help="a cutout around every row of a table")
+    c.add_argument("--table", required=True); c.add_argument("--service", default="legacy", choices=list(IMAGE_SERVICES))
+    c.add_argument("--ra"); c.add_argument("--dec"); c.add_argument("--label-col"); c.add_argument("--id-col")
+    c.add_argument("--size", type=int, default=64); c.add_argument("--scale", type=float, help="arcsec/pixel")
+    c.add_argument("--format", default="jpg", choices=["jpg", "png", "fits"]); c.add_argument("--layer", default="ls-dr10")
+    c.add_argument("--hips", default="CDS/P/DSS2/color"); c.add_argument("--skyview-survey", default="DSS")
+    c.add_argument("--workers", type=int, default=4); c.add_argument("--out-dir", default="cutouts")
+    a = ap.parse_args(argv)
+    if a.cmd == "services":
+        print("Tables:")
+        for s in SERVICES.values():
+            print(f"  {s.key:8s} {s.label}: {s.note}")
+        print("Images:")
+        for s in IMAGE_SERVICES.values():
+            print(f"  {s.key:8s} {s.label}: {s.note}")
+        return
+    import ctdbnn_topcat as CTOP
+    if a.cmd == "table":
+        q = a.query
+        if q and q.startswith("@"):
+            q = open(q[1:]).read()
+        df = query_table(a.service, position=a.name, radius_arcmin=a.radius, query=q, limit=a.limit,
+                         catalog=a.catalog, tap_url=a.tap_url)
+        save_table(df, a.out)
+    elif a.cmd == "xmatch":
+        save_table(crossmatch(CTOP.read_table(a.table), a.catalogue, a.radius, a.ra, a.dec), a.out)
+    elif a.cmd == "cutouts":
+        download_cutouts(CTOP.read_table(a.table), a.out_dir, a.service, a.ra, a.dec, a.label_col, a.id_col,
+                         a.size, a.scale, a.format, a.layer, a.hips, a.skyview_survey, a.workers)
+
+
+if __name__ == "__main__":
+    main()

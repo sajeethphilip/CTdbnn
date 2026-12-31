@@ -7,7 +7,7 @@ PREDICTION AND TRAINING RUN IN COMPLEX SPACE; CLASS ORTHOGONALITY IS LEARNED (OR
 """
 
 import numpy as np
-__version__ = "2026.12.24.4"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2026.12.31.2"   # checked by CT_DBNN_Colab_Demo.ipynb
 
 # A GUI sets this to a callable (no arguments) that keeps its window alive; long loops call it between steps.
 PROGRESS_HOOK = None
@@ -62,10 +62,12 @@ import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import threading
 from numba import jit, prange
-try:
-    import cupy as cp  # For GPU acceleration if available
-except:
-    print("Please install cupy if you have GPU")
+# Set by a Stop button (adaptive_ctdbnn.py): training ends at the end of the current epoch, keeping its best
+# epoch. Cleared by whoever starts the next run.
+STOP_TRAINING = threading.Event()
+EPOCH_CALLBACK = None      # called after every epoch (a GUI uses it to stay responsive, so Stop is seen)
+
+# GPU work goes through PyTorch (ct_dbnn_torch.py, backend 'torch' or 'auto'); CuPy is not needed.
 
 # UCI Dataset Repository with metadata
 UCI_DATASETS = {
@@ -2093,13 +2095,13 @@ def make_core_model(config=None):
     Both give the same results and the same saved-model format.
     """
     config = dict(config or {})
-    backend = str(config.get('backend', 'numba')).lower()
+    backend = str(config.get('backend', 'auto')).lower()
     if backend in ('torch', 'auto'):
         try:
             import ct_dbnn_torch
             if backend == 'torch' or ct_dbnn_torch.gpu_available():
                 return ct_dbnn_torch.TorchCTDBNN(config)
-            print("ℹ️ backend 'auto': no GPU found, using the Numba backend")
+            pass                                   # backend 'auto' without a GPU: Numba
         except ImportError as e:
             print(f"⚠️ PyTorch backend unavailable ({e}); using the Numba backend")
     config['backend'] = 'numba'
@@ -2114,13 +2116,14 @@ def overlap_table(class_vectors, K):
 
 @jit(nopython=True, parallel=True, nogil=True)
 def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
-                          n_features, K, missing_value, lik_mode, class_norm, logprior):
+                          n_features, K, missing_value, lik_mode, class_norm, logprior, logp_out):
     """
     Class probabilities in the complex orthogonal representation.
     Gtab[i, l, j, k] = Re<u_ilj, u_ilk>.
     lik_mode 1 (class-conditional, original DBNN): L = P(cell | k) = count_k / N_k, and the
     class prior is added once (logprior). lik_mode 0: L = P(k | cell) = count_k / count.
-    Returns probabilities and per-sample |direct| and |cross-talk| totals.
+    Returns probabilities and per-sample |direct| and |cross-talk| totals; the log-probabilities (which do
+    not round to 0 and 1 as the probabilities do) are written into logp_out (n_samples x K).
     """
     n_samples = features_norm.shape[0]
     probabilities = np.zeros((n_samples, K))
@@ -2176,6 +2179,7 @@ def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
             tot += v
         for j in range(K):
             probabilities[s, j] /= tot
+            logp_out[s, j] = scores[j] - mx - math.log(tot)
         direct[s] = d_acc
         cross[s] = c_acc
     return probabilities, direct, cross
@@ -2183,7 +2187,7 @@ def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
 
 @jit(nopython=True, parallel=True, nogil=True)
 def _complex_scores_loo_numba(global_anti_net, mag, Gtab, features_norm, bins, true_k,
-                              n_features, K, missing_value, lik_mode, class_norm, class_counts, floor):
+                              n_features, K, missing_value, lik_mode, class_norm, class_counts, floor, logp_out):
     """
     As _complex_scores_numba, for samples whose own counts are in global_anti_net: each sample's own
     contribution (1 in its class channel and in the cell total, for every ordered pair of its observed
@@ -2253,6 +2257,7 @@ def _complex_scores_loo_numba(global_anti_net, mag, Gtab, features_norm, bins, t
             tot += v
         for j in range(K):
             probabilities[s, j] /= tot
+            logp_out[s, j] = scores[j] - mx - math.log(tot)
     return probabilities
 
 
@@ -2786,10 +2791,9 @@ class ParallelCTDBNN:
     def _check_gpu_availability(self):
         """Check if GPU is available for acceleration"""
         try:
-            import cupy as cp
-            cp.zeros(1)  # Test GPU allocation
-            return True
-        except:
+            import torch
+            return bool(torch.cuda.is_available())
+        except Exception:
             return False
 
     def set_freeze_state(self, freeze_likelihoods=None, freeze_weights=None):
@@ -2873,7 +2877,7 @@ class ParallelCTDBNN:
                 print(f"   Existing: {existing_dims}, Expected: {expected_dims}")
                 self.global_anti_net = np.zeros(expected_dims, dtype=np.float64, order='C')
             else:
-                print("✅ Using existing likelihood structure for incremental update")
+                print("✅ Reusing the likelihood structure")
 
     def _fit_encoder_consistent(self):
         """Fit class encoder - CONSISTENT with preprocessor encoding"""
@@ -3126,6 +3130,11 @@ class ParallelCTDBNN:
 
         # Initialize or use existing likelihood structure
         self._initialize_likelihood_structure(n_features, resol)
+        if not should_be_incremental:
+            # a fresh count replaces the old one. Adding to it (as before) doubled every count when the
+            # likelihoods were computed twice, e.g. 'Initialize Model' and then adaptive learning, and the
+            # leave-one-out scoring then removed only one of an object's two counts: its own label still voted.
+            self.global_anti_net[...] = 0.0
 
         if should_be_incremental:
             print(f"🔄 Performing INCREMENTAL update with {n_samples} new samples")
@@ -3323,10 +3332,11 @@ class ParallelCTDBNN:
         if bins is None:
             bins = self._find_closest_bins_batch(features_norm)
         Gtab = np.ascontiguousarray(overlap_table(self.class_vectors, self.outnodes).real)
+        self._last_logp = np.empty((len(features_norm), self.outnodes))
         probs, direct, cross = _complex_scores_numba(
             self.global_anti_net, self.anti_wts, Gtab, features_norm, bins,
             self.innodes, self.outnodes, float(self.config['missing_value_placeholder']),
-            *self._likelihood_terms())
+            *self._likelihood_terms(), self._last_logp)
         denom = direct.sum() + cross.sum()
         return probs, (cross.sum() / denom if denom > 0 else 0.0)
 
@@ -3627,9 +3637,11 @@ class ParallelCTDBNN:
         Gtab = np.ascontiguousarray(overlap_table(self.class_vectors, self.outnodes).real)
         counts = np.maximum(self.class_counts(), 1e-12).astype(np.float64)
         floor = float(self.config.get('smoothing_factor', 1e-8)) or 1e-12
+        self._last_logp = np.empty((len(features_norm), self.outnodes))
         return _complex_scores_loo_numba(self.global_anti_net, self.anti_wts, Gtab, features_norm, bins,
                                          np.asarray(true_k, dtype=np.int64), self.innodes, self.outnodes,
-                                         float(self.config['missing_value_placeholder']), mode, norm, counts, floor)
+                                         float(self.config['missing_value_placeholder']), mode, norm, counts, floor,
+                                         self._last_logp)
 
     def _train_eval(self, features_norm, bins, true_k):
         """(probabilities, interference) of the training samples. With config 'train_scoring' =
@@ -3766,6 +3778,15 @@ class ParallelCTDBNN:
                       f"orthogonality={snap['orthogonality']:.4f}  (boosted {n_boost})")
             if stale >= patience:
                 print(f"   ⏹ No progress for {patience} epochs")
+                break
+            if EPOCH_CALLBACK is not None:
+                try:
+                    EPOCH_CALLBACK(epoch)
+                except Exception:
+                    pass
+            if STOP_TRAINING.is_set():
+                print(f"   ⏹ Stopped by the user at the end of epoch {epoch} (keeping its best epoch, {best['epoch']})")
+                self.stopped_by_user = True
                 break
 
         self.anti_wts, self.class_vectors = best['mag'], best['vec']
@@ -3979,12 +4000,34 @@ class ParallelCTDBNN:
         Gtab = np.ascontiguousarray(overlap_table(self.class_vectors, self.outnodes).real)
         counts = np.maximum(self.class_counts(), 1e-12).astype(np.float64)
         floor = float(self.config.get('smoothing_factor', 1e-8)) or 1e-12
-        out = []
+        out, logs = [], []
         for a in range(0, len(fn), 50000):
+            lp = np.empty((len(fn[a:a + 50000]), self.outnodes))
             out.append(_complex_scores_loo_numba(
                 self.global_anti_net, self.anti_wts, Gtab, fn[a:a + 50000], bins[a:a + 50000], true_k[a:a + 50000],
-                self.innodes, self.outnodes, float(self.config['missing_value_placeholder']), mode, norm, counts, floor))
+                self.innodes, self.outnodes, float(self.config['missing_value_placeholder']), mode, norm, counts, floor,
+                lp))
+            logs.append(lp)
+        self._last_logp = np.vstack(logs) if logs else np.zeros((0, self.outnodes))
         return np.vstack(out) if out else np.zeros((0, self.outnodes))
+
+    def predict_log_proba(self, features):
+        """Log class probabilities. Unlike predict_proba they do not round to exactly 0 and 1, so they still
+        rank objects whose probability is 1.0 to machine precision (the product over n^2 pair terms makes
+        such posteriors common). Complex path only."""
+        self._enforce_prediction_freeze()
+        fn = self._normalize_features(self.preprocessor.transform_features(features))
+        self._ensure_class_vectors()
+        out = []
+        for a in range(0, len(fn), 50000):
+            self._complex_eval(fn[a:a + 50000])
+            out.append(self._last_logp)
+        return np.vstack(out) if out else np.zeros((0, self.outnodes))
+
+    def predict_log_proba_counted(self, features, targets):
+        """Log probabilities of samples in the likelihood counts, leave-one-out (see predict_proba_counted)."""
+        self.predict_proba_counted(features, targets)
+        return self._last_logp.copy()
 
     def predict_counted(self, features, targets):
         """Class labels from predict_proba_counted (leave-one-out for samples in the counts)."""

@@ -22,7 +22,7 @@ import zipfile
 import numpy as np
 import pandas as pd
 
-__version__ = "2026.12.26.1"
+__version__ = "2026.12.31.3"
 
 # ----------------------------------------------------------------------------------------- memory
 # Peak memory of the adaptive wrapper, measured on Wine, breast cancer and digits: 6-10 times one float64
@@ -135,33 +135,55 @@ class TutorialResult:
     pass
 
 
-def run_tutorial(name, df, target, features=None, *, budget_gb=2.5, bins=None, preferred_bins=128,
-                 min_bins=None, rounds=20, per_round=5, initial_per_class=5, patience=8, phase_mode="imposed",
-                 map_features=None, grid_n=60, view_max=2500, holdout=0.0, seed=42,
-                 out_dir="tutorial_outputs", backend="numba", log=print):
-    """Adaptive CT-DBNN on df[features] -> df[target], recording every round. Returns a TutorialResult with
-    the model (.am), the replay (.am.replay), the display rows, the map coordinates and the output folder."""
+def module_defaults():
+    """The settings adaptive_ctdbnn.py uses (window and command line): one source for the notebook too."""
+    A = _import_ctdbnn()
+    return dict(A.ADAPTIVE_DEFAULTS), dict(A.CORE_DEFAULTS)
+
+
+def run_tutorial(name, df, target, features=None, *, budget_gb=2.5, bins=None, preferred_bins=None,
+                 min_bins=None, rounds=None, per_round=None, initial_per_class=None, patience=None,
+                 max_epochs=None, phase_mode="imposed", map_features=None, grid_n=60, view_max=2500, holdout=0.0,
+                 seed=42, out_dir="tutorial_outputs", backend="auto", image_folder=None, features_csv=None,
+                 save_model=True, log=print):
+    """Adaptive CT-DBNN on df[features] -> df[target], recording every round, with the same settings and the
+    same steps as adaptive_ctdbnn.py (window or command line): settings left None take the module's defaults
+    (T.module_defaults()), and the bins are the module's 128, raised for images to ceil(sqrt(pixels per image)).
+    Only the memory budget can lower them, and the log then says that the module would use more.
+    image_folder / features_csv (images): the folder and the feature table made by dbnn_models.
+    extract_image_features, as in the module, so that the run makes the PDF mosaics and the saved model predicts
+    new images with the saved extractor. Returns a TutorialResult with the model (.am), the replay
+    (.am.replay), the display rows, the map coordinates, the output folder and the equivalent command (.command)."""
+    AD, CD = module_defaults()
+    rounds = AD["max_adaptive_rounds"] if rounds is None else rounds
+    per_round = AD["max_samples_per_round"] if per_round is None else per_round
+    initial_per_class = AD["initial_samples_per_class"] if initial_per_class is None else initial_per_class
+    patience = AD["patience"] if patience is None else patience
+    max_epochs = CD["max_epochs"] if max_epochs is None else max_epochs
+    preferred_bins = CD["resol"] if preferred_bins is None else preferred_bins
     features = list(features or [c for c in df.columns if c != target])
     df = df[features + [target]].copy()
     df = df[df[features].notna().any(axis=1) & df[target].notna()].reset_index(drop=True)
     n, K = len(features), df[target].nunique()
     min_count = int(df[target].value_counts().median() * (1 - holdout))   # all objects are counted (holdout 0)
+    module_bins = None
     if bins is None:
-        bins, why = pick_bins(n, K, budget_gb, preferred_bins, min_count)
-        if min_bins and bins < min_bins:
-            # image data: at least ceil(sqrt(N)) bins (image_features.min_image_bins), within the memory budget
-            if estimate_gb(n, K, min_bins) <= budget_gb:
-                bins, why = int(min_bins), f"the image floor ceil(sqrt(N)) = {int(min_bins)}"
-            else:
-                fit = [b for b in range(int(min_bins), bins, -1) if estimate_gb(n, K, b) <= budget_gb]
-                b2 = fit[0] if fit else bins
-                log(f"{name}: the image floor of {int(min_bins)} bins needs about {estimate_gb(n, K, min_bins):.1f} GB, "
-                    f"over the {budget_gb} GB budget (MEMORY_GB); using {b2} bins. Raise MEMORY_GB for the full floor.")
-                bins, why = b2, "the image floor, cut to the memory budget"
-            per = min_count / bins ** 2
-            if per < 1:
-                log(f"   note: {bins} bins leave about {per:.2f} objects of a median class per pair cell; "
-                    f"bin_scan(...) shows what the finer bins do on these data.")
+        # the module's rule: its default bins, raised for images to the floor ceil(sqrt(pixels per image))
+        module_bins = max(int(preferred_bins), int(min_bins or 0))
+        bins = module_bins
+        why = ("the module's default" if bins == preferred_bins else
+               f"the image floor ceil(sqrt(N)) = {int(min_bins)}")
+        if estimate_gb(n, K, bins) > budget_gb:
+            fit = [b for b in range(bins, 3, -1) if estimate_gb(n, K, b) <= budget_gb]
+            b2 = fit[0] if fit else 8
+            log(f"{name}: {bins} bins (what adaptive_ctdbnn.py uses) need about {estimate_gb(n, K, bins):.1f} GB, over "
+                f"the {budget_gb} GB budget (MEMORY_GB); using {b2} bins, so this run is NOT the module's. Raise "
+                f"MEMORY_GB (a high-RAM or GPU runtime) to match it.")
+            bins, why = b2, "the memory budget (below the module's bins)"
+        per = min_count / bins ** 2
+        if per < 1:
+            log(f"   note: {bins} bins leave about {per:.2f} objects of a median class per pair cell; adaptive "
+                f"learning adds the objects it needs (bin_scan(...) shows the effect of the bins on these data).")
     else:
         why = "set by hand"
     est = estimate_gb(n, K, bins)
@@ -173,14 +195,29 @@ def run_tutorial(name, df, target, features=None, *, budget_gb=2.5, bins=None, p
     df.to_csv(csv, index=False)
 
     Rec = make_recorder_class()
-    cfg = {"parallel_processing": False, "backend": backend, "resol": bins, "phase_mode": phase_mode,
-           "likelihood_form": "class_conditional", "max_adaptive_rounds": rounds,
-           "max_samples_per_round": per_round, "initial_samples_per_class": initial_per_class,
-           "patience": patience, "holdout_fraction": holdout, "random_state": seed}
+    # the configuration as adaptive_ctdbnn.py's command line builds it: core settings at the top level (and
+    # copied into the core model), adaptive settings under 'adaptive_learning'
+    core = {"resol": int(bins), "max_epochs": int(max_epochs), "backend": backend, "phase_mode": phase_mode,
+            "likelihood_form": "class_conditional"}
+    adaptive = {"max_adaptive_rounds": rounds, "max_samples_per_round": per_round,
+                "initial_samples_per_class": initial_per_class, "patience": patience,
+                "min_improvement": AD["min_improvement"], "holdout_fraction": holdout}
+    cfg = dict(core, parallel_processing=False, random_state=seed, adaptive_learning=adaptive)
     t0 = time.time()
     with quiet(os.path.join(out, "run.log")):
         am = Rec(f"tut_{name}", cfg)
+        am.model.config.update(core)
         am.visualizer.output_dir = os.path.join(out, "visualizations")
+        if image_folder and features_csv:            # as the module does for image features
+            import image_features as _IF
+            pipe = _IF.pipeline_for(features_csv)
+            am.image_pipeline_path = os.path.abspath(pipe) if pipe else None
+            files = features_csv[:-4] + "_files.csv"
+            if os.path.exists(files):
+                files_out = os.path.join(out, f"{name}_input_files.csv")
+                import shutil
+                shutil.copyfile(files, files_out)
+                am.image_files_csv, am.image_root = os.path.abspath(files_out), os.path.abspath(image_folder)
         am.load_and_preprocess_data(csv, target_column=target)
         X = np.asarray(am.X_full, float)
         rng = np.random.default_rng(seed)
@@ -210,7 +247,15 @@ def run_tutorial(name, df, target, features=None, *, budget_gb=2.5, bins=None, p
             am.grid = G
             res.map_kind, res.grid_axes, res.map_cols = "features", (gx, gy), j
         am.adaptive_learn()
+        if save_model:
+            os.makedirs(os.path.join(out, "Models"), exist_ok=True)
+            am.save_model(os.path.join(out, "Models", f"{name}.bin"))
     res.seconds = time.time() - t0
+    res.model_file = os.path.join(out, "Models", f"{name}.bin") if save_model else None
+    res.module_bins, res.matches_module = module_bins, (module_bins is None or module_bins == bins)
+    src = f"--csv {features_csv or csv} --target {target}"
+    res.command = (f"python adaptive_ctdbnn.py {src} --bins {bins} --rounds {rounds} --patience {patience} "
+                   f"--samples-per-round {per_round} --initial-per-class {initial_per_class} --max-epochs {max_epochs}")
     res.name, res.am, res.out, res.bins, res.features, res.target = name, am, out, bins, am.feature_names, target
     res.view_rows, res.estimate_gb = am.view_rows, est
     res.map_features = map_features if res.map_kind == "features" else None
@@ -238,8 +283,8 @@ def run_tutorial(name, df, target, features=None, *, budget_gb=2.5, bins=None, p
     return res
 
 
-def bin_scan(df, target, bins_list, features=None, seed=42, backend="numba", rounds=10, per_round=5,
-             initial_per_class=5, patience=8, workdir="tutorial_outputs/bin_scan"):
+def bin_scan(df, target, bins_list, features=None, seed=42, backend="auto", rounds=None, per_round=None,
+             initial_per_class=None, patience=None, workdir="tutorial_outputs/bin_scan"):
     """How fine a grid the data can support, judged by CT-DBNN's own adaptive protocol: one adaptive run per bin
     count (likelihoods from all objects, adaptive training set), scored on the remaining objects, each with its own
     count left out. No cross-validation: the remaining objects' labels never train the weights. With enough rounds
@@ -247,6 +292,11 @@ def bin_scan(df, target, bins_list, features=None, seed=42, backend="numba", rou
     number of training objects it took."""
     import contextlib, io
     import adaptive_ctdbnn as A
+    AD, CD = module_defaults()                     # None: the module's settings
+    rounds = AD["max_adaptive_rounds"] if rounds is None else rounds
+    per_round = AD["max_samples_per_round"] if per_round is None else per_round
+    initial_per_class = AD["initial_samples_per_class"] if initial_per_class is None else initial_per_class
+    patience = AD["patience"] if patience is None else patience
     features = list(features or [c for c in df.columns if c != target])
     d = df[features + [target]].dropna(subset=[target]).reset_index(drop=True)
     os.makedirs(workdir, exist_ok=True)
@@ -278,6 +328,26 @@ def bin_scan(df, target, bins_list, features=None, seed=42, backend="numba", rou
                      "training objects": int((~rem).sum()),
                      "median class: objects per pair cell": round(n_med / nb ** 2, 2)})
     return pd.DataFrame(rows).set_index("bins")
+
+
+def release(res):
+    """Free the large arrays of a finished run (the likelihood tensor and weights): the model is saved on disk
+    (res.model_file) and the tables and figures are already made. Keeps memory flat over many runs."""
+    import gc
+    m = getattr(getattr(res, "am", None), "model", None)
+    for attr in ("global_anti_net", "anti_wts", "complex_weights", "training_features_norm", "global_anti_net_t",
+                 "_lh_cache", "binned_cache"):
+        if m is not None and hasattr(m, attr):
+            try:
+                setattr(m, attr, None)
+            except Exception:
+                pass
+    am = getattr(res, "am", None)
+    if am is not None:
+        for attr in ("recorder", "grid"):
+            if hasattr(am, attr):
+                setattr(am, attr, None)
+    gc.collect()
 
 
 def round_table(res):
@@ -920,6 +990,47 @@ def images_to_features(name, imgs, labels, class_names, idbnn_dir, epochs=10, cp
     log(f"{name}: cdbnn wrote {sum(c.startswith('feature_') for c in df.columns)} features for {len(df):,} images "
         f"in {time.time() - t0:.0f} s ({'CPU' if cpu else 'GPU'}, {epochs} epochs)")
     return df, target
+
+
+_FOLDERS = {}
+
+
+def module_image_features(name, imgs, labels, class_names, method, *, idbnn_dir="IDBNN", preset="general",
+                          n_features=16, use_labels=False, epochs=None, work_root="image_sets", log=print):
+    """Images -> features exactly as adaptive_ctdbnn.py makes them (window 'Image Folder' + Run, or the command
+    line's --images): the images are written as one sub-folder per class, and dbnn_models.extract_image_features
+    reads that folder with the chosen method (cdbnn, pretrained, vicreg, descriptors or pixels), saves the
+    extractor (<features>_pipeline.pkl, for predicting new images) and the image information (the bin floor).
+    Returns (feature table, target column, features csv, image folder, order): order[i] is the index in imgs of
+    the image in row i (None for cdbnn, whose rows follow its own order)."""
+    import dbnn_models
+    folder = _FOLDERS.get(name)
+    if not folder or not os.path.isdir(folder):
+        folder = write_class_folders(imgs, labels, class_names, os.path.join(work_root, name))
+        _FOLDERS[name] = folder
+    work = os.path.join(work_root, f"{name}_{method}_work")
+    t0 = time.time()
+    if method == "cdbnn":
+        try:
+            import torch
+            cpu = not torch.cuda.is_available()
+        except Exception:
+            cpu = True
+        csv, target = dbnn_models.extract_cdbnn_features(folder, idbnn_dir, data_name=name, work_dir=work,
+                                                         epochs=epochs or 20, cpu=cpu, log=lambda m: None)
+    else:
+        csv, target = dbnn_models.extract_image_features(folder, method, idbnn_dir=idbnn_dir, epochs=epochs,
+                                                         preset=preset, n_features=n_features,
+                                                         use_labels=use_labels, work_dir=work, log=log)
+    df = pd.read_csv(csv)
+    order = None
+    files = csv[:-4] + "_files.csv"
+    if os.path.exists(files):
+        f = pd.read_csv(files)
+        order = np.array([int(os.path.splitext(os.path.basename(p))[0]) for p in f["file"]], int)
+    nfeat = len([c for c in df.columns if c != target])
+    log(f"{name}: {method} features ({nfeat}) for {len(df):,} images in {time.time() - t0:.0f} s -> {csv}")
+    return df, target, csv, folder, order
 
 
 def pixel_pca_features(imgs, labels, class_names, n_components=12, seed=0):

@@ -7,10 +7,15 @@ dbnn_env.py: install and check the packages of the DBNN programs, without distur
     python dbnn_env.py --cpu        PyTorch without CUDA (smaller download)
     python dbnn_env.py --no-images  leave out the cdbnn image packages (torchvision, OpenCV, scikit-image)
 
-adaptive_ctdbnn.py and dbnn_models.py call ensure_environment() at start: when the running Python lacks a
-package or has a conflicting one (for example a numba release that does not support the installed NumPy),
-they build or update the DBNN environment and restart themselves in it. Nothing is installed into the
-Python you started from. Settings (environment variables):
+adaptive_ctdbnn.py and dbnn_models.py call ensure_environment() at start. It looks for an NVIDIA GPU
+(nvidia-smi and the CUDA version of its driver) and installs what the running Python lacks, on the fly and
+into that same Python: the missing packages only, and PyTorch (with torchvision) as the CUDA build that
+matches the driver when there is a GPU, or the CPU build when there is none. A PyTorch that cannot use a GPU
+that is present is replaced by the CUDA build. The program then carries on (it restarts itself once only if
+an already-loaded package such as NumPy had to change). If pip may not install into this Python (a system
+Python marked "externally managed", or no write access), it builds the DBNN environment (~/.dbnn-venv)
+instead and restarts there. Settings (environment variables):
+    DBNN_INSTALL=here|venv   where missing packages go (default here: the running Python)
     DBNN_VENV=/path          where the DBNN environment lives (default ~/.dbnn-venv)
     DBNN_NO_BOOTSTRAP=1      never install or restart: just report
     DBNN_TORCH=cpu|cuda|auto which PyTorch build (default auto: CUDA when nvidia-smi finds a GPU)
@@ -26,7 +31,7 @@ import subprocess
 import sys
 import textwrap
 
-__version__ = "2026.12.24.2"
+__version__ = "2026.12.31.2"
 
 # One consistent set. NumPy below 2.6 and numba 0.68.1 or later go together (numba 0.68.1 supports
 # NumPy 2.0-2.5); OpenCV 4.10+ needs NumPy 2. The headless OpenCV build avoids a second Qt next to tkinter.
@@ -184,13 +189,136 @@ def quick_ok(images=None):
     return all(importlib.util.find_spec(m) is not None for m, g in CHECKS if g != "images" or images)
 
 
+# module -> the pip requirement that provides it
+PIP_NAME = {"numpy": CORE[0], "numba": CORE[1], "scipy": CORE[3], "pandas": CORE[4], "sklearn": CORE[5],
+            "matplotlib": CORE[6], "seaborn": CORE[7], "plotly": CORE[8], "networkx": CORE[9], "tqdm": CORE[10],
+            "requests": CORE[11], "PIL": CORE[12], "torch": TORCH[0], "torchvision": IMAGES[0],
+            "cv2": IMAGES[1], "skimage": IMAGES[2], "astropy": IMAGES[3]}
+
+
+def gpu_info():
+    """(GPU names, CUDA version of the driver as (major, minor) or None) from nvidia-smi; ([], None) if none."""
+    if os.environ.get("DBNN_TORCH", "auto") == "cpu":
+        return [], None
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return ([], (12, 4)) if os.environ.get("DBNN_TORCH") == "cuda" else ([], None)
+    try:
+        names = subprocess.run([exe, "--query-gpu=name", "--format=csv,noheader"], capture_output=True,
+                               text=True, timeout=20).stdout.strip().splitlines()
+        head = subprocess.run([exe], capture_output=True, text=True, timeout=20).stdout
+    except Exception:
+        return [], None
+    import re
+    m = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", head)
+    return [n.strip() for n in names if n.strip()], ((int(m.group(1)), int(m.group(2))) if m else None)
+
+
+def torch_index(cuda):
+    """The PyTorch wheel index for a driver's CUDA version (a driver runs wheels built for its version or
+    older), or the CPU index."""
+    if not cuda:
+        return "https://download.pytorch.org/whl/cpu"
+    for tag, ver in [("cu128", (12, 8)), ("cu126", (12, 6)), ("cu124", (12, 4)), ("cu121", (12, 1)),
+                     ("cu118", (11, 8))]:
+        if cuda >= ver:
+            return f"https://download.pytorch.org/whl/{tag}"
+    return "https://download.pytorch.org/whl/cpu"
+
+
+def _torch_state():
+    """'missing', 'cpu' (installed without CUDA) or 'cuda', checked in a separate interpreter."""
+    code = ("import importlib.util,sys\n"
+            "if importlib.util.find_spec('torch') is None: print('missing'); sys.exit()\n"
+            "import torch\nprint('cuda' if torch.version.cuda else 'cpu')")
+    try:
+        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                              timeout=300).stdout.strip().splitlines()[-1]
+    except Exception:
+        return "missing"
+
+
+def _pip_here(args, log=print):
+    cmd = [sys.executable, "-m", "pip", "install", "--upgrade-strategy", "only-if-needed"] + args
+    log("   $ pip install " + " ".join(args))
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        tail = (r.stderr or r.stdout).strip().splitlines()[-3:]
+        log("   pip: " + " | ".join(tail)[:600])
+    return r.returncode == 0, (r.stderr or "") + (r.stdout or "")
+
+
+def install_here(missing, images=None, log=print):
+    """Install the missing modules (and a GPU-capable PyTorch where a GPU is present) into the running Python.
+    Returns (ok, changed_loaded): changed_loaded is True when a module already imported had to change."""
+    images = _want_images() if images is None else images
+    names, cuda = gpu_info()
+    log("🖥️  " + (f"GPU: {', '.join(names) or 'NVIDIA'} (driver CUDA {cuda[0]}.{cuda[1]})" if cuda else
+                 "No NVIDIA GPU found: CPU builds"))
+    want_torch = "torch" in missing or (images and "torchvision" in missing)
+    tstate = _torch_state()
+    if cuda and tstate == "cpu":
+        log("🔧 PyTorch is installed without CUDA but a GPU is present: installing the CUDA build")
+        want_torch = True
+    ok, changed = True, False
+    if want_torch:
+        pkgs = TORCH + (IMAGES[:1] if images else [])
+        index = torch_index(cuda)
+        extra = ["--force-reinstall", "--no-deps"] if tstate == "cpu" and cuda else []
+        good, out = _pip_here(pkgs + extra + ["--index-url", index, "--extra-index-url", "https://pypi.org/simple"], log)
+        if good and extra:                       # the CUDA build replaced the CPU one: bring in its dependencies
+            good, out = _pip_here(pkgs + ["--index-url", index, "--extra-index-url", "https://pypi.org/simple"], log)
+        if not good:
+            if "externally-managed" in out or "Permission denied" in out:
+                return False, False
+            log("   the PyTorch index did not work; trying PyPI")
+            good, out = _pip_here(pkgs, log)
+        ok &= good
+        changed |= "torch" in sys.modules
+    rest = [PIP_NAME[m] for m in missing if m in PIP_NAME and m not in ("torch", "torchvision")]
+    if rest:
+        good, out = _pip_here(rest, log)
+        if not good and ("externally-managed" in out or "Permission denied" in out):
+            return False, False
+        ok &= good
+        changed |= any(m in sys.modules for m in missing if m in PIP_NAME)
+    import importlib
+    importlib.invalidate_caches()
+    return ok, changed
+
+
+def _gpu_unused():
+    """A GPU is present but PyTorch is missing or a CPU-only build (quick: no import of torch here)."""
+    if os.environ.get("DBNN_TORCH", "auto") == "cpu" or not shutil.which("nvidia-smi"):
+        return False
+    import importlib.util
+    if importlib.util.find_spec("torch") is None:
+        return True
+    try:
+        import importlib.metadata as md
+        v = md.version("torch")
+        if "+cpu" in v:
+            return True
+        names = [d.metadata["Name"].lower() for d in md.distributions() if d.metadata["Name"]]
+        return not any(n.startswith("nvidia-cuda-runtime") or n.startswith("nvidia-cudnn") for n in names) \
+            and "+cu" not in v
+    except Exception:
+        return False
+
+
 def ensure_environment(script=None, images=None, log=print):
-    """Call at program start. If this Python is fine, return. Otherwise install into the DBNN environment
-    and restart the program there with the same arguments."""
-    if quick_ok(images):
+    """Call at program start. Missing packages are installed into this Python on the fly (with the PyTorch
+    build that fits the GPU, if any) and the program carries on. Falls back to the DBNN environment (a
+    separate venv, then a restart there) only where pip may not install into this Python."""
+    if quick_ok(images) and not _gpu_unused():
         return True
     res = check(sys.executable, images)
     bad = problems(res)
+    if not bad and _gpu_unused():
+        bad = {"torch": "a GPU is present but PyTorch cannot use it"}
+    if set(bad) == {"pip-check"}:            # version notes about other packages: report, do not reinstall
+        log("ℹ️  pip check reports: " + bad["pip-check"].splitlines()[0][:300])
+        return True
     if not bad:
         return True
     log("⚠️  Package problems in " + sys.prefix + ":")
@@ -199,6 +327,27 @@ def ensure_environment(script=None, images=None, log=print):
     if os.environ.get("DBNN_NO_BOOTSTRAP") == "1" or os.environ.get("DBNN_BOOTSTRAPPED") == "1":
         log("   Not installing (DBNN_NO_BOOTSTRAP or already restarted). Run: python dbnn_env.py")
         return False
+    if os.environ.get("DBNN_INSTALL", "here") != "venv":
+        missing = [k for k in bad if k in PIP_NAME]
+        if "numba-compile" in bad:
+            missing += ["numpy", "numba"]
+        log(f"🔧 Installing into this Python ({sys.executable}): {', '.join(missing) or 'PyTorch for the GPU'}")
+        ok, changed = install_here(missing, images, log)
+        if ok:
+            still = {k: v for k, v in problems(check(sys.executable, images)).items() if k != "pip-check"}
+            if not still:
+                log("✅ Packages ready")
+                if changed:
+                    log("🔁 Restarting once, since a loaded package changed")
+                    env = dict(os.environ, DBNN_BOOTSTRAPPED="1")
+                    args = [sys.executable, os.path.abspath(script or sys.argv[0])] + sys.argv[1:]
+                    sys.stdout.flush()
+                    if os.name == "nt":
+                        sys.exit(subprocess.call(args, env=env))
+                    os.execve(sys.executable, args, env)
+                return True
+            log("⚠️  Still not right: " + "; ".join(f"{k}: {v}" for k, v in still.items()))
+        log("   Could not install into this Python; using the DBNN environment instead (DBNN_INSTALL=venv)")
     venv = DEFAULT_VENV
     vpy = _venv_python(venv)
     if not _in_venv(venv) and os.path.exists(vpy) and not problems(check(vpy, images)):

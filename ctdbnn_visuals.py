@@ -41,7 +41,7 @@ from itertools import combinations
 import numpy as np
 import pandas as pd
 
-__version__ = "2026.12.24.2"
+__version__ = "2026.12.25.5"
 
 CLASS_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647",
                 "#5f5f5f", "#a8a8a8"]
@@ -453,7 +453,7 @@ def complex_space_animation(recorder, path, level="epochs", round_label=None, ti
                              showlegend=False, hoverinfo="skip"))
         return tr
 
-    d0 = dyn(sel[-1])
+    d0 = dyn(sel[0])                            # opens at the first epoch / round; Play runs forward
     places = []
     for plane in (1, 2):
         places += [(1, plane), (1, plane)] + [(1, plane)] * K
@@ -479,10 +479,10 @@ def complex_space_animation(recorder, path, level="epochs", round_label=None, ti
                   args=[[labels[i]], dict(mode="immediate", frame=dict(duration=0, redraw=True),
                                           transition=dict(duration=0))]) for i in sel]
     fig.update_layout(
-        height=height, template="plotly_white", title_text=ftitle(sel[-1]), title_font_size=14,
+        height=height, template="plotly_white", title_text=ftitle(sel[0]), title_font_size=14,
         margin=dict(l=50, r=20, t=120, b=95), title_y=0.985,
         legend=dict(orientation="h", x=0, y=0.955, yref="container", yanchor="top", font=dict(size=11)),
-        sliders=[dict(active=len(sel) - 1, steps=steps, x=0.1, len=0.9, y=-0.06, yanchor="top",
+        sliders=[dict(active=0, steps=steps, x=0.1, len=0.9, y=-0.06, yanchor="top",
                       currentvalue=dict(prefix="", font=dict(size=12)))],
         updatemenus=[dict(type="buttons", x=0.0, y=-0.06, xanchor="left", yanchor="top", direction="left",
                           buttons=[dict(label="▶ Play", method="animate",
@@ -1063,14 +1063,14 @@ class AdaptiveRoundVisualizer:
                     go.Scatter3d(x=P[new, 0] if len(new) else [None], y=P[new, 1] if len(new) else [None],
                                  z=P[new, 2] if len(new) else [None], mode="markers", name="added in the round",
                                  marker=dict(size=8, symbol="diamond-open", color="#191919"))]
-        for t in tr(len(self.history) - 1):
+        for t in tr(0):
             fig.add_trace(t)
         labels = [f"R{k + 1}" for k in range(len(self.history))]
         fig.frames = [go.Frame(data=tr(k), traces=[n0, n0 + 1], name=labels[k]) for k in range(len(self.history))]
         fig.update_layout(height=780, template="plotly_white", title="Training set growing, round by round (PCA)",
                           scene=dict(xaxis_title=f"PC1 ({ev[0]:.0%})", yaxis_title=f"PC2 ({ev[1]:.0%})",
                                      zaxis_title=f"PC3 ({ev[2]:.0%})"),
-                          sliders=[dict(active=len(labels) - 1, x=0.1, len=0.88, steps=[
+                          sliders=[dict(active=0, x=0.1, len=0.88, steps=[
                               dict(method="animate", label=l, args=[[l], dict(mode="immediate", frame=dict(
                                   duration=0, redraw=True))]) for l in labels])],
                           updatemenus=[dict(type="buttons", x=0, y=0, direction="left", buttons=[

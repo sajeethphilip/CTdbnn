@@ -1,0 +1,846 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{microtype}
+\usepackage[htt]{hyphenat}
+\usepackage{parskip}
+\usepackage{caption}
+\usepackage{hyperref}
+
+\definecolor{codebg}{RGB}{246,246,246}
+\lstset{basicstyle=\ttfamily\small, backgroundcolor=\color{codebg}, frame=single, rulecolor=\color{gray!40},
+        breaklines=true, breakatwhitespace=false, columns=fullflexible, keepspaces=true,
+        showstringspaces=false, xleftmargin=4pt, xrightmargin=4pt, aboveskip=6pt, belowskip=8pt}
+\hypersetup{colorlinks=true, linkcolor=blue!50!black, urlcolor=blue!50!black}
+\setlist{itemsep=2pt, topsep=4pt}
+
+\newcommand{\btn}[1]{\textbf{#1}}
+\newcommand{\opt}[1]{\texttt{#1}}
+\newcommand{\file}[1]{\texttt{#1}}
+\newcommand{\bfloor}{$\lceil\sqrt{N}\,\rceil$}
+
+\title{CT-DBNN: the \file{adaptive\_ctdbnn} user manual}
+\author{Version 2026.12.31.4}
+\date{31 December 2026}
+
+\begin{document}
+\maketitle
+
+This manual covers \file{adaptive\_ctdbnn.py} version 2026.12.31.4 and the modules it works with: how to train
+CT-DBNN on tables and images, predict new data, and find candidates in new surveys.
+
+\tableofcontents
+\newpage
+
+% =====================================================================================================
+\section{Overview and installation}
+
+\file{adaptive\_ctdbnn.py} is the main program: a window (Tk) and a command line around the CT-DBNN classifier in
+\file{ct\_dbnn.py}. CT-DBNN counts pair likelihoods from all the data, learns DBNN weights as priors per cell, and
+lets adaptive learning choose a small training set; accuracy is reported on the remaining objects, each scored
+leave-one-out.
+
+\subsection{The files}
+
+Keep these files in one folder. Only \file{adaptive\_ctdbnn.py} and \file{ct\_dbnn.py} are needed for tables; the
+others add features.
+
+\begin{longtable}{@{}>{\ttfamily}p{0.27\linewidth}p{0.68\linewidth}@{}}
+\toprule
+\normalfont\bfseries File & \bfseries What it does \\
+\midrule\endhead
+adaptive\_ctdbnn.py & The window and the command line: data, training, prediction, visualisations \\
+ct\_dbnn.py & The CT-DBNN classifier (Numba backend) \\
+ct\_dbnn\_torch.py & The PyTorch backend, used on a GPU \\
+dbnn\_env.py & Checks and installs packages on the fly, detects the GPU \\
+dbnn\_models.py & Other models (Convex-T, IDBNN adbnn) and the image feature extractors \\
+image\_features.py & Image features: pretrained DINOv2, VICReg, descriptors, pixels; the bin floor \\
+convex\_dbnn.py & Convex-T DBNN, a one-step alternative model \\
+prediction\_mosaic.py & PDF mosaics of predictions, one per class, with clickable file names \\
+ctdbnn\_visuals.py & Animations and the round-by-round visualisation suite \\
+ctdbnn\_topcat.py & Table reading and writing (FITS, VOTable, Parquet, \ldots) and TOPCAT through SAMP \\
+survey\_query.py & Tables and cutouts from astronomical archives (no window) \\
+survey\_workbench.py & The Survey Workbench window: query, cutouts, candidates \\
+candidate\_selection.py & Learn from classified objects, calibrate purity, select candidates, vet \\
+\bottomrule
+\end{longtable}
+
+\subsection{Installing}
+
+Start the program with any Python 3.10 or newer:
+\begin{lstlisting}
+python adaptive_ctdbnn.py
+\end{lstlisting}
+
+On start, \file{dbnn\_env.py} checks the packages. Missing ones are installed with pip into the Python you started,
+and the program carries on; it restarts once only if a package already loaded had to change. Packages needed only
+by the Survey Workbench (astroquery, pyvo) are installed the first time you use it.
+
+\begin{itemize}
+\item \textbf{GPU:} if \texttt{nvidia-smi} finds an NVIDIA GPU, the PyTorch build that matches the driver's CUDA
+  version is installed (CUDA 11.8 to 12.8), and a CPU-only PyTorch is replaced by it. With no GPU, the CPU build is
+  installed.
+\item \textbf{Protected Python:} if pip may not write into that Python (a system Python marked ``externally
+  managed'', or no write access), a separate environment is built in \file{\textasciitilde/.dbnn-venv} and the
+  program restarts there.
+\item \textbf{Settings:} environment variables change this. \opt{DBNN\_INSTALL=venv} always uses the separate
+  environment; \opt{DBNN\_NO\_BOOTSTRAP=1} only reports; \opt{DBNN\_TORCH=cpu} or \opt{cuda} forces a PyTorch
+  build; \opt{DBNN\_IMAGES=0} leaves out the image packages.
+\end{itemize}
+
+The compute backend is chosen automatically: PyTorch on a GPU, Numba otherwise. Both give the same results to
+round-off in float64.
+
+% =====================================================================================================
+\section{Quick start}
+
+A table takes four clicks in the window and one line on the command line; images take one more Run.
+
+\subsection{A table in the window}
+\begin{enumerate}
+\item Run \opt{python adaptive\_ctdbnn.py}. The window opens on the Data tab.
+\item Browse to a CSV, FITS or VOTable file and press \btn{Load Data}.
+\item Choose the target column and tick the features, then press \btn{Apply Selection} (\btn{Run} applies it too).
+\item Press \btn{Run}. The Training tab's Output Log shows each round; the run ends with the accuracy on the
+  remaining data and why it stopped.
+\end{enumerate}
+
+\subsection{Images in the window}
+\begin{enumerate}
+\item Press \btn{Image Folder\ldots} and choose a folder with one sub-folder per class, named after the class
+  (\file{galaxies/elliptical/}, \file{galaxies/spiral/}, \ldots).
+\item Choose the extractor under \btn{Image features} (pretrained DINOv2 with the morphology preset for galaxies).
+\item Press \btn{Run}. This only extracts the features and loads them; the log says so.
+\item Check the feature selection and the settings, then press \btn{Run} again to train.
+\end{enumerate}
+After training on images, PDF mosaics of the training and test images are written under
+\file{visualizations/\allowbreak\ldots/\allowbreak image\_mosaics}.
+
+\subsection{The command line}
+\begin{lstlisting}
+python adaptive_ctdbnn.py --csv sdss.csv --target class
+python adaptive_ctdbnn.py --images galaxies/ --image-features pretrained --image-preset morphology
+python adaptive_ctdbnn.py --load-model Models/galaxies.bin --predict-images new_galaxies/
+\end{lstlisting}
+The first trains on a table, the second on a folder of images, the third classifies new images with a saved model.
+
+\subsection{Surveys and candidates}
+Press \btn{Surveys\ldots} on the Data tab (or open the \btn{Surveys \& Candidates} tab) to open the Survey Workbench:
+query archives, download cutouts, and select candidates in new data. Sections~\ref{sec:workbench}
+and~\ref{sec:candidates} cover it.
+
+% =====================================================================================================
+\section{The window}
+
+The window has five tabs; long work runs while the window stays usable, and its progress appears in the Output Log
+of the Training tab.
+
+\begin{longtable}{@{}p{0.30\linewidth}p{0.65\linewidth}@{}}
+\toprule
+\bfseries Tab & \bfseries Use it to \\
+\midrule\endhead
+Data Management & Load a table or an image folder, choose the target and features, set the epochs, Run and Stop \\
+Hyperparameters & Bins, epochs, backend, adaptive rounds, objects per round, patience; save and load settings \\
+Training \& Evaluation & Run, initialise, train, evaluate; predict files and images; visualisations; save and load models \\
+TOPCAT \& Columns & Send data and predictions to TOPCAT, add columns, save tables \\
+Surveys \& Candidates & Open the Survey Workbench \\
+\bottomrule
+\end{longtable}
+
+\subsection{The Data tab}
+\begin{itemize}
+\item \btn{Load Data} reads CSV, TSV, FITS, VOTable, ECSV, Parquet and Excel files. A saved settings file for that
+  data set is read too; epochs, rounds and patience you have already typed are kept, and the log says so.
+\item \btn{Image Folder\ldots} only reads the folder: one sub-folder per class, named after the class. Nothing is
+  extracted yet.
+\item \btn{Run} does what is still to do, in order. With a waiting image folder it extracts the features, loads them
+  and stops, so you can set the feature selection and settings; the next \btn{Run} trains. With data loaded it
+  applies the feature selection (again, if you changed it), initialises CT-DBNN and runs adaptive learning.
+\item \btn{Stop} ends training at the end of the current epoch (section~\ref{sec:training}).
+\item \btn{Surveys\ldots} opens the Survey Workbench.
+\item \btn{Epochs} is the number of CT-DBNN training epochs per adaptive round, for tables and images alike. It is
+  the same value as \btn{Max Epochs} on the Hyperparameters tab: changing one changes the other.
+\end{itemize}
+
+\subsection{The image row}
+\begin{longtable}{@{}p{0.25\linewidth}p{0.70\linewidth}@{}}
+\toprule
+\bfseries Field & \bfseries Meaning \\
+\midrule\endhead
+Image features & The extractor: pretrained, vicreg, descriptors, pixels or cdbnn (section~\ref{sec:images}) \\
+Preset & general, or morphology (orientation- and colour-free; for galaxies and cells) \\
+Features & Features kept by pretrained, vicreg and pixels (default 16) \\
+use labels & Discriminant directions from the class labels (supervised contrast for VICReg) \\
+Extractor epochs & Training of the cdbnn autoencoder (blank: 20) or VICReg (blank: 100 on a GPU, 40 on a CPU) \\
+\bottomrule
+\end{longtable}
+The extractor epochs are separate from the training epochs: pretrained, descriptors and pixels train nothing.
+
+% =====================================================================================================
+\section{Settings and defaults}
+
+The window, the command line and the tutorial notebook share one set of defaults, so the same data give the same
+result wherever they run. The defaults live in \file{adaptive\_ctdbnn.py} as \opt{ADAPTIVE\_DEFAULTS} and
+\opt{CORE\_DEFAULTS}; the notebook imports them.
+
+{\small
+\begin{longtable}{@{}p{0.25\linewidth}p{0.22\linewidth}p{0.24\linewidth}p{0.22\linewidth}@{}}
+\toprule
+\bfseries Setting & \bfseries Default & \bfseries Window field & \bfseries Command line \\
+\midrule\endhead
+Bins per feature & 128 (images: at least \bfloor, $N$ = pixels per image) & Resolution (Hyperparameters) & \opt{--bins N} \\
+Training epochs per round & 100 & Epochs (Data) = Max Epochs & \opt{--max-epochs N} \\
+Most adaptive rounds & 20 & Max Adaptive Rounds & \opt{--rounds N} \\
+Patience (rounds without improvement) & 10 & Patience & \opt{--patience N} \\
+Least improvement that counts & 0.001 & Min Improvement & (config file) \\
+Most objects added per class per round & 25 & Max Samples/Round & \opt{--samples-per-round N} \\
+Objects per class to start & 5 & Initial Samples/Class & \opt{--initial-per-class N} \\
+Backend & auto: PyTorch on a GPU, else Numba & Backend & \opt{--backend auto|numba|torch} \\
+Likelihood form & class\_conditional & Likelihood & \opt{--likelihood} \\
+Class vectors & imposed (fixed DFT) & Class Vectors & \opt{--phase-mode imposed|learned} \\
+Held-out share & 0 (none) & Held-out share & \opt{--holdout F} \\
+\bottomrule
+\end{longtable}}
+
+\subsection{When settings take effect}
+Every run copies the window's current values into the model and logs them, for example:
+\begin{lstlisting}
+CT-DBNN: up to 100 epochs per round
+Adaptive learning: up to 500 rounds, ... [updated: max_adaptive_rounds 20 -> 500]
+\end{lstlisting}
+You no longer need \btn{Apply Parameters} before a run, though it still saves the values into the model at once.
+
+\subsection{Choosing the bins}
+128 bins suit thousands of objects per class. A pair of features has $128^2 = 16{,}384$ cells, so small tables spread
+thin: in our tests XOR with 2,000 objects needed 910 training objects at 128 bins and 88 at 12 bins. For tables of a
+few hundred objects per class, try 8 to 32 bins. For images the floor \bfloor\ is applied automatically
+($64\times64$ cutouts: 64 bins).
+
+Memory grows as $(\text{features}+2)^2 \times (\text{bins}+2)^2 \times (\text{classes}+2)$. Sixteen features and ten
+classes at 128 bins need about 5\,GB.
+
+% =====================================================================================================
+\section{Training}\label{sec:training}
+
+Adaptive learning grows the training set from a few objects per class, round by round, and keeps the round that does
+best on the remaining data.
+
+\subsection{What a round does}
+\begin{enumerate}
+\item The likelihoods are counted from all the data, once.
+\item Round 1 trains on 5 objects per class (Initial Samples/Class).
+\item Each round trains up to Epochs epochs, then scores every object not in the training set leave-one-out (its
+  own count removed).
+\item Up to 25 misclassified objects per class (Max Samples/Round) join the training set, the most informative
+  first (by KL divergence).
+\item The best round's training set is used to train the final model.
+\end{enumerate}
+The accuracy reported is on the remaining objects, the ones not in the training set. Read it together with the size
+of the training set: at 128 bins adaptive learning keeps adding objects until few are wrong, so weak features show
+up as a large training set rather than a low accuracy.
+
+\subsection{Why a run stops}
+The last line of every run gives the reason, for example:
+\begin{lstlisting}
+Adaptive learning completed after 22 rounds (stopped: no improvement for 10 rounds)
+\end{lstlisting}
+
+\begin{longtable}{@{}p{0.30\linewidth}p{0.33\linewidth}p{0.30\linewidth}@{}}
+\toprule
+\bfseries Reason in the log & \bfseries What it means & \bfseries To run longer \\
+\midrule\endhead
+maximum of N rounds & The round limit was reached & Raise Max Adaptive Rounds \\
+no improvement for N rounds & Patience ran out & Raise Patience (with the rounds) \\
+no remaining object misclassified & Nothing left to learn from & Nothing: the run is complete \\
+no objects left to add & Every object is in training & Nothing \\
+stopped by the user & Stop was pressed & Run again \\
+\bottomrule
+\end{longtable}
+Setting 500 rounds therefore does not mean 500 rounds: patience usually ends the run first.
+
+\subsection{Stop}
+\btn{Stop} ends CT-DBNN training at the end of the current epoch and keeps that run's best epoch. The adaptive rounds
+then end, and the final model is trained on the best round's objects; press Stop again to cut that short too. Stop
+is on the Data tab and the Training tab, and in the Survey Workbench.
+
+\subsection{Start Fresh Training}
+\btn{Start Fresh Training} runs the same steps as \btn{Run}, for tables and images alike, after discarding all
+earlier training: weights, likelihoods, class vectors, a model loaded from file and the adaptive training set. The
+data are kept: a table is not read again, and image features are not extracted again. A waiting image folder is
+extracted first, then the run stops for you to check the settings, as with \btn{Run}. A model loaded from a
+\file{.bin} carries no training data, so the data file is read again; with no data file, you are asked to load one.
+
+\subsection{Other buttons on the Training tab}
+\begin{itemize}
+\item \btn{Initialize Model} counts the likelihoods without training (\opt{--initLH} on the command line).
+\item \btn{Run Adaptive Learning} runs the rounds on the current model.
+\item \btn{Evaluate Model} scores the current model.
+\item \btn{Model} chooses CT-DBNN, Convex-T DBNN, IDBNN adbnn, or cdbnn (images: IDBNN's autoencoder features, then a
+  classifier). IDBNN models need a clone of \url{https://github.com/sajeethphilip/IDBNN}, set in \btn{IDBNN folder}.
+\end{itemize}
+
+% =====================================================================================================
+\section{Image features}\label{sec:images}
+
+CT-DBNN classifies numbers, so images are first turned into a few features each; the extractor matters more than any
+other setting.
+
+\subsection{The extractors}
+{\small
+\begin{longtable}{@{}p{0.13\linewidth}p{0.38\linewidth}p{0.18\linewidth}p{0.24\linewidth}@{}}
+\toprule
+\bfseries Extractor & \bfseries What it gives & \bfseries Training & \bfseries Best for \\
+\midrule\endhead
+pretrained & Frozen DINOv2 features (ImageNet ResNet if DINOv2 cannot be downloaded), reduced to 16 & None & Most image sets; the default in the notebook \\
+vicreg & A small CNN trained on your images by VICReg self-supervision & 100 epochs on a GPU, 40 on a CPU & Images unlike everyday photos, with a GPU \\
+descriptors & 11 rotation-invariant morphology numbers: concentration, asymmetry, ellipticity, ring contrast and radius, $m=1,2,3$ arm power, $m=2$ winding and coherence, bar strength & None & Galaxies and cells; quick and interpretable \\
+pixels & Whitened principal components of the pixels & None & A baseline \\
+cdbnn & IDBNN's autoencoder (\file{cdbnn.py}) & 20 epochs & Comparison with IDBNN \\
+\bottomrule
+\end{longtable}}
+
+\subsection{Presets}
+\begin{itemize}
+\item \textbf{general} uses the image as it is.
+\item \textbf{morphology} makes the features independent of orientation and colour: pretrained and vicreg see 8
+  rotated and mirrored copies of each image, and the shape descriptors are added. Use it when the class does not
+  depend on how the object lies (galaxies, cells, shapes). On a CPU it is about 8 times slower for pretrained.
+\end{itemize}
+
+\subsection{Bins for images}
+For images the bins are at least \bfloor, $N$ = pixels per image (an $8\times8$ image: 8; $64\times64$: 64). With the
+default 128 bins the floor matters only for images larger than $128\times128$. The floor is recorded with the
+features (\file{<features>\_image\_info.json}) and applied on every Run.
+
+\subsection{What is saved}
+Extraction writes, in \file{features\_work/}:
+\begin{itemize}
+\item \file{<data>\_<extractor>\_<preset>\_features.csv}: one row per image, the features and the class.
+\item \file{\ldots\_files.csv}: the image file of each row (used by the PDF mosaics).
+\item \file{\ldots\_pipeline.pkl}: the fitted extractor. Predictions on new images go through exactly the same steps
+  (section~\ref{sec:prediction}).
+\item \file{\ldots\_image\_info.json}: image size and the bin floor.
+\end{itemize}
+
+\subsection{Example: galaxies on the command line}
+\begin{lstlisting}
+python adaptive_ctdbnn.py --images galaxies/ --image-features pretrained --image-preset morphology --image-n-features 16
+python adaptive_ctdbnn.py --images galaxies/ --image-features descriptors --bins 64 --rounds 30 --patience 15
+\end{lstlisting}
+The first uses DINOv2 with the morphology preset; the second uses the 11 descriptors with 64 bins and a longer run.
+
+% =====================================================================================================
+\section{Models and prediction}\label{sec:prediction}
+
+Every trained model can be saved, loaded later, and used on new tables or new images; image predictions come with PDF
+mosaics for checking by eye.
+
+\subsection{Saving and loading}
+\btn{Save Model} writes \file{<name>.bin} and, beside it, files named after it: \file{<name>\_adaptive\_state.json}
+(rounds, training set, class names), \file{<name>\_labels.json} (class codes) and, for images,
+\file{<name>\_pipeline.pkl} (the feature extractor). \btn{Load Model} reads them back. A \file{.bin} without its
+state file still loads: it holds the whole trained classifier, which is all prediction needs; only the round history
+is missing. For older models whose state file carries the data set's name, the state file saved within 5 minutes of
+the \file{.bin} is used.
+
+\subsection{Predicting a table}
+\btn{Predict File} classifies a table with the same feature columns; \btn{Test Model} scores the model on the data now
+loaded. On the command line, \opt{--export-predictions preds.fits} writes every object with its true and predicted
+class, the class probabilities and whether it was in training.
+
+\subsection{Predicting new images}
+\begin{enumerate}
+\item Load a saved image model (\btn{Load Model}), or train one.
+\item Press \btn{Predict Images\ldots} and choose a folder. A folder with class sub-folders also gives the accuracy
+  and a truth table; a flat folder gives predictions only. With no model loaded, Predict Images offers to load one
+  first.
+\item If no \file{\_pipeline.pkl} lies beside the model, you are asked for it: it is in \file{features\_work/} from
+  the training run.
+\end{enumerate}
+The new images go through the same extractor, unchanged. The results are in
+\file{predictions/\allowbreak<data>\_<folder>\_image\_predictions.csv}: file, Prediction, Confidence, Top\_1 to Top\_3 and, with
+class sub-folders, true\_class.
+\begin{lstlisting}
+python adaptive_ctdbnn.py --load-model Models/galaxies.bin --predict-images new_galaxies/
+python adaptive_ctdbnn.py --images galaxies/ --image-features descriptors --predict-images new_galaxies/
+\end{lstlisting}
+
+\subsection{PDF mosaics}
+\begin{itemize}
+\item \textbf{Predictions:} one A4 PDF per predicted class, beside the predictions CSV in \file{<csv>\_mosaics/}.
+  Each tile shows the image, its confidence and, if known, its true class; the frame is green when right, red when
+  wrong, grey when unknown. File names are links to the images; the page header links to the CSV and the folder.
+  Sorted by confidence, wrong ones first when the truth is known. \opt{--no-mosaics} turns them off.
+\item \textbf{After training on images:} \file{visualizations/\ldots/image\_mosaics/training/} shows the images
+  adaptive learning chose, one PDF per class, each marked with the round it joined; \file{test/} shows the remaining
+  images by predicted class, wrong ones first. CSVs of both are written beside them. The cdbnn extractor does not
+  record which file each row came from, so it gets no training mosaics.
+\item \textbf{Any predictions table:} \opt{python prediction\_mosaic.py table.csv --images DIR}.
+\end{itemize}
+
+% =====================================================================================================
+\section{Visualisations and TOPCAT}
+
+The Training tab's Visualizations panel draws how the model learned; the TOPCAT tab moves tables to TOPCAT and back.
+
+\subsection{Visualisations}
+\begin{longtable}{@{}p{0.18\linewidth}p{0.77\linewidth}@{}}
+\toprule
+\bfseries Group & \bfseries What they show \\
+\midrule\endhead
+Basic & Class distribution, confusion matrix \\
+Complex Tensor & Tensor orientations, orthogonal comparison, interactive HTML dashboard, spherical tensor view \\
+Evolution & Tensor evolution animation, orthogonality evolution, evolution dashboard \\
+Orthogonality & Evidence by round and by epoch: feature pairs becoming conditionally independent, and where errors remain \\
+Animated & The classes separating in the complex plane, by epoch and by round; round-by-round suite with an index page \\
+Advanced & Weight distributions, feature interactions, all visualisations \\
+\bottomrule
+\end{longtable}
+Each animation opens on its first frame and moves frame by frame. The pages are written under
+\file{visualizations/<data set>/}. On the command line: \opt{--visualize-orthogonality}, \opt{--animate},
+\opt{--round-suite}, \opt{--viz-format html|png}, \opt{--open-viz}.
+
+\subsection{TOPCAT}
+\begin{itemize}
+\item \textbf{Send data or predictions to TOPCAT} through SAMP when TOPCAT is running, or by starting it (set
+  \opt{TOPCAT\_JAR=/path/topcat-full.jar} if \opt{topcat} is not on the PATH).
+\item \textbf{Add columns} with safe expressions, or the quick colour columns on ticked numeric features.
+\item \textbf{Save tables} as FITS, VOTable, CSV or Parquet.
+\item On the command line: \opt{--export-predictions preds.fits --topcat}.
+\end{itemize}
+The Survey Workbench sends its tables and candidate lists to TOPCAT the same way.
+
+% =====================================================================================================
+\section{Survey Workbench: tables and images from archives}\label{sec:workbench}
+
+The Survey Workbench is a window of its own for getting catalogues and cutouts from astronomical archives and turning
+them into training data or candidate lists.
+
+Open it with \btn{Surveys\ldots} on the Data tab, the button on the \btn{Surveys \& Candidates} tab, or alone with
+\opt{python survey\_workbench.py}. Across the top: the current table, Open table file, Save, Use as data in main
+window, TOPCAT and Stop. Below the tabs: the current table (first 500 rows) and the Log. Queries, downloads and
+learning run in the background, so both windows stay usable; Stop ends downloads at once and training at the end of
+the epoch.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/workbench_query.png}
+\caption{The Survey Workbench, tab 1 (shown with a test table).}
+\end{figure}
+
+\subsection{Tab 1: Query tables}
+\begin{longtable}{@{}p{0.33\linewidth}p{0.20\linewidth}p{0.40\linewidth}@{}}
+\toprule
+\bfseries Archive & \bfseries Language & \bfseries Good for \\
+\midrule\endhead
+SDSS DR18 (SkyServer) & SQL & Photometry, sizes, spectroscopic classes and redshifts \\
+Gaia DR3 (ESA TAP) & ADQL & Astrometry, photometry, star/galaxy/quasar probabilities \\
+SIMBAD (CDS TAP) & ADQL & Object types of known objects \\
+VizieR & cone, or ADQL on TAPVizieR & Any published catalogue (2MASS, AllWISE, \ldots) \\
+IRSA (TAP) & ADQL & AllWISE, 2MASS \\
+NOIRLab Astro Data Lab (TAP) & ADQL & Legacy Surveys DR10 Tractor, DES \\
+NED & cone & Extragalactic objects, redshifts \\
+MAST catalogues & cone & Pan-STARRS, TIC, GALEX \\
+Any TAP service & ADQL & Give its URL \\
+\bottomrule
+\end{longtable}
+
+Two ways to query:
+\begin{enumerate}
+\item \textbf{Cone search:} type an object name (resolved by CDS Sesame) or \texttt{RA Dec} in degrees or
+  sexagesimal, a radius in arcminutes and the most rows, then press \btn{Cone search}.
+\item \textbf{Your own query:} press \btn{Cone template} to get a ready query for the archive at that position, edit
+  it, and press \btn{Run query}.
+\end{enumerate}
+
+For example, the SDSS template asks for photometry, sizes and spectroscopic class within the radius:
+\begin{lstlisting}[language=SQL]
+SELECT TOP 1000 p.objID, p.ra, p.dec, p.type, p.u, p.g, p.r, p.i, p.z,
+       p.petroR50_r, p.petroR90_r, s.class, s.subClass, s.z AS redshift, n.distance AS dist_arcmin
+FROM dbo.fGetNearbyObjEq(150.1, 2.2, 10) AS n
+JOIN PhotoObj AS p ON p.objID = n.objID
+LEFT JOIN SpecObj AS s ON s.bestObjID = p.objID
+ORDER BY n.distance
+\end{lstlisting}
+
+A labelled training set needs no position at all:
+\begin{lstlisting}[language=SQL]
+SELECT TOP 5000 p.objID, p.ra, p.dec, p.u, p.g, p.r, p.i, p.z, p.petroR50_r, p.petroR90_r, s.class
+FROM SpecObj AS s JOIN PhotoObj AS p ON s.bestObjID = p.objID
+WHERE s.zWarning = 0 AND p.r < 19
+\end{lstlisting}
+
+SDSS marks missing values with $-9999$; they are turned into blanks. If SIMBAD or VizieR does not answer, a mirror is
+tried.
+
+\btn{Cross-match} joins the current table with a VizieR catalogue or SIMBAD (CDS X-Match), keeping the nearest match
+within the radius in arcseconds and adding \opt{angDist}. Use it, for example, to add Gaia parallaxes or AllWISE
+colours to an SDSS table.
+
+\subsection{Tab 2: Images (cutouts)}
+A cutout is downloaded around every row of the current table.
+
+\begin{longtable}{@{}p{0.50\linewidth}p{0.20\linewidth}p{0.22\linewidth}@{}}
+\toprule
+\bfseries Survey & \bfseries Formats & \bfseries Native scale \\
+\midrule\endhead
+SDSS colour & JPEG & 0.396\,arcsec/px \\
+Legacy Surveys DR10 (layer ls-dr10, ls-dr9, sdss, unwise-neo7, \ldots) & JPEG, FITS ($g,r,z$) & 0.262\,arcsec/px \\
+Pan-STARRS DR2 colour (Dec $> -30^\circ$) & JPEG & 0.25\,arcsec/px \\
+Any HiPS survey through hips2fits (DSS2, SDSS9, 2MASS, AllWISE, DES, GALEX, \ldots) & JPEG, PNG, FITS & set by you \\
+SkyView & FITS & set by you \\
+\bottomrule
+\end{longtable}
+
+\begin{itemize}
+\item Choose the RA and Dec columns (found automatically when they are called ra, dec, RAJ2000, \ldots), and
+  optionally a \btn{label} column and a \btn{name / id} column for the file names.
+\item With a label column the cutouts go into one sub-folder per class: the layout the main window's Image Folder and
+  the candidate selection read.
+\item \file{cutouts.csv} beside them lists every row with its file and its status (ok, ok (existing), no position, no
+  image, failed). Cutouts already on disk are not downloaded again, so an interrupted download can be resumed.
+\item The first 16 cutouts are shown in the window.
+\item \btn{Use as Image Folder in the main window} stages the folder there; \btn{Use as classified objects / new data
+  (step 3)} fills in the Candidates tab.
+\end{itemize}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/workbench_images.png}
+\caption{Tab 2, after a download into class folders (test images).}
+\end{figure}
+
+\subsection{From Python or the command line}
+\begin{lstlisting}[language=Python]
+import survey_query as SQ
+lab = SQ.query_table("sdss", query=open("labelled.sql").read(), limit=5000)
+cut = SQ.download_cutouts(lab, "cutouts/labelled", service="legacy", label_col="class", id_col="objID", size=64)
+gaia = SQ.query_table("gaia", position="M 87", radius_arcmin=5)
+\end{lstlisting}
+\begin{lstlisting}
+python survey_query.py services
+python survey_query.py table --service gaia --name "M 87" --radius 5 --out gaia.csv
+python survey_query.py table --service sdss --query @labelled.sql --limit 5000 --out labelled.csv
+python survey_query.py xmatch --table labelled.csv --catalogue vizier:I/355/gaiadr3 --radius 2 --out lab_gaia.csv
+python survey_query.py cutouts --table labelled.csv --service legacy --label-col class --id-col objID --out-dir cutouts/labelled
+\end{lstlisting}
+
+% =====================================================================================================
+\section{Candidate selection}\label{sec:candidates}
+
+Candidate selection learns from objects you have already classified and proposes, in a new survey, lists of
+candidates per class that reach a purity you choose, with the objects it is unsure of and the ones unlike anything it
+has seen set apart for a person to look at.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\linewidth]{figures/candidate_selection_flow.png}
+\caption{Candidate selection: learn, calibrate, select, vet, retrain. The calibration share never trains the
+committee; it only sets the thresholds, so the promised purity is measured on objects the models have not seen.}
+\end{figure}
+
+\subsection{The idea in five steps}
+\begin{enumerate}
+\item \textbf{Learn.} A committee of CT-DBNN models, one per feature set (members), learns from the classified
+  objects. Members can be image features (pretrained, vicreg, descriptors, pixels), catalogue columns (columns), or
+  both for the same objects.
+\item \textbf{Calibrate.} A quarter of the classified objects (the calibration share) is set aside before learning:
+  not counted, not trained on. The finished committee classifies them once. On them, the log-probabilities are scaled
+  by a temperature, and for every class the confidence that reaches the target purity is found.
+\item \textbf{Select.} Each new object gets the same features. It becomes a \emph{candidate} when all members agree
+  and its confidence passes its class threshold, \emph{uncertain} otherwise, or \emph{novel} when it is farther from
+  every classified object than 99\% of the classified objects are from their neighbours, in any member's space.
+\item \textbf{Check the new survey.} The class mix of the new survey is estimated (EM, Saerens et al.\ 2002) and the
+  probabilities re-weighted for it. A domain-shift test asks whether a classifier can tell new objects from classified
+  ones once the class mix is matched; if it can (AUC well above 0.5), the purity measured on the classified survey may
+  not hold.
+\item \textbf{Vet and refine.} A person vets a random sample of candidates to measure the real purity, and the
+  uncertain objects to improve the model; the vetted objects join the classified set and the committee retrains.
+\end{enumerate}
+
+\subsection{Why the calibration share}
+Adaptive learning moves the objects it gets wrong into its training set, so the objects it leaves out are almost all
+right. Thresholds set on them promised a purity of 1.0 for every class: in our test survey, barred spirals then came
+out at 0.45. With the calibration share, the promises came within a few points of the truth, and all 720 candidates
+together reached 0.950 for a target of 0.95. Set the share to 0 only to compare.
+
+\subsection{Choosing the members}
+\begin{longtable}{@{}p{0.27\linewidth}p{0.33\linewidth}p{0.33\linewidth}@{}}
+\toprule
+\bfseries Your data & \bfseries Members & \bfseries Notes \\
+\midrule\endhead
+Cutouts of galaxies or cells & pretrained + descriptors, preset morphology & The default; needs DINOv2 (downloaded once) \\
+Cutouts, no network for DINOv2 & descriptors + pixels & Weaker; expect fewer candidates \\
+A catalogue only (magnitudes, colours, sizes) & columns & Positions and identifiers are left out by the ``numeric columns'' button \\
+Cutouts and their catalogue rows & descriptors (or pretrained) + columns & Morphology and photometry must agree \\
+\bottomrule
+\end{longtable}
+The bins are chosen for you: for images at least \bfloor\ ($N$ pixels per image); for catalogue columns about
+$\sqrt{\text{median class size}}$, between 8 and 64. Missing catalogue values are allowed: they are left out of the
+product.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/workbench_candidates.png}
+\caption{Tab 3 of the Survey Workbench: learn, select, vet.}
+\end{figure}
+
+\subsection{Example A: galaxy cutouts, in the Workbench}
+You have galaxies classified by eye in folders \file{galaxies/elliptical}, \file{galaxies/spiral},
+\file{galaxies/ring} and \file{galaxies/barred}, and a new survey's catalogue with cutouts.
+\begin{enumerate}
+\item Open the Survey Workbench, tab \btn{3. Candidates}.
+\item Step 1: choose \btn{image folder}, browse to \file{galaxies/}. Tick \btn{pretrained DINOv2} and \btn{morphology
+  descriptors}, preset \btn{morphology}, target purity 0.95. Press \btn{Learn and calibrate}. The log shows each
+  member's accuracy on the calibration share and each class's threshold, or that a class cannot reach the purity.
+\item Step 2: choose \btn{cutouts + catalogue}, give \file{new\_survey.csv}, the cutout folder and its file column.
+  Press \btn{Select candidates}. The log shows, per class, the candidates, the uncertain objects, the expected purity
+  in this survey and the estimated class fractions, then the warnings.
+\item Step 3: \btn{Open vetting page}, vet the random-sample tab, download \file{verdicts.csv}, and press
+  \btn{Measure purity (random sample)}. Quote that purity, not the expected one.
+\item Vet the uncertain tab too, give that \file{verdicts.csv} and press \btn{Add verdicts and retrain}; then select
+  again.
+\end{enumerate}
+The same on the command line:
+\begin{lstlisting}
+python candidate_selection.py train galaxies/ --members pretrained,descriptors --preset morphology --purity 0.95
+python candidate_selection.py select --catalogue new_survey.csv --cutouts new_cutouts/ --out-dir candidates/
+python candidate_selection.py update --verdicts candidates/verdicts.csv
+\end{lstlisting}
+
+\subsection{Example B: a catalogue only, from SDSS}
+Find quasar, galaxy and star candidates from SDSS photometry, trained on objects with spectra.
+\begin{enumerate}
+\item Tab \btn{1. Query tables}: archive SDSS, write the labelled query of section~\ref{sec:workbench}
+  (\texttt{\ldots\ s.class \ldots\ WHERE s.zWarning = 0}) and press \btn{Run query}. This is the classified set.
+\item Tab \btn{3. Candidates}, step 1: choose \btn{the current table}, label column \texttt{class}, press \btn{numeric
+  columns of the table} (it fills in u, g, r, i, z, petroR50\_r, petroR90\_r and ticks catalogue columns; edit as you
+  like). Press \btn{Learn and calibrate}.
+\item Tab 1 again: a cone search or a query for the new field, without spectra. It becomes the current table.
+\item Step 2: choose \btn{the current table} and press \btn{Select candidates}.
+\item \btn{Candidates as current table} shows the result in the Workbench; \btn{Candidates to TOPCAT} sends it there.
+\end{enumerate}
+In our test on 3,000 SDSS objects with five colours, 2,623 became candidates and 95.2\% of them had the right class,
+for a target of 0.95. A class whose purity cannot reach the target on the calibration share gets no candidates, and
+the log says so.
+
+On the command line:
+\begin{lstlisting}
+python candidate_selection.py train labelled.csv --label-col class --members columns --columns u,g,r,i,z,petroR50_r --out sdss_sel.pkl
+python candidate_selection.py select --model sdss_sel.pkl --catalogue new_field.csv --out-dir candidates/
+\end{lstlisting}
+
+\subsection{Example C: cutouts and catalogue together}
+Morphology from the images and colours from the catalogue, both having to agree.
+\begin{enumerate}
+\item Tab 1: query the classified set (with a class column). Tab 2: download cutouts with label column \texttt{class}
+  and id column \texttt{objID}. Press \btn{Use as classified objects (step 3)}: step 1 now reads \file{cutouts.csv}
+  and the cutout folder.
+\item Step 1: give the catalogue columns, tick \btn{morphology descriptors} and \btn{catalogue columns}, and learn.
+\item Tab 1 and 2 again for the new field (no label column), then \btn{Use as new data (step 3)}, and select.
+\end{enumerate}
+\begin{lstlisting}
+python candidate_selection.py train cutouts/labelled/cutouts.csv --label-col class --cutouts cutouts/labelled --members descriptors --columns u,g,r,i,z
+\end{lstlisting}
+
+\subsection{Example D: in Python}
+\begin{lstlisting}[language=Python]
+import candidate_selection as CS
+sel = CS.CandidateSelector(["columns"], purity=0.95, columns=["u", "g", "r", "i", "z"])
+sel.fit(labelled_df, labelled_df["class"].values)   # images: sel.fit(images, labels, catalogue=rows)
+result = sel.select(new_df)                          # images: sel.select(images, catalogue_rows)
+paths = sel.write_outputs("candidates")
+print(sel.report_["summary"])
+sel.save("selector.pkl")
+\end{lstlisting}
+
+\subsection{What is written}
+\begin{longtable}{@{}p{0.32\linewidth}p{0.63\linewidth}@{}}
+\toprule
+\bfseries File & \bfseries Contents \\
+\midrule\endhead
+candidates.csv, candidates.vot & Every new object: the catalogue's columns, class, status, score, p\_calibrated, p\_survey\_prior, novelty, each member's probabilities, label\_source \\
+report.md & Summary per class, warnings, domain-shift result, estimated class fractions \\
+calibration.png & Purity against completeness per class, with the chosen thresholds; how familiar the new objects are \\
+vetting.html & The vetting page (below) \\
+gallery.html, verdicts\_template.csv & A static gallery and a verdict sheet to fill in by hand \\
+\bottomrule
+\end{longtable}
+If the new catalogue already has a column called class (or another name the result uses), it is kept as
+\opt{class\_catalogue}.
+
+\subsection{The vetting page}
+One tab per class (candidates by probability), a \emph{random sample} tab, an \emph{uncertain} tab and a \emph{novel}
+tab. Image objects show their cutout; catalogue-only objects show their first columns. On a card, \textbf{a} accepts,
+\textbf{r} rejects, \textbf{u} marks unsure; another class in the menu relabels it. \btn{Download verdicts.csv} saves
+the verdicts (object, verdict, class); any tool can write the same file.
+\begin{itemize}
+\item Vet the \emph{random sample} to measure purity (95\% Wilson intervals). Fifteen per class gives a wide
+  interval: it checks the promise, it does not replace it.
+\item Vet the \emph{uncertain} tab to improve the model. Never quote a purity from it.
+\item After retraining, vet a new random sample: in our test, 80 vetted uncertain objects raised the candidates from
+  720 to 764 but lowered the real purity from 0.950 to 0.915.
+\end{itemize}
+
+\subsection{Reading the warnings}
+\begin{itemize}
+\item \emph{No candidates for X:} the target purity is not reached for X even on the calibration share. Vet its
+  uncertain objects, add classified examples, or lower the purity.
+\item \emph{N objects are unlike any labelled object (novel):} look at them; they may be a class the training set
+  lacks. In our test 8 of 50 mergers, a class never seen in training, were flagged novel and 23 uncertain; 19 were
+  still put in a known class.
+\item \emph{Domain shift (AUC):} the new survey looks different (depth, seeing, bands, processing). Expected purities
+  are then optimistic; the random-sample purity is the one to quote.
+\end{itemize}
+
+% =====================================================================================================
+\section{Command-line reference}
+
+With no options \file{adaptive\_ctdbnn.py} opens the window; with a data file it trains and reports without one.
+\opt{--help} prints the full list.
+
+\subsection{adaptive\_ctdbnn.py}
+{\small
+\begin{longtable}{@{}p{0.48\linewidth}p{0.47\linewidth}@{}}
+\toprule
+\bfseries Option & \bfseries Meaning \\
+\midrule\endhead
+\opt{--csv FILE}, \opt{--file FILE} & Train on a table (CSV, FITS, VOTable, ECSV, Parquet, Excel) \\
+\opt{--dataset NAME} & A UCI data set by name (used only when no file is given) \\
+\opt{--target COL}, \opt{--features F1,F2,...} & Target column and features \\
+\opt{--config FILE} & Settings from a JSON file \\
+\opt{--bins N} & Bins per feature (default 128) \\
+\opt{--rounds N}, \opt{--patience N} & Most rounds (20), rounds without improvement (10) \\
+\opt{--samples-per-round N}, \opt{--initial-per-class N} & Most objects added per class per round (25), objects per class to start (5) \\
+\opt{--max-epochs N} & Training epochs per round (100) \\
+\opt{--holdout F} & A share set aside as an external check (default 0) \\
+\opt{--fresh} & Ignore label maps, weights and adaptive state from earlier runs \\
+\opt{--initLH} & Count the likelihoods only, no training \\
+\opt{--model ct|convex|adbnn|cdbnn} & The classifier (default CT-DBNN) \\
+\opt{--backend auto|numba|torch}, \opt{--torch-device D}, \opt{--torch-dtype T} & Compute backend and device \\
+\opt{--likelihood}, \opt{--phase-mode}, \opt{--phase-seed}, \opt{--phase-rate}, \opt{--boost-gain} & Model details \\
+\opt{--images DIR} & Train on a folder of class sub-folders \\
+\opt{--image-features E}, \opt{--image-preset P}, \opt{--image-n-features N}, \opt{--image-labels}, \opt{--image-epochs N} & Image extractor and its settings \\
+\opt{--idbnn-dir DIR}, \opt{--cdbnn-epochs N} & IDBNN clone, autoencoder epochs \\
+\opt{--predict-images DIR}, \opt{--load-model FILE}, \opt{--pipeline FILE}, \opt{--no-mosaics} & Classify new images with a trained or saved model \\
+\opt{--export-predictions F}, \opt{--topcat} & Write every object's prediction; show it in TOPCAT \\
+\opt{--visualize-orthogonality}, \opt{--animate}, \opt{--round-suite}, \opt{--viz-format}, \opt{--viz-dir}, \opt{--open-viz}, \opt{--capture-epochs}, \opt{--animation-objects} & Visualisations \\
+\bottomrule
+\end{longtable}}
+
+\subsection{survey\_query.py}
+{\small
+\begin{longtable}{@{}p{0.50\linewidth}p{0.45\linewidth}@{}}
+\toprule
+\bfseries Command & \bfseries Meaning \\
+\midrule\endhead
+\opt{services} & List the archives and image surveys \\
+\opt{table --service S --name OBJ --radius R} & Cone search (radius in arcmin) \\
+\opt{table --service S --query "..."} or \opt{--query @file.sql} & Your own query; \opt{--limit}, \opt{--catalog}, \opt{--tap-url}, \opt{--out} \\
+\opt{xmatch --table T --catalogue vizier:I/355/gaiadr3 --radius 2} & Cross-match (radius in arcsec) \\
+\opt{cutouts --table T --service legacy --label-col class --id-col objID} & Cutouts; \opt{--size}, \opt{--scale}, \opt{--format}, \opt{--layer}, \opt{--hips}, \opt{--skyview-survey}, \opt{--workers}, \opt{--out-dir} \\
+\bottomrule
+\end{longtable}}
+Services: sdss, gaia, simbad, vizier, irsa, datalab, ned, mast, tap. Image surveys: sdss, legacy, panstarrs, hips,
+skyview.
+
+\subsection{candidate\_selection.py}
+{\small
+\begin{longtable}{@{}p{0.18\linewidth}p{0.77\linewidth}@{}}
+\toprule
+\bfseries Command & \bfseries Main options \\
+\midrule\endhead
+\opt{train LABELLED} & \opt{--label-col}, \opt{--file-col}, \opt{--cutouts}, \opt{--members}, \opt{--columns}, \opt{--preset}, \opt{--purity}, \opt{--bins}, \opt{--rounds}, \opt{--n-features}, \opt{--calibration-share} (0.25), \opt{--out} \\
+\opt{select} & \opt{--model}, \opt{--catalogue}, \opt{--cutouts} or \opt{--fields} with \opt{--ra --dec} (or \opt{--x --y}), \opt{--size}, \opt{--purity}, \opt{--no-prior-shift}, \opt{--out-dir}, \opt{--per-class}, \opt{--topcat} \\
+\opt{update} & \opt{--model}, \opt{--verdicts} \\
+\bottomrule
+\end{longtable}}
+LABELLED is a folder of class sub-folders, or a catalogue with \opt{--label-col} (with \opt{--cutouts} for images, or
+\opt{--columns} alone for a catalogue). \opt{--fields} cuts stamps from large FITS images (with WCS) or ordinary
+images (with pixel positions).
+
+\subsection{Other}
+\begin{itemize}
+\item \opt{python survey\_workbench.py} opens the Survey Workbench alone.
+\item \opt{python prediction\_mosaic.py table.csv --images DIR} makes PDF mosaics of any predictions table.
+\item \opt{python dbnn\_env.py} checks and installs the packages.
+\end{itemize}
+
+% =====================================================================================================
+\section{The tutorial notebook and reproducibility}
+
+\file{CT\_DBNN\_Tutorials.ipynb} runs exactly what \file{adaptive\_ctdbnn.py} runs, so a result in the notebook can
+be reproduced in the window or on the command line.
+\begin{itemize}
+\item \textbf{Same defaults:} the notebook imports \opt{ADAPTIVE\_DEFAULTS} and \opt{CORE\_DEFAULTS}. Its settings
+  left at None (ROUNDS, PATIENCE, PER\_ROUND, INITIAL\_PER\_CLASS, EPOCHS, BINS) take the module's values.
+\item \textbf{Same image features:} the images are written as one folder per class and read by
+  \opt{dbnn\_models.extract\_image\_features}, the function behind Image Folder and \opt{--images}. The extractor
+  names are the module's: pretrained, vicreg, descriptors, pixels, cdbnn.
+\item \textbf{The equivalent command:} every run prints the command line that reproduces it, and saves its model
+  with the extractor, so Predict Images works on it.
+\item \textbf{Memory:} \opt{MEMORY\_GB} is the budget for one model (default 10, for Colab's standard runtime). A run
+  that needs fewer bins than the module would use says it is not the module's result.
+\item \textbf{Checked:} for Wine and the scikit-learn digits with two extractors, the notebook and the command line
+  gave the same accuracy, training set size and rounds.
+\end{itemize}
+The notebook has five parts: the theory, tables (synthetic problems, penguins, banknotes, Wine, HTRU2, MAGIC, dry
+beans, SDSS), images (digits, shapes, synthetic galaxies, MedMNIST, Olivetti faces, Fashion-MNIST, Galaxy10), the
+comparison with other tools and published results, and candidate selection on a simulated survey.
+
+% =====================================================================================================
+\section{Troubleshooting}
+
+Most problems come from a stopping rule, a missing file beside a model, or the network.
+
+{\small
+\begin{longtable}{@{}p{0.27\linewidth}p{0.30\linewidth}p{0.38\linewidth}@{}}
+\toprule
+\bfseries What you see & \bfseries Why & \bfseries What to do \\
+\midrule\endhead
+The run stops well before the rounds you set & Patience (10 rounds without improvement), or nothing left to learn & Read the stop reason on the last line; raise Patience with the rounds \\
+Accuracy 1.000 with a large training set & At 128 bins adaptive learning adds objects until few are wrong & Judge the features by the training-set size; lower the bins for small tables \\
+``Adaptive state file not found'' & Older models: the state file carries the data set's name & Fixed: the state file saved with the \file{.bin} is found, or the \file{.bin} is loaded alone \\
+Predict Images asks for a pipeline & No \file{\_pipeline.pkl} beside the model & Choose the one in \file{features\_work/} from the training run \\
+Image Run did not train & Run on a waiting folder only extracts the features & Check the settings and press Run again \\
+``Packages \ldots\ missing'' at start & A package is not installed & It is installed on the fly; if pip may not write there, \file{\textasciitilde/.dbnn-venv} is used \\
+GPU not used & CPU-only PyTorch, or the backend set to numba & Start again: the CUDA build is installed when \texttt{nvidia-smi} finds a GPU; set Backend to auto \\
+Memory runs out & Many features and classes at 128 bins & Fewer bins, fewer features, or a machine with more memory \\
+A query fails with a network error & The archive is down, or a firewall blocks it & Try again; SIMBAD and VizieR fall back to mirrors; check the proxy \\
+Cutouts with status ``no image'' & The position is outside the survey & Choose another survey (Pan-STARRS: Dec $> -30^\circ$; SDSS: its footprint) \\
+``No candidates for X'' & The target purity is not reached for X & Vet its uncertain objects, add classified examples, or lower the purity \\
+Expected purity much higher than the vetted one & Domain shift between the surveys & Quote the vetted purity; add classified objects from the new survey \\
+\bottomrule
+\end{longtable}}
+
+% =====================================================================================================
+\section{Recent changes}
+
+{\small
+\begin{longtable}{@{}p{0.16\linewidth}p{0.79\linewidth}@{}}
+\toprule
+\bfseries Version & \bfseries Changes \\
+\midrule\endhead
+2026.12.31.4 & Survey Workbench window; \file{survey\_query.py} (archives, cross-match, cutouts); candidate selection on catalogue columns, images, or both; SIMBAD and VizieR mirrors \\
+2026.12.31.3 & Candidate calibration on a set-aside share (calibration\_share, default 0.25) \\
+2026.12.31.2 & Stop at the end of the epoch; Run on images extracts, then waits; packages installed on the fly with GPU detection; backend auto \\
+2026.12.31.1 & One set of defaults for window, command line and notebook (25 objects per class per round); \opt{--initial-per-class} \\
+2026.12.30.3 & Data-tab Epochs drives training for every run; separate Extractor epochs; typed settings kept over saved files \\
+2026.12.30.2 & Start Fresh Training follows Run for tables and images \\
+2026.12.30.1 & Models load whatever their file name, or from the \file{.bin} alone; Predict Images can load a model first \\
+2026.12.26.1 & Stop reason printed; the window's round settings applied at every run; \opt{--patience} \\
+2026.12.25.6 & Run button; image bin floor \bfloor; Predict Images; PDF mosaics of predictions, training and test images \\
+\bottomrule
+\end{longtable}}
+
+\end{document}

@@ -27,7 +27,7 @@ Morphology (preset="morphology", e.g. spirals against rings in galaxies):
     not). They need no training and are readable: a ring shows as a bump in the radial profile with little
     m = 2 power, a spiral as strong m = 2 power whose phase winds.
 """
-__version__ = "2026.12.24.5"
+__version__ = "2026.12.25.4"
 
 import os
 import time
@@ -53,6 +53,41 @@ def _log(msg, log):
 
 
 # ------------------------------------------------------------------------------------------------ images
+def read_image_file(p):
+    """One image file (PNG/JPEG/TIFF/..., .npy or FITS) -> float32 H x W x C in 0..1."""
+    from PIL import Image
+    if p.lower().endswith(".npy"):
+        a = np.load(p).astype(np.float32)
+    elif p.lower().endswith((".fits", ".fit", ".fts")):
+        from astropy.io import fits
+        a = np.asarray(fits.getdata(p), np.float32)
+        a = a if a.ndim == 2 else a[0]
+    else:
+        im = Image.open(p)
+        a = np.asarray(im.convert("RGB") if im.mode not in ("L", "I;16", "I", "F") else im, np.float32)
+    a = np.nan_to_num(a)
+    lo, hi = np.percentile(a, [0.5, 99.9]) if a.max() > 255 or a.min() < 0 else (0.0, 255.0)
+    a = np.clip((a - lo) / max(hi - lo, 1e-12), 0, 1)
+    return a[..., None] if a.ndim == 2 else a
+
+
+def stack_images(arrays, size=None):
+    """List of H x W x C float images -> one array N x size x size x C (resized where needed)."""
+    from PIL import Image
+    shapes = pd.Series([a.shape[:2] for a in arrays]).value_counts()
+    size = shapes.index[0] if size is None else ((size, size) if np.isscalar(size) else tuple(size))
+    ch = max(a.shape[2] for a in arrays)
+    out = np.zeros((len(arrays), size[0], size[1], ch), np.float32)
+    for i, a in enumerate(arrays):
+        if a.shape[2] != ch:
+            a = np.repeat(a, ch, axis=2)
+        if a.shape[:2] != size:
+            a = np.stack([np.asarray(Image.fromarray(a[..., k]).resize(size[::-1], Image.BILINEAR))
+                          for k in range(ch)], axis=2)
+        out[i] = a
+    return out
+
+
 def read_image_folder(image_dir, size=None, log=print):
     """Images in class-named sub-folders (image_dir/<class>/...) -> (images float32 N x H x W x C in 0..1,
     class names per image, file paths). Images of different sizes are resized to `size` (default: the
@@ -197,13 +232,15 @@ def _load_pretrained(name, log):
                        + "\n  ".join(tried))
 
 
-def pretrained_embeddings(imgs, preset="general", network="dinov2_vits14", batch=64, device=None, log=print):
-    """Frozen pretrained network -> one embedding per image (averaged over rotations for 'morphology')."""
+def pretrained_embeddings(imgs, preset="general", network="dinov2_vits14", batch=64, device=None, log=print,
+                          loaded=None):
+    """Frozen pretrained network -> one embedding per image (averaged over rotations for 'morphology').
+    loaded: the result of _load_pretrained, to reuse a network already in memory."""
     import torch
     import torch.nn.functional as F
     cfg = PRESETS[preset] if isinstance(preset, str) else preset
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    net, size, mean, std, used = _load_pretrained(network, log)
+    net, size, mean, std, used = loaded or _load_pretrained(network, log)
     net = net.to(device).eval()
     x = _prepare(imgs, cfg)
     mean = torch.tensor(mean).view(1, 3, 1, 1)
@@ -272,8 +309,25 @@ def _supcon_loss(h, y, tau=0.2):
     return -((logp * pos).sum(1)[has] / pos.sum(1)[has]).mean()
 
 
+def embed_with_encoder(enc, imgs, preset="general", size=64, device=None):
+    """Embeddings of images from a trained VICReg encoder (averaged over the preset's rotations)."""
+    import torch
+    import torch.nn.functional as F
+    cfg = PRESETS[preset] if isinstance(preset, str) else preset
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    enc = enc.to(device).eval()
+    x = _prepare(imgs, cfg)
+    x = F.interpolate(x, size=(size, size), mode="bilinear", align_corners=False) if x.shape[-1] != size else x
+    out = []
+    with torch.no_grad():
+        for s in range(0, len(x), 256):
+            views = _tta_views(x[s:s + 256], cfg)
+            out.append((sum(enc(v.to(device)).cpu() for v in views) / len(views)).numpy())
+    return np.concatenate(out)
+
+
 def vicreg_embeddings(imgs, labels=None, preset="general", epochs=None, size=64, width=32, batch=128,
-                      supervised_weight=1.0, lr=2e-3, device=None, seed=0, log=print):
+                      supervised_weight=1.0, lr=2e-3, device=None, seed=0, log=print, return_encoder=False):
     """Train a small CNN on these images by VICReg (plus supervised contrast where labels are given) and
     return one embedding per image (averaged over rotations for 'morphology'). labels: None, or one class
     index per image with -1 for unlabelled images."""
@@ -326,7 +380,7 @@ def vicreg_embeddings(imgs, labels=None, preset="general", epochs=None, size=64,
             out.append((sum(enc(v.to(device)).cpu() for v in views) / len(views)).numpy())
     E = np.concatenate(out)
     _log(f"VICReg embeddings: {E.shape[1]} numbers per image, {len(views)} view(s) averaged", log)
-    return E
+    return (E, enc.cpu()) if return_encoder else E
 
 
 # ------------------------------------------------------------------------------------------------ morphology
@@ -448,15 +502,123 @@ def reduce_embeddings(E, labels=None, n_features=16, method="pca"):
     return np.hstack([L, extra]), [f"ld{j + 1}" for j in range(nl)] + [f"pc{j + 1}" for j in range(extra.shape[1])]
 
 
+# ------------------------------------------------------------------------------------------------ frozen pipeline
+class FeaturePipeline:
+    """A feature extractor fitted once on the labelled images and then applied unchanged to new images, so that
+    a new survey's objects get exactly the features the classifier learned from: the same network (frozen
+    pretrained, or the VICReg encoder trained here), the same whitening (and discriminant directions), the
+    same morphology descriptors. Also gives a 'novelty space' (whitened principal components of the raw
+    embedding) in which distances to the labelled objects say how familiar a new object is.
+    method: 'pretrained', 'vicreg', 'descriptors' (the morphology descriptors alone) or 'pixels' (whitened
+    principal components of the stretched pixels; no network, a cheap baseline)."""
+
+    def __init__(self, method="pretrained", preset="general", n_features=16, network="dinov2_vits14",
+                 epochs=None, use_labels=False, novelty_dims=32, size=64):
+        self.method, self.preset, self.n_features = method, preset, n_features
+        self.network, self.epochs, self.use_labels = network, epochs, use_labels
+        self.novelty_dims, self.size = novelty_dims, size
+        self.encoder = None            # VICReg encoder (pickled with the pipeline)
+        self._net = None               # pretrained network (reloaded, not pickled)
+        self.network_used = None
+
+    def __getstate__(self):
+        d = dict(self.__dict__)
+        d["_net"] = None
+        return d
+
+    # ---- embeddings
+    def _embed(self, imgs, labels=None, fit=False, log=print):
+        if self.method == "descriptors":
+            return morphology_descriptors(imgs, preset="morphology").values.astype(np.float64)
+        if self.method == "pixels":     # the stretched pixels themselves (a cheap member needing no network)
+            import torch.nn.functional as F
+            x = _prepare(imgs, PRESETS[self.preset])
+            x = F.interpolate(x, size=(32, 32), mode="bilinear", align_corners=False) if x.shape[-1] != 32 else x
+            return x.reshape(len(x), -1).numpy().astype(np.float64)
+        if self.method == "pretrained":
+            if self._net is None:
+                self._net = _load_pretrained(self.network_used or self.network, log)
+            E, used = pretrained_embeddings(imgs, self.preset, loaded=self._net, log=log)
+            self.network_used = used
+            return E
+        if self.method == "vicreg":
+            if fit:
+                E, self.encoder = vicreg_embeddings(imgs, labels if self.use_labels else None, self.preset,
+                                                    epochs=self.epochs, size=self.size, log=log,
+                                                    return_encoder=True)
+                return E
+            return embed_with_encoder(self.encoder, imgs, self.preset, size=self.size)
+        raise ValueError(f"unknown method {self.method!r}")
+
+    def fit_transform(self, imgs, labels=None, log=print):
+        """Fit on the labelled images; returns (features DataFrame, novelty coordinates)."""
+        from sklearn.decomposition import PCA
+        from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+        lab = None if labels is None else np.asarray(labels)
+        E = self._embed(imgs, lab, fit=True, log=log)
+        self.mu_, self.sd_ = E.mean(0), E.std(0) + 1e-9
+        Es = (E - self.mu_) / self.sd_
+        self.nov_pca_ = PCA(min(self.novelty_dims, Es.shape[1], len(Es) - 1), whiten=True, random_state=0).fit(Es)
+        if self.method == "descriptors":
+            self.columns_ = list(MORPHOLOGY_NAMES)
+            return pd.DataFrame(E.astype(np.float32), columns=self.columns_), self.nov_pca_.transform(Es)
+        add = PRESETS[self.preset]["descriptors"]
+        n_deep = max(4, self.n_features - (len(MORPHOLOGY_NAMES) if add else 0))
+        tag = (self.network_used or "net").split("_")[0] if self.method == "pretrained" else self.method
+        if self.use_labels and lab is not None:
+            self.pca_ = PCA(min(64, Es.shape[1], len(Es) - 1), whiten=True, random_state=0).fit(Es)
+            P = self.pca_.transform(Es)
+            m = lab >= 0
+            nl = min(len(np.unique(lab[m])) - 1, n_deep)
+            self.lda_ = LinearDiscriminantAnalysis(n_components=nl).fit(P[m], lab[m])
+            L = self.lda_.transform(P)
+            self.lda_mu_, self.lda_sd_ = L.mean(0), L.std(0) + 1e-9
+            self.n_extra_ = max(0, n_deep - nl)
+            names = [f"ld{j + 1}" for j in range(nl)] + [f"pc{j + 1}" for j in range(self.n_extra_)]
+        else:
+            self.pca_ = PCA(min(n_deep, Es.shape[1], len(Es) - 1), whiten=True, random_state=0).fit(Es)
+            self.lda_ = None
+            names = [f"pc{j + 1}" for j in range(self.pca_.n_components_)]
+        self.add_descriptors_ = add
+        self.columns_ = [f"{tag}_{c}" for c in names] + (list(MORPHOLOGY_NAMES) if add else [])
+        return self._features(imgs, Es), self.nov_pca_.transform(Es)
+
+    def _features(self, imgs, Es):
+        P = self.pca_.transform(Es)
+        if self.lda_ is not None:
+            L = (self.lda_.transform(P) - self.lda_mu_) / self.lda_sd_
+            Z = np.hstack([L, P[:, :self.n_extra_]])
+        else:
+            Z = P
+        df = pd.DataFrame(Z.astype(np.float32), columns=self.columns_[:Z.shape[1]])
+        if self.add_descriptors_:
+            df = pd.concat([df, morphology_descriptors(imgs, preset=self.preset)], axis=1)
+        return df
+
+    def transform(self, imgs, log=print):
+        """New images -> (features DataFrame with the fitted columns, novelty coordinates)."""
+        E = self._embed(imgs, fit=False, log=log)
+        Es = (E - self.mu_) / self.sd_
+        if self.method == "descriptors":
+            return pd.DataFrame(E.astype(np.float32), columns=self.columns_), self.nov_pca_.transform(Es)
+        return self._features(imgs, Es), self.nov_pca_.transform(Es)
+
+
 # ------------------------------------------------------------------------------------------------ one call
 def extract(imgs, method="pretrained", labels=None, use_labels=False, preset="general", n_features=16,
             network="dinov2_vits14", epochs=None, descriptors=None, log=print):
-    """Images -> feature DataFrame for CT-DBNN (no target column). method: 'pretrained' or 'vicreg'.
+    """Images -> feature DataFrame for CT-DBNN (no target column). method: 'pretrained', 'vicreg',
+    'descriptors' (the morphology numbers only) or 'pixels' (whitened PCA of the stretched pixels).
     labels: class index per image (-1 = unknown); used only if use_labels (LDA for 'pretrained', LDA and
     supervised contrast for 'vicreg'). descriptors: add the morphology descriptors (default: the preset's)."""
     cfg = PRESETS[preset]
     lab = None if labels is None else np.asarray(labels)
     t0 = time.time()
+    if method in ("descriptors", "pixels"):            # no network: morphology numbers, or whitened pixel PCA
+        pipe = FeaturePipeline(method, preset, n_features, use_labels=use_labels)
+        F, _ = pipe.fit_transform(imgs, lab, log=log)
+        _log(f"{method} features: {F.shape[1]} columns for {len(F):,} images ({time.time() - t0:.0f} s)", log)
+        return F.reset_index(drop=True)
     if method == "pretrained":
         E, used = pretrained_embeddings(imgs, preset, network=network, log=log)
         tag = used.split("_")[0]
@@ -464,7 +626,7 @@ def extract(imgs, method="pretrained", labels=None, use_labels=False, preset="ge
         E = vicreg_embeddings(imgs, lab if use_labels else None, preset, epochs=epochs, log=log)
         tag = "vicreg"
     else:
-        raise ValueError(f"unknown method {method!r}: 'pretrained' or 'vicreg'")
+        raise ValueError(f"unknown method {method!r}: 'pretrained', 'vicreg', 'descriptors' or 'pixels'")
     add = cfg["descriptors"] if descriptors is None else descriptors
     n_deep = n_features - (len(MORPHOLOGY_NAMES) if add else 0)
     n_deep = max(4, n_deep)
@@ -476,6 +638,32 @@ def extract(imgs, method="pretrained", labels=None, use_labels=False, preset="ge
     return df
 
 
+
+# ------------------------------------------------------------------------------------------------ bins for images
+IMAGE_COMPLEXITY_MEASURES = ("pixels", "pixels_x_channels")
+
+
+def image_complexity(imgs, measure="pixels"):
+    """A complexity measure N of an image set, used to set the bins per feature of CT-DBNN on its features.
+    'pixels': pixels per image (height x width); 'pixels_x_channels': height x width x bands. imgs may be an
+    array (n, h, w[, c]) or a shape tuple (h, w[, c])."""
+    shp = tuple(imgs) if isinstance(imgs, (tuple, list)) and all(np.isscalar(v) for v in imgs) else np.shape(imgs)[1:]
+    h, w = int(shp[0]), int(shp[1])
+    c = int(shp[2]) if len(shp) > 2 else 1
+    if measure == "pixels":
+        return h * w
+    if measure == "pixels_x_channels":
+        return h * w * c
+    raise ValueError(f"unknown complexity measure {measure!r}; use one of {IMAGE_COMPLEXITY_MEASURES}")
+
+
+def min_image_bins(imgs, measure="pixels"):
+    """The least bins per feature for CT-DBNN on features of these images: ceil(sqrt(N)), N = image_complexity.
+    64 x 64 images -> 64 bins; 28 x 28 -> 28; 8 x 8 -> 8. Fine bins need many objects per class: each pair map
+    has bins^2 cells, so with few hundred objects per class most cells hold no object; check the result with
+    cross-validation (tutorial_tools.bin_scan) before trusting it."""
+    return int(np.ceil(np.sqrt(image_complexity(imgs, measure))))
+
 def extract_folder(image_dir, method="pretrained", preset="general", n_features=16, use_labels=False,
                    network="dinov2_vits14", epochs=None, out_csv=None, size=None, log=print):
     """Image folder (one sub-folder per class) -> feature table CSV with a 'target' column (the class
@@ -484,60 +672,138 @@ def extract_folder(image_dir, method="pretrained", preset="general", n_features=
     imgs, names, paths = read_image_folder(image_dir, size=size, log=log)
     classes = sorted(set(names))
     lab = np.array([classes.index(c) for c in names])
-    df = extract(imgs, method, labels=lab, use_labels=use_labels, preset=preset, n_features=n_features,
-                 network=network, epochs=epochs, log=log)
+    # a fitted pipeline (network, whitening, descriptors), saved so that new images get exactly these features
+    pipe = FeaturePipeline(method, preset, n_features, network=network, epochs=epochs, use_labels=use_labels)
+    df, _ = pipe.fit_transform(imgs, lab, log=log)
+    df = df.reset_index(drop=True)
+    pipe.train_shape_ = tuple(np.shape(imgs)[1:])
     df["target"] = names
     out_csv = out_csv or os.path.join(os.getcwd(), f"{os.path.basename(os.path.normpath(image_dir))}_{method}"
                                                    f"_{preset}_features.csv")
     df.to_csv(out_csv, index=False)
+    import pickle
+    with open(out_csv[:-4] + "_pipeline.pkl", "wb") as fh:
+        pickle.dump(pipe, fh)
     # the image behind each row (same order), kept beside the table so the table stays all numbers + target
     pd.DataFrame({"row": np.arange(len(paths)), "file": [os.path.relpath(p, image_dir) for p in paths],
                   "target": names}).to_csv(out_csv[:-4] + "_files.csv", index=False)
+    # image size and the least bins per feature (sqrt of the pixels per image), for the wrapper and GUI
+    import json
+    with open(out_csv[:-4] + "_image_info.json", "w") as fh:
+        json.dump({"shape": list(np.shape(imgs)[1:]), "pixels": image_complexity(imgs, "pixels"),
+                   "min_bins": min_image_bins(imgs, "pixels")}, fh)
     _log(f"features written: {out_csv} ({len(df):,} images, {df.shape[1] - 1} features; image of each row in "
-         f"{os.path.basename(out_csv[:-4])}_files.csv)", log)
+         f"{os.path.basename(out_csv[:-4])}_files.csv; the fitted extractor in "
+         f"{os.path.basename(out_csv[:-4])}_pipeline.pkl, for predictions on new images)", log)
     return out_csv, "target"
 
 
+def pipeline_for(features_csv):
+    """The saved extractor of a feature table made by extract_folder (None if there is none)."""
+    p = features_csv[:-4] + "_pipeline.pkl"
+    return p if os.path.exists(p) else None
+
+
+def read_images_for_prediction(path, shape=None, log=print):
+    """New images to predict: a folder with class sub-folders (the true classes are kept, to measure accuracy),
+    a folder of image files, or one image file. Returns (images N x H x W x C, true class per image or None,
+    file paths). shape: the (H, W[, C]) of the training images; new images are resized and given the same
+    number of bands."""
+    has_classes = os.path.isdir(path) and any(
+        os.path.isdir(os.path.join(path, d)) and not d.startswith(".") for d in os.listdir(path))
+    if has_classes:
+        imgs, truth, paths = read_image_folder(path, size=None if shape is None else tuple(shape[:2]), log=log)
+    else:
+        files = [path] if os.path.isfile(path) else sorted(
+            os.path.join(path, f) for f in os.listdir(path) if f.lower().endswith(IMAGE_EXT))
+        if not files:
+            raise ValueError(f"no images in {path}")
+        arrays = [read_image_file(f) for f in files]
+        imgs = stack_images(arrays, size=None if shape is None else tuple(shape[:2]))
+        truth, paths = None, files
+    imgs = np.asarray(imgs, np.float32)
+    if imgs.ndim == 3:
+        imgs = imgs[..., None]
+    if shape is not None and len(shape) > 2 and imgs.shape[3] != shape[2]:
+        imgs = imgs.mean(3, keepdims=True) if shape[2] == 1 else np.repeat(imgs[..., :1], shape[2], axis=3)
+    return imgs, truth, paths
+
+
+def features_for_prediction(path, pipeline_pkl, out_csv=None, log=print):
+    """New images -> feature table with the saved extractor (the same columns the classifier was trained on),
+    plus 'file' and, when the images sit in class sub-folders, 'true_class'. Returns (csv_path, has_truth)."""
+    import pickle
+    with open(pipeline_pkl, "rb") as fh:
+        pipe = pickle.load(fh)
+    imgs, truth, paths = read_images_for_prediction(path, getattr(pipe, "train_shape_", None), log=log)
+    F, _ = pipe.transform(imgs, log=log)
+    F = F.reset_index(drop=True)
+    F["file"] = [os.path.relpath(p, path) if os.path.isdir(path) else os.path.basename(p) for p in paths]
+    if truth is not None:
+        F["true_class"] = truth
+    out_csv = out_csv or os.path.join(os.getcwd(), f"{os.path.basename(os.path.normpath(path))}_to_predict_features.csv")
+    F.to_csv(out_csv, index=False)
+    _log(f"{len(F):,} images -> {F.shape[1] - 1 - (truth is not None)} features with the saved {pipe.method} "
+         f"extractor: {out_csv}", log)
+    return out_csv, truth is not None
+
+
 # ------------------------------------------------------------------------------------------------ test images
-def synthetic_galaxies(per_class=200, size=64, seed=0):
-    """Toy galaxy images for morphology tests: elliptical, spiral (two logarithmic arms), ring (bulge + ring)
-    and barred spiral, each at a random orientation, inclination, size, handedness and pitch, blurred by
-    'seeing' and with noise. Returns (uint8 images N x size x size, labels, class names)."""
+ALL_GALAXY_CLASSES = ["elliptical", "spiral", "ring", "barred spiral", "merger"]
+
+
+def synthetic_galaxies(per_class=200, size=64, seed=0, classes=None, counts=None, noise=0.03,
+                       seeing=(0.8, 1.4)):
+    """Toy galaxy images for morphology tests: elliptical, spiral (two logarithmic arms), ring (bulge + ring),
+    barred spiral and merger (two overlapping galaxies), each at a random orientation, inclination, size,
+    handedness and pitch, blurred by 'seeing' and with noise. classes: which classes (default the first
+    four); counts: {class: number} instead of per_class; noise and seeing (Gaussian sigma range, pixels) can be
+    changed to imitate another survey. Returns (uint8 images N x size x size, labels, class names)."""
     from scipy.ndimage import gaussian_filter
     rng = np.random.default_rng(seed)
-    names = ["elliptical", "spiral", "ring", "barred spiral"]
+    names = list(classes or ALL_GALAXY_CLASSES[:4])
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float64) - (size - 1) / 2
+
+    def galaxy(c, dx, dy, scale_mult=1.0):
+        pa, q = rng.uniform(0, np.pi), rng.uniform(0.55, 1.0)
+        sc = rng.uniform(0.75, 1.15) * size / 64 * scale_mult
+        xr = ((xx - dx) * np.cos(pa) + (yy - dy) * np.sin(pa)) / sc
+        yr = (-(xx - dx) * np.sin(pa) + (yy - dy) * np.cos(pa)) / sc / q
+        r = np.hypot(xr, yr) + 1e-6
+        phi = np.arctan2(yr, xr)
+        bulge = np.exp(-(r / rng.uniform(2.0, 3.5)) ** 0.7)
+        disc = np.exp(-r / rng.uniform(6, 9))
+        if c == "elliptical":
+            return np.exp(-(r / rng.uniform(3, 6)) ** 0.5) * 1.5
+        img = rng.uniform(0.4, 0.9) * bulge
+        if c in ("spiral", "barred spiral"):
+            pitch = np.deg2rad(rng.uniform(12, 30)) * rng.choice([-1, 1])
+            img = img + disc * (1 + rng.uniform(0.7, 1.0) * np.cos(2 * (phi - np.log(r) / np.tan(pitch)))) * (r > 3)
+        if c == "ring":
+            r0 = rng.uniform(9, 15)
+            img = img + 0.25 * disc + rng.uniform(0.5, 0.9) * np.exp(-0.5 * ((r - r0) / rng.uniform(1.2, 2.2)) ** 2)
+        if c == "barred spiral":
+            lb = rng.uniform(6, 10)
+            img = img + rng.uniform(0.8, 1.2) * np.exp(-0.5 * ((xr / lb) ** 2 + (yr / 1.5) ** 2))
+        return img
+
     imgs, labs = [], []
-    for c in range(4):
-        for _ in range(per_class):
-            pa, q = rng.uniform(0, np.pi), rng.uniform(0.55, 1.0)
-            sc = rng.uniform(0.75, 1.15) * size / 64
+    for ci, c in enumerate(names):
+        for _ in range(int((counts or {}).get(c, per_class))):
             dx, dy = rng.normal(0, 1.0, 2)
-            xr = ((xx - dx) * np.cos(pa) + (yy - dy) * np.sin(pa)) / sc
-            yr = (-(xx - dx) * np.sin(pa) + (yy - dy) * np.cos(pa)) / sc / q
-            r = np.hypot(xr, yr) + 1e-6
-            phi = np.arctan2(yr, xr)
-            bulge = np.exp(-(r / rng.uniform(2.0, 3.5)) ** 0.7)
-            disc = np.exp(-r / rng.uniform(6, 9))
-            if c == 0:
-                img = np.exp(-(r / rng.uniform(3, 6)) ** 0.5) * 1.5
+            if c == "merger":
+                sep = rng.uniform(7, 13) * size / 64
+                ang = rng.uniform(0, 2 * np.pi)
+                kinds = rng.choice(["elliptical", "spiral"], 2)
+                img = galaxy(kinds[0], dx - sep / 2 * np.cos(ang), dy - sep / 2 * np.sin(ang), 0.8) + \
+                    rng.uniform(0.5, 1.0) * galaxy(kinds[1], dx + sep / 2 * np.cos(ang), dy + sep / 2 * np.sin(ang), 0.7)
             else:
-                img = rng.uniform(0.4, 0.9) * bulge
-                if c in (1, 3):
-                    pitch = np.deg2rad(rng.uniform(12, 30)) * rng.choice([-1, 1])
-                    arms = 1 + rng.uniform(0.7, 1.0) * np.cos(2 * (phi - np.log(r) / np.tan(pitch)))
-                    img = img + disc * arms * (r > 3)
-                if c == 2:
-                    r0 = rng.uniform(9, 15)
-                    img = img + 0.25 * disc + rng.uniform(0.5, 0.9) * np.exp(-0.5 * ((r - r0) / rng.uniform(1.2, 2.2)) ** 2)
-                if c == 3:
-                    lb = rng.uniform(6, 10)
-                    img = img + rng.uniform(0.8, 1.2) * np.exp(-0.5 * ((xr / lb) ** 2 + (yr / 1.5) ** 2))
-            img = gaussian_filter(img, rng.uniform(0.8, 1.4))
+                img = galaxy(c, dx, dy)
+            img = gaussian_filter(img, rng.uniform(*seeing))
             img = img / img.max() * rng.uniform(0.6, 1.0)
-            img = img + rng.normal(0, 0.03, img.shape)
+            img = img + rng.normal(0, noise, img.shape)
             imgs.append(np.clip(np.sqrt(np.clip(img, 0, None)) * 255, 0, 255).astype(np.uint8))
-            labs.append(c)
+            labs.append(ci)
     imgs, labs = np.array(imgs), np.array(labs)
     order = rng.permutation(len(labs))
     return imgs[order], labs[order], names
