@@ -43,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 
-__version__ = "2027.01.01.6"
+__version__ = "2027.01.01.7"
 
 # SDSS release on SkyServer (cumulative; DR20, July 2026). Set DBNN_SDSS_RELEASE=dr18 (etc.) to use another.
 import os as _os
@@ -524,6 +524,63 @@ def crossmatch(df, catalogue="vizier:I/355/gaiadr3", radius_arcsec=2.0, ra_col=N
     return res.drop(columns="_row").reset_index(drop=True)
 
 
+GAIA_CACHE = "gaia_xmatch_cache"     # finished batches, so that a rerun resumes instead of starting over
+
+
+def _esa_job(url, adql, upload, log, tries=5):
+    """One batch at ESA's Gaia archive, always as an asynchronous job: anonymous synchronous queries stop after
+    30 s and then return at most 2,000 rows; asynchronous jobs run up to 90 min and return up to 3,000,000 rows.
+    A busy archive (HTTP 503, time-outs) is retried after 30 s, 1, 2 and 4 minutes."""
+    pyvo, = need("pyvo", log=log)
+    svc = pyvo.dal.TAPService(url)
+    wait = 30
+    for k in range(tries):
+        try:
+            return _tap_async(svc, adql, {"uploads": upload}, log, timeout=5400)
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            busy = any(t in msg.lower() for t in ("503", "502", "504", "timeout", "timed out", "connection",
+                                                   "unavailable", "max retries", "aborted"))
+            if not busy or k == tries - 1:
+                raise
+            _log(f"   ESA busy ({msg[:90]}); trying this batch again in {wait} s", log)
+            time.sleep(wait)
+            wait *= 2
+
+
+def _esa_batches(url, adql, up, key_cols, chunk, what, log):
+    """Send the uploaded table in batches, each kept on disk in GAIA_CACHE once done (keyed by its content), so
+    that after a failure a rerun skips the finished batches."""
+    import hashlib
+    table, = need("astropy.table", log=log)
+    os.makedirs(GAIA_CACHE, exist_ok=True)
+    parts, t0, n = [], time.time(), len(up)
+    nb = (n + chunk - 1) // chunk
+    for b, a in enumerate(range(0, n, chunk), 1):
+        sub = up.iloc[a:a + chunk]
+        key = hashlib.sha1((adql + sub[key_cols].to_csv(index=False)).encode()).hexdigest()[:16]
+        path = os.path.join(GAIA_CACHE, f"{key}.csv")
+        if os.path.exists(path):
+            d = pd.read_csv(path)
+            _log(f"   batch {b}/{nb}: {len(d):,} matches (from the cache)", log)
+        else:
+            sub_up = sub.copy()
+            sub_up["rowid"] = np.arange(len(sub_up))          # ids within the batch, mapped back below
+            d = _esa_job(url, adql, {"t": table.Table.from_pandas(sub_up)}, log)
+            d.columns = [c.lower() for c in d.columns]
+            d["rowid"] = sub["rowid"].values[d["rowid"].astype(int).values]
+            if len(d) == 2000:
+                _log(f"   ⚠️ batch {b}: exactly 2,000 rows - ESA's cut for slow queries; this batch may be "
+                     "incomplete (delete its file in gaia_xmatch_cache and run again)", log)
+            d.to_csv(path, index=False)
+            _log(f"   batch {b}/{nb}: {len(d):,} matches   {min(a + chunk, n):,} / {n:,} {what}   "
+                 f"{time.time() - t0:.0f} s", log)
+        parts.append(d)
+    m = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["rowid", "angdist"])
+    m.columns = [c.lower() for c in m.columns]
+    return m
+
+
 def _gaia_assemble(src, m, log):
     m.columns = [c.lower() for c in m.columns]
     m = m.sort_values("angdist").drop_duplicates("rowid")
@@ -549,12 +606,8 @@ def _gaia_by_sdss_objid(src, ids, radius_arcsec, chunk, log):
             f"WHERE x.angular_distance <= {float(radius_arcsec)}")
     url = SERVICES["gaia"].url
     _log(f"🔗 Gaia DR3 (ESA archive), by SDSS objID through gaiadr3.sdssdr13_best_neighbour: {len(up):,} objects, "
-         f"pairs within {radius_arcsec}″", log)
-    parts = []
-    for a in range(0, len(up), chunk):
-        parts.append(_tap(url, adql, None, log, upload={"t": table.Table.from_pandas(up.iloc[a:a + chunk])}))
-        _log(f"   {min(a + chunk, len(up)):,} / {len(up):,} objects", log)
-    m = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["rowid", "angdist"])
+         f"pairs within {radius_arcsec}″, batches of {chunk:,} as asynchronous jobs", log)
+    m = _esa_batches(url, adql, up, ["objid"], chunk, "objects", log)
     return _gaia_assemble(src, m, log)
 
 
@@ -583,7 +636,7 @@ def gaia_crossmatch(df, radius_arcsec=1.0, ra_col=None, dec_col=None, chunk=None
     oid = find_column(src, ("objid", "objID", "bestobjid", "sdss_objid", "objid_sdss"))
     ids = pd.to_numeric(src[oid], errors="coerce") if oid else None
     if oid is not None and ids.notna().mean() > 0.9 and (ids.dropna() > 1e17).all():
-        return _gaia_by_sdss_objid(src, ids, radius_arcsec, chunk or 20000, log)
+        return _gaia_by_sdss_objid(src, ids, radius_arcsec, chunk or 50000, log)
     pos = pd.DataFrame({"rowid": np.arange(len(src)), "ra": pd.to_numeric(src[ra_col], errors="coerce"),
                         "dec": pd.to_numeric(src[dec_col], errors="coerce")}).dropna()
     chunk = chunk or 1000
@@ -595,13 +648,8 @@ def gaia_crossmatch(df, radius_arcsec=1.0, ra_col=None, dec_col=None, chunk=None
             f"  ON 1 = CONTAINS(POINT('ICRS', g.ra, g.dec), CIRCLE('ICRS', u.ra, u.dec, {r_deg:.8f}))")
     url = SERVICES["gaia"].url
     _log(f"🔗 Gaia DR3 (ESA archive), by position: {len(pos):,} positions within {radius_arcsec}″, "
-         f"in chunks of {chunk:,}", log)
-    parts = []
-    for a in range(0, len(pos), chunk):
-        sub = table.Table.from_pandas(pos.iloc[a:a + chunk])
-        parts.append(_tap(url, adql, None, log, upload={"t": sub}))
-        _log(f"   {min(a + chunk, len(pos)):,} / {len(pos):,} positions", log)
-    m = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["rowid", "angdist"])
+         f"batches of {chunk:,} as asynchronous jobs", log)
+    m = _esa_batches(url, adql, pos, ["ra", "dec"], chunk, "positions", log)
     return _gaia_assemble(src, m, log)
 
 
