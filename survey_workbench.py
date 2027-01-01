@@ -32,7 +32,7 @@ import pandas as pd
 
 import survey_query as SQ
 
-__version__ = "2026.12.31.4"
+__version__ = "2027.01.01.3"
 
 IMAGE_MEMBERS = [("pretrained", "pretrained DINOv2"), ("vicreg", "VICReg (GPU)"),
                  ("descriptors", "morphology descriptors"), ("pixels", "pixels")]
@@ -46,10 +46,93 @@ def _read_table(path):
         return pd.read_csv(path)
 
 
+# ------------------------------------------------------------------ mouse wheel (same handler as adaptive_ctdbnn)
+_NATIVE_WHEEL = ("Text", "Listbox", "Treeview")             # scroll themselves (Tk class bindings)
+_WHEEL_LEAVE = ("Scale", "TScale")                          # the wheel drags the slider
+_WHEEL_PASS = ("TCombobox", "Spinbox", "TSpinbox")          # Tk's wheel would change their value: scroll the page
+
+
+def _scrollable(view):
+    lo, hi = view()
+    return lo > 0.0 or hi < 1.0
+
+
+def enable_wheel_scrolling(root):
+    """One mouse-wheel handler for the whole application (main window and its Toplevels): the wheel scrolls
+    the scrollable area under the pointer - a canvas-based panel or a whole tab - and Shift + wheel scrolls
+    sideways. Text boxes, lists and tables keep their own scrolling. Over a drop-down list or spin box the wheel
+    scrolls the page and does not change the value, so a setting is never changed by accident. Works with Windows/macOS <MouseWheel> and
+    X11 <Button-4>/<Button-5>."""
+    if getattr(root, "_dbnn_wheel", False):
+        return
+    root._dbnn_wheel = True
+
+    def handler(e, horizontal=False):
+        try:
+            w = root.winfo_containing(e.x_root, e.y_root)
+        except Exception:
+            w = None
+        if w is None:
+            return None
+        num = getattr(e, "num", None)
+        delta = getattr(e, "delta", 0) or 0
+        if num == 4:
+            step = -1
+        elif num == 5:
+            step = 1
+        elif delta:
+            step = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)   # Windows / macOS
+        else:
+            return None
+        while w is not None:
+            try:
+                cls = w.winfo_class()
+            except Exception:
+                return None
+            if cls in _WHEEL_LEAVE:
+                return None
+            if cls in _WHEEL_PASS:
+                w = w.master
+                continue
+            if cls in _NATIVE_WHEEL:
+                try:
+                    if _scrollable(w.xview if horizontal else w.yview):
+                        return None          # the widget scrolls itself
+                except Exception:
+                    return None
+            if cls == "Canvas":
+                view = w.xview if horizontal else w.yview
+                try:
+                    if _scrollable(view):
+                        (w.xview_scroll if horizontal else w.yview_scroll)(step, "units")
+                        return "break"
+                except Exception:
+                    pass
+            try:
+                w = w.master
+            except Exception:
+                return None
+        return None
+
+    # drop-down lists and spin boxes: the wheel scrolls the page instead of changing the value (Tk's default)
+    for cls in _WHEEL_PASS:
+        root.bind_class(cls, "<MouseWheel>", lambda e: handler(e) or "break")
+        root.bind_class(cls, "<Shift-MouseWheel>", lambda e: handler(e, True) or "break")
+        for n in (4, 5):
+            root.bind_class(cls, f"<Button-{n}>", lambda e: handler(e) or "break")
+            root.bind_class(cls, f"<Shift-Button-{n}>", lambda e: handler(e, True) or "break")
+    root.bind_all("<MouseWheel>", lambda e: handler(e), add="+")
+    root.bind_all("<Shift-MouseWheel>", lambda e: handler(e, True), add="+")
+    for n in (4, 5):
+        root.bind_all(f"<Button-{n}>", lambda e: handler(e), add="+")
+        root.bind_all(f"<Shift-Button-{n}>", lambda e: handler(e, True), add="+")
+
+
 class SurveyWorkbench:
     def __init__(self, master=None, app=None):
         self.app = app                                   # the AdaptiveCTDBNNGUI, if opened from it
         self.win = tk.Toplevel(master) if master is not None else tk.Tk()
+        enable_wheel_scrolling(self.win._root())      # one handler per application (the main window may have it)
         self.win.title("🔭 Survey Workbench — tables, images and candidates (CT-DBNN)")
         self.win.geometry("1250x900")
         self.queue = queue.Queue()
@@ -99,6 +182,7 @@ class SurveyWorkbench:
         self._images_tab()
         self._candidates_tab()
         self.win.after(100, self._poll)
+        self.log(f"Survey Workbench {__version__}, survey_query {SQ.__version__} ({os.path.abspath(SQ.__file__)}).")
         self.log(f"Survey Workbench {__version__}. Archives are reached over the network; a firewall or proxy "
                  f"may block some of them.")
 
@@ -387,7 +471,7 @@ class SurveyWorkbench:
         v = self._snap(self.qv)
         self.run(f"Query in {s.label}",
                  lambda: SQ.query_table(s, query=q, limit=int(v["limit"]), tap_url=v["tap_url"] or None,
-                                        catalog=v["catalog"] or None, log=self.log),
+                                        catalog=v["catalog"] or None, stop=self.stop, log=self.log),
                  lambda df: self.add_table(f"{s.key} query {len(self.tables) + 1}", df))
 
     def xmatch(self):
@@ -544,12 +628,10 @@ class SurveyWorkbench:
         sb = ttk.Scrollbar(outer, orient=tk.VERTICAL, command=canvas.yview)
         tab = ttk.Frame(canvas, padding=6)
         tab.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=tab, anchor="nw")
+        _cwin = canvas.create_window((0, 0), window=tab, anchor="nw")
         canvas.configure(yscrollcommand=sb.set)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(_cwin, width=e.width))
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True); sb.pack(side=tk.RIGHT, fill=tk.Y)
-        wheel = lambda e: canvas.yview_scroll(-1 if (getattr(e, "delta", 0) > 0 or e.num == 4) else 1, "units")
-        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            tab.bind_all(seq, lambda e: wheel(e) if str(self.nb.select()) == str(outer) else None, add="+")
         V = lambda v="": tk.StringVar(value=v)
         self.cv = {k: V(v) for k, v in {
             "lab_mode": "folder", "labelled": "", "label_col": "", "file_col": "file", "lab_cutouts": "",

@@ -37,9 +37,10 @@ Where the window cannot do something the notebook does, the step says so and giv
       ./run_dbnn.sh adaptive_ctdbnn.py
       (On Debian/Ubuntu the window also needs:  sudo apt install python3-tk)
 
- 0.2  Copy abraham_repro.py, survey_query.py and dbnn_env.py from this folder into CTdbnn/ (the window does
+ 0.2  Copy abraham_repro.py, survey_query.py, survey_workbench.py and dbnn_env.py from this folder into CTdbnn/ (the window does
       not need abraham_repro.py; survey_query.py and dbnn_env.py are the updated ones). Do this before 0.1's
-      python dbnn_env.py.
+      python dbnn_env.py. If the window is open, close it and start it again: Python reads a module once.
+      The Survey Workbench's first log line then reads  "survey_query 2027.01.01.5 (<path>)"  - check both.
 
  0.3  Optional: install TOPCAT (https://www.star.bris.ac.uk/~mbt/topcat/) for the cross-checks in Parts 1 and 4.
       If 'topcat' is not on your PATH, give topcat-full.jar in the [🔭 TOPCAT & Columns] tab, field
@@ -61,18 +62,28 @@ Where the window cannot do something the notebook does, the step says so and giv
  What the paper did: SDSS DR7 point sources (type = 6) in a colour window, i = 14-21.3, all 10 colours of
  ugriz plus the u magnitude, DBNN with 61 bins. Completeness: quasars 99.96 %, stars 99.51 %, galaxies 82.74 %.
 
- 1.1  Get the labelled point sources
+ 1.1  Get the labelled point sources - all of them
       a. On [📊 Data Management] press [🔭 Surveys...]. The Survey Workbench opens.
       b. Tab [1. Query tables]: set [Archive:] to SDSS DR20 (SkyServer SQL).
-      c. Set [max rows:] to 20000.
-      d. Paste the whole of quasar_point_sources.sql into the box under
+      c. Paste the whole of quasar_point_sources_all.sql into the box under
          "Query in the archive's language (ADQL for TAP services, SQL for SDSS)".
-         (Three blocks joined by UNION ALL: up to 6,000 quasars, 6,000 stars and all galaxies in the window.
-          SkyServer's web service refuses UNION ALL itself; survey_query.py 2027.01.01.2 or later sends the three
-          blocks one by one and joins the answers - the Log shows 'part 1/2/3'. With an older survey_query.py you
-          get 'HTTP 500 ... Incorrect syntax near ALL': copy the new survey_query.py from this folder.)
-      e. Press [▶ Run query]. The table appears in [Table]; the Log says how many rows came back.
-      f. Press [💾 Save] and keep it as quasar_sdss.csv (this is your copy of the labelled sample).
+         It selects every spectroscopic point source in the paper's window - about 670,000 in DR20
+         (450,433 quasars, 206,460 stars, 12,573 galaxies) - and ends with
+             AND p.ra >= {ra_lo} AND p.ra < {ra_hi}
+         Those two placeholders tell the Workbench to fetch the sky in 5° strips of right ascension, because one
+         SkyServer query may not return that many rows. ([max rows:] does not apply to such a query.)
+      d. Press [▶ Run query]. The Log first says how many rows the query gives over the whole sky, then one line
+         per strip with the running total, and ends with
+             ✅ Complete: 669,466 of 669,466 rows          (your numbers)
+         A strip that times out or comes back too large is split in two and fetched again automatically. If the
+         last line says ⚠️ INCOMPLETE, run the query again. Expect some minutes; [⏹ Stop] ends it between strips.
+         (Needs survey_query.py 2027.01.01.6 or later: the Workbench's first log line shows the version.)
+      e. Press [💾 Save] and keep it as quasar_sdss.csv (this is your copy of the labelled sample).
+
+      Why all of them: the classes then keep their natural mix (about 67 % quasars, 31 % stars, 2 % galaxies),
+      like the paper's training set. Contamination depends on that mix; a balanced sample makes galaxies about
+      30 times more common than on the sky. For a quick, balanced trial instead, paste quasar_point_sources.sql
+      (6,000 per class) - but do not compare its contamination with the paper's.
 
  1.2  Add Gaia DR3 (astrometry and photometry)
       a. Still on [1. Query tables], in "Cross-match the current table (CDS X-Match: nearest within the radius)":
@@ -83,8 +94,11 @@ Where the window cannot do something the notebook does, the step says so and giv
          Check the exact names in [Table] - they are used in step 1.4.
          If CDS (Strasbourg) cannot be reached - "Connection to cdsxmatch.cds.unistra.fr timed out" - the
          cross-match switches by itself to ESA's Gaia archive (gea.esac.esa.int) and gives the same columns; the
-         Log says so. To go to ESA directly, type  gaia  as the catalogue. (survey_query.py 2027.01.01.4 or later.)
-         18,000 positions take a few minutes at ESA: they are sent in chunks of 5,000.
+         Log says so. To go to ESA directly, type  gaia  as the catalogue (survey_query.py 2027.01.01.5 or later).
+         Because the table has SDSS objIDs (objid), ESA's own Gaia-SDSS cross-match
+         (gaiadr3.sdssdr13_best_neighbour) is looked up by objID: quick, and done with Gaia's full astrometry.
+         Tables without objIDs are matched by position in chunks of 1,000, which is slower.
+         With the whole sample (~670,000 objects) the match runs as about 34 ESA jobs of 20,000: allow 15-30 min.
       c. Press [💾 Save] again: quasar_sdss_gaia.csv.
 
       NOTE: the window's cross-match keeps only matched objects (Gaia reaches G ~ 21), so faint objects drop

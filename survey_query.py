@@ -43,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 
-__version__ = "2027.01.01.5"
+__version__ = "2027.01.01.6"
 
 # SDSS release on SkyServer (cumulative; DR20, July 2026). Set DBNN_SDSS_RELEASE=dr18 (etc.) to use another.
 import os as _os
@@ -276,6 +276,88 @@ def _skyserver_sql(url, sql, limit, log):
     return df
 
 
+# ----------------------------------------------------------------------------------- SDSS: the whole sky in blocks
+BLOCK_MAX_ROWS = 100000     # a block that returns this many rows is split (it may have been cut short)
+
+
+def has_ra_blocks(sql):
+    return "{ra_lo}" in sql and "{ra_hi}" in sql
+
+
+def _fill_ra(sql, lo, hi):
+    return sql.replace("{ra_lo}", f"{lo:.6f}").replace("{ra_hi}", f"{hi:.6f}")
+
+
+def skyserver_count(url, sql, log=print):
+    """How many rows the query gives over the whole sky: SELECT COUNT(*) around it (RA 0-360)."""
+    body = re.sub(r"(?is)\border\s+by\b.*$", "", _fill_ra(sql, 0.0, 360.0)).strip()
+    body = re.sub(r"(?is)^\s*select\s+top\s+\d+\s+", "SELECT ", body)
+    d = _skyserver_sql(url, f"SELECT COUNT(*) AS n FROM ({body}) AS t", None, lambda *a, **k: None)
+    return int(d.iloc[0, 0])
+
+
+def skyserver_blocks(url, sql, block_deg=5.0, min_deg=0.05, stop=None, log=print):
+    """Every row of an SDSS query over the whole sky, fetched in RA blocks [ra_lo, ra_hi) that each stay within
+    SkyServer's row and time limits. The query holds {ra_lo} and {ra_hi}, e.g.
+        ... WHERE ... AND p.ra >= {ra_lo} AND p.ra < {ra_hi}
+    Blocks are half-open, so no object is fetched twice or missed. A block that fails (time limit) or returns
+    BLOCK_MAX_ROWS rows is split in two and fetched again. First the rows are counted over the whole sky; at the
+    end the rows received are compared with that count (df.attrs['expected_rows'], ['complete'])."""
+    if "union" in sql.lower() and _split_union(sql) and len(_split_union(sql)) > 1:
+        parts = [skyserver_blocks(url, q, block_deg, min_deg, stop, log) for q in _split_union(sql)]
+        df = pd.concat(parts, ignore_index=True)
+        exp = [p.attrs.get("expected_rows") for p in parts]
+        df.attrs["expected_rows"] = sum(exp) if all(e is not None for e in exp) else None
+        df.attrs["complete"] = all(p.attrs.get("complete") for p in parts)
+        return df
+    try:
+        expected = skyserver_count(url, sql, log)
+        _log(f"🧮 The query gives {expected:,} rows over the whole sky; fetching them in RA blocks of {block_deg:g}°", log)
+    except Exception as e:
+        expected = None
+        _log(f"🧮 Could not count the rows first ({str(e)[:120]}); fetching in RA blocks of {block_deg:g}° anyway", log)
+    edges = list(np.arange(0.0, 360.0, block_deg)) + [360.0]
+    queue = list(zip(edges[:-1], edges[1:]))
+    parts, got, t0 = [], 0, time.time()
+    quiet = lambda *a, **k: None
+    while queue:
+        if stop is not None and stop.is_set():
+            raise RuntimeError(f"stopped after {got:,} rows")
+        lo, hi = queue.pop(0)
+        try:
+            d = _skyserver_sql(url, _fill_ra(sql, lo, hi), None, quiet)
+        except Exception as e:
+            if hi - lo > min_deg:
+                mid = (lo + hi) / 2
+                _log(f"   RA {lo:g}-{hi:g}°: failed ({str(e)[:80]}); splitting", log)
+                queue[:0] = [(lo, mid), (mid, hi)]
+                continue
+            raise
+        if len(d) >= BLOCK_MAX_ROWS and hi - lo > min_deg:
+            mid = (lo + hi) / 2
+            _log(f"   RA {lo:g}-{hi:g}°: {len(d):,} rows, at the block limit; splitting", log)
+            queue[:0] = [(lo, mid), (mid, hi)]
+            continue
+        parts.append(d)
+        got += len(d)
+        _log(f"   RA {lo:6.2f}-{hi:6.2f}°: {len(d):7,} rows   total {got:,}"
+             + (f" of {expected:,} ({100 * got / max(expected, 1):.1f}%)" if expected else "")
+             + f"   {time.time() - t0:.0f} s", log)
+    df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    num = df.select_dtypes("number").columns
+    if len(num):
+        df[num] = df[num].mask(df[num].isin([-9999, -999]))
+    complete = expected is None or got == expected
+    df.attrs["expected_rows"], df.attrs["complete"] = expected, complete
+    if expected is None:
+        _log(f"✅ {got:,} rows (the total could not be counted beforehand)", log)
+    elif complete:
+        _log(f"✅ Complete: {got:,} of {expected:,} rows", log)
+    else:
+        _log(f"⚠️ INCOMPLETE: {got:,} rows received, {expected:,} expected ({got - expected:+,})", log)
+    return df
+
+
 def _tap(url, adql, limit, log, upload=None):
     pyvo, = need("pyvo", log=log)
     svc = pyvo.dal.TAPService(url)
@@ -333,9 +415,11 @@ def _to_frame(t):
 
 
 def query_table(service="gaia", *, position=None, ra=None, dec=None, radius_arcmin=2.0, query=None,
-                limit=1000, catalog=None, tap_url=None, log=print):
+                limit=1000, catalog=None, tap_url=None, stop=None, block_deg=5.0, log=print):
     """Run a query and return a DataFrame. Either a cone (position: a name or 'ra dec'; or ra/dec in degrees,
-    radius in arcmin) or a query in the service's own language (query=...; templates: SERVICES[s].cone(...))."""
+    radius in arcmin) or a query in the service's own language (query=...; templates: SERVICES[s].cone(...)).
+    An SDSS query holding {ra_lo} and {ra_hi} (e.g. 'AND p.ra >= {ra_lo} AND p.ra < {ra_hi}') is run over the
+    whole sky in RA blocks of block_deg degrees, with a completeness check (see skyserver_blocks)."""
     s = SERVICES[service] if isinstance(service, str) else service
     if query is None or not str(query).strip():
         if ra is None or dec is None:
@@ -345,7 +429,9 @@ def query_table(service="gaia", *, position=None, ra=None, dec=None, radius_arcm
     t0 = time.time()
     _log(f"🔭 {s.label}: " + (f"cone RA {ra:.5f} Dec {dec:.5f}, {radius_arcmin:g}′" if not query else
                                "query " + " ".join(str(query).split())[:160]), log)
-    if s.kind == "skyserver":
+    if s.kind == "skyserver" and query and has_ra_blocks(query):
+        df = skyserver_blocks(s.url, query, block_deg=block_deg, stop=stop, log=log)
+    elif s.kind == "skyserver":
         df = _skyserver_sql(s.url, query or s.cone(ra, dec, radius_arcmin, limit), limit, log)
     elif s.kind == "tap":
         urls = [tap_url] if tap_url else [s.url] + s.mirrors
