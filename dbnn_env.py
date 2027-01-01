@@ -1,8 +1,10 @@
 """
 dbnn_env.py: install and check the packages of the DBNN programs, without disturbing other environments.
 
-    python dbnn_env.py              check this Python; if anything is missing or conflicting, build the
-                                    DBNN environment (default ~/.dbnn-venv) and install everything into it
+    python dbnn_env.py              check this Python and install what it lacks into it (astroquery and
+                                    pyvo for the Survey Workbench included); only if pip may not install
+                                    there, build the DBNN environment (~/.dbnn-venv) and install into that
+    python dbnn_env.py --separate   build the DBNN environment (~/.dbnn-venv) in any case
     python dbnn_env.py --check      only report
     python dbnn_env.py --cpu        PyTorch without CUDA (smaller download)
     python dbnn_env.py --no-images  leave out the cdbnn image packages (torchvision, OpenCV, scikit-image)
@@ -31,7 +33,7 @@ import subprocess
 import sys
 import textwrap
 
-__version__ = "2026.12.31.2"
+__version__ = "2027.01.01.1"
 
 # One consistent set. NumPy below 2.6 and numba 0.68.1 or later go together (numba 0.68.1 supports
 # NumPy 2.0-2.5); OpenCV 4.10+ needs NumPy 2. The headless OpenCV build avoids a second Qt next to tkinter.
@@ -40,6 +42,7 @@ CORE = ["numpy>=2.0,<2.6", "numba>=0.68.1", "llvmlite>=0.45", "scipy>=1.13", "pa
         "tqdm>=4.66", "requests>=2.31", "Pillow>=10.3"]
 TORCH = ["torch>=2.4"]
 IMAGES = ["torchvision>=0.19", "opencv-python-headless>=4.10", "scikit-image>=0.24", "astropy>=6.0"]
+SURVEY = ["astropy>=6.0", "astroquery>=0.4.7", "pyvo>=1.5"]   # survey_query.py and the Survey Workbench
 CONFLICTING = ["opencv-python", "opencv-contrib-python"]     # replaced by the headless build
 
 # what must import cleanly (module, group)
@@ -47,7 +50,7 @@ CHECKS = [("numpy", "core"), ("numba", "core"), ("scipy", "core"), ("pandas", "c
           ("matplotlib", "core"), ("seaborn", "core"), ("plotly", "core"), ("networkx", "core"),
           ("tqdm", "core"), ("requests", "core"), ("PIL", "core"), ("torch", "torch"),
           ("torchvision", "images"), ("cv2", "images"), ("skimage", "images"),
-          ("astropy", "images")]
+          ("astropy", "images"), ("astroquery", "survey"), ("pyvo", "survey")]
 
 DEFAULT_VENV = os.path.expanduser(os.environ.get("DBNN_VENV", "~/.dbnn-venv"))
 
@@ -64,7 +67,7 @@ def check(python=sys.executable, images=None):
     """Import every needed module in a separate interpreter. Returns {module: error or None}, plus
     '_tkinter' and the pip check result."""
     images = _want_images() if images is None else images
-    mods = [m for m, g in CHECKS if g != "images" or images]
+    mods = [m for m, g in CHECKS if g != "images" or images or m == "astropy"]
     code = textwrap.dedent(f"""
         import importlib, json, warnings
         warnings.filterwarnings("ignore")
@@ -158,6 +161,8 @@ def install(venv=DEFAULT_VENV, base_python=None, cpu=None, images=None, log=prin
         raise RuntimeError("installing PyTorch failed (see the pip output above)")
     if images and not _pip(py, IMAGES[1:], log):
         raise RuntimeError("installing the image packages failed (see the pip output above)")
+    if not _pip(py, SURVEY, log):
+        raise RuntimeError("installing the survey packages (astropy, astroquery, pyvo) failed (see above)")
     _pip(py, CORE[:2], log)          # keep NumPy and numba consistent after the other installs
     res = check(py, images)
     bad = problems(res)
@@ -186,14 +191,16 @@ def quick_ok(images=None):
             importlib.import_module(m)
     except BaseException:
         return False
-    return all(importlib.util.find_spec(m) is not None for m, g in CHECKS if g != "images" or images)
+    return all(importlib.util.find_spec(m) is not None for m, g in CHECKS
+               if g != "images" or images or m == "astropy")
 
 
 # module -> the pip requirement that provides it
 PIP_NAME = {"numpy": CORE[0], "numba": CORE[1], "scipy": CORE[3], "pandas": CORE[4], "sklearn": CORE[5],
             "matplotlib": CORE[6], "seaborn": CORE[7], "plotly": CORE[8], "networkx": CORE[9], "tqdm": CORE[10],
             "requests": CORE[11], "PIL": CORE[12], "torch": TORCH[0], "torchvision": IMAGES[0],
-            "cv2": IMAGES[1], "skimage": IMAGES[2], "astropy": IMAGES[3]}
+            "cv2": IMAGES[1], "skimage": IMAGES[2], "astropy": IMAGES[3],
+            "astroquery": SURVEY[1], "pyvo": SURVEY[2]}          # the Survey Workbench
 
 
 def gpu_info():
@@ -389,6 +396,8 @@ if __name__ == "__main__":
     ap.add_argument("--venv", default=DEFAULT_VENV)
     ap.add_argument("--cpu", action="store_true", help="PyTorch without CUDA")
     ap.add_argument("--no-images", action="store_true", help="leave out torchvision, OpenCV and scikit-image")
+    ap.add_argument("--separate", action="store_true",
+                    help="build the separate DBNN environment (~/.dbnn-venv) instead of installing into this Python")
     a = ap.parse_args()
     images = not a.no_images and _want_images()
     for label, py in [("this Python", sys.executable), ("DBNN environment", _venv_python(a.venv))]:
@@ -401,5 +410,23 @@ if __name__ == "__main__":
             if res.get("_tkinter"):
                 print("   tkinter missing (GUI only): sudo apt install python3-tk")
     if not a.check:
+        if a.cpu:
+            os.environ["DBNN_TORCH"] = "cpu"
+        if os.environ.get("DBNN_INSTALL", "here") != "venv" and not a.separate:
+            # install what this Python lacks into this Python (the one you run CT-DBNN with)
+            bad = {k: v for k, v in problems(check(sys.executable, images)).items() if k != "pip-check"}
+            if not bad:
+                print(f"✅ Nothing to install: {sys.executable} has every package")
+                sys.exit(0)
+            missing = [k for k in bad if k in PIP_NAME] + (["numpy", "numba"] if "numba-compile" in bad else [])
+            print(f"🔧 Installing into this Python ({sys.executable}): {', '.join(missing) or 'PyTorch for the GPU'}")
+            ok, _ = install_here(missing, images)
+            still = {k: v for k, v in problems(check(sys.executable, images)).items() if k != "pip-check"}
+            if ok and not still:
+                print(f"✅ Packages ready in {sys.executable}")
+                sys.exit(0)
+            print("⚠️  Could not install everything into this Python"
+                  + (": " + "; ".join(f"{k}: {v}" for k, v in still.items()) if still else "")
+                  + f"\n   Building the separate DBNN environment {a.venv} instead")
         install(a.venv, cpu=True if a.cpu else None, images=images)
         print(f"Launcher: {_write_launcher(a.venv)}  (e.g. ./run_dbnn.sh adaptive_ctdbnn.py)")

@@ -1,0 +1,333 @@
+=====================================================================================================
+ REPRODUCING THE ABRAHAM ET AL. STUDIES IN THE adaptive_ctdbnn WINDOW (GUI) - STEP BY STEP
+=====================================================================================================
+
+This is the window (Tk) version of the tutorial notebook CT_DBNN_Abraham_Reproduction.ipynb. It needs a
+computer with a screen (Linux, macOS or Windows), not Colab. Button and field names are written in
+[square brackets] exactly as they appear on screen.
+
+  Part 1  Quasars, stars and galaxies among SDSS point sources, with Gaia   (Abraham et al. 2012, MNRAS 419, 80)
+  Part 2  Barred galaxies, choosing the best survey images                  (Abraham et al. 2018, MNRAS 477, 894)
+  Part 3  Ringed galaxies                                                   (Abraham L. et al. 2025, ApJ 978, 137)
+  Part 4  New bar and ring candidates to z = 0.1
+
+Files used here (in this folder):
+  quasar_point_sources.sql   the Part 1 query (paste it into the Survey Workbench)
+  new_galaxies_z010.sql      the Part 4 query
+
+Where the window cannot do something the notebook does, the step says so and gives the nearest way to do it
+(usually TOPCAT, which the window talks to through its [TOPCAT] buttons).
+
+
+-----------------------------------------------------------------------------------------------------
+ 0. INSTALL AND START
+-----------------------------------------------------------------------------------------------------
+
+ 0.1  Get CT-DBNN from GitHub and check the packages:
+
+        git clone https://github.com/sajeethphilip/CTdbnn.git
+        cd CTdbnn
+        python dbnn_env.py
+
+      dbnn_env.py installs what is missing into the Python you run it with - astroquery and pyvo for the
+      Survey Workbench included - and, if nvidia-smi finds a GPU, the matching PyTorch. Use the dbnn_env.py
+      from this folder (2027.01.01.1 or later); older copies left astroquery and pyvo out. Run it with the same
+      Python you start adaptive_ctdbnn.py with. If that Python is protected ("externally managed"), it builds
+      ~/.dbnn-venv instead and writes a launcher, run_dbnn.sh: start the window with
+      ./run_dbnn.sh adaptive_ctdbnn.py
+      (On Debian/Ubuntu the window also needs:  sudo apt install python3-tk)
+
+ 0.2  Copy abraham_repro.py, survey_query.py and dbnn_env.py from this folder into CTdbnn/ (the window does
+      not need abraham_repro.py; survey_query.py and dbnn_env.py are the updated ones). Do this before 0.1's
+      python dbnn_env.py.
+
+ 0.3  Optional: install TOPCAT (https://www.star.bris.ac.uk/~mbt/topcat/) for the cross-checks in Parts 1 and 4.
+      If 'topcat' is not on your PATH, give topcat-full.jar in the [🔭 TOPCAT & Columns] tab, field
+      [TOPCAT (command or topcat-full.jar; empty = find it):].
+
+ 0.4  Start the window:
+
+        python adaptive_ctdbnn.py
+
+      It opens on [📊 Data Management]. The other tabs: [⚙️ Hyperparameters], [🚀 Training & Evaluation],
+      [🔭 TOPCAT & Columns], [🔭 Surveys & Candidates]. Progress of every long job appears in
+      [📝 Output Log] on the Training tab. [⏹ Stop] ends training at the end of the current epoch.
+
+
+=====================================================================================================
+ PART 1 - QUASARS, STARS AND GALAXIES AMONG SDSS POINT SOURCES, WITH GAIA
+=====================================================================================================
+
+ What the paper did: SDSS DR7 point sources (type = 6) in a colour window, i = 14-21.3, all 10 colours of
+ ugriz plus the u magnitude, DBNN with 61 bins. Completeness: quasars 99.96 %, stars 99.51 %, galaxies 82.74 %.
+
+ 1.1  Get the labelled point sources
+      a. On [📊 Data Management] press [🔭 Surveys...]. The Survey Workbench opens.
+      b. Tab [1. Query tables]: set [Archive:] to SDSS DR20 (SkyServer SQL).
+      c. Set [max rows:] to 20000.
+      d. Paste the whole of quasar_point_sources.sql into the box under
+         "Query in the archive's language (ADQL for TAP services, SQL for SDSS)".
+         (Three blocks joined by UNION ALL: up to 6,000 quasars, 6,000 stars and all galaxies in the window.
+          SkyServer's web service refuses UNION ALL itself; survey_query.py 2027.01.01.2 or later sends the three
+          blocks one by one and joins the answers - the Log shows 'part 1/2/3'. With an older survey_query.py you
+          get 'HTTP 500 ... Incorrect syntax near ALL': copy the new survey_query.py from this folder.)
+      e. Press [▶ Run query]. The table appears in [Table]; the Log says how many rows came back.
+      f. Press [💾 Save] and keep it as quasar_sdss.csv (this is your copy of the labelled sample).
+
+ 1.2  Add Gaia DR3 (astrometry and photometry)
+      a. Still on [1. Query tables], in "Cross-match the current table (CDS X-Match: nearest within the radius)":
+         catalogue  vizier:I/355/gaiadr3
+         [radius (″):]  1
+      b. Press [🔗 Cross-match]. The current table becomes the SDSS objects that have a Gaia counterpart, with
+         the Gaia columns added (Plx, e_Plx, pmRA, e_pmRA, pmDE, e_pmDE, Gmag, BPmag, RPmag, RUWE, E(BR/RP), ...).
+         Check the exact names in [Table] - they are used in step 1.4.
+      c. Press [💾 Save] again: quasar_sdss_gaia.csv.
+
+      NOTE: the window's cross-match keeps only matched objects (Gaia reaches G ~ 21), so faint objects drop
+      out. The notebook keeps them with empty Gaia values. To compare like with like here, run all three runs
+      of step 1.5 on this matched table.
+
+ 1.3  Send the table to the main window
+      Press [➡ Use as data in main window] (top bar). The main window loads it. On [📊 Data Management] set
+      [Target Column:] to spec_class.
+
+ 1.4  Make the input columns ([🔭 TOPCAT & Columns] tab)
+      a. SDSS colours: on [📊 Data Management] tick only u, g, r, i, z and press [Apply Selection]. Then on
+         [🔭 TOPCAT & Columns], under [Quick (on the ticked numeric features):], press [Colour indices].
+         This adds the 10 colours u_minus_g, u_minus_r, ..., i_minus_z.
+      b. Gaia columns: for each line below type the name in [New column:], the expression after '=' in the
+         box beside it, and press [Add Column]:
+
+           plx_snr      =  Plx / e_Plx
+           pm           =  hypot(pmRA, pmDE)
+           pm_snr       =  hypot(pmRA / e_pmRA, pmDE / e_pmDE)
+           bp_rp        =  BPmag - RPmag
+           g_rp         =  Gmag - RPmag
+           G_minus_r    =  Gmag - r
+           G_minus_i    =  Gmag - i
+           bprp_excess  =  col("E(BR/RP)")
+           ruwe         =  RUWE
+
+         (Use the column names you saw in step 1.2b if they differ. G - r and G - i mix Gaia's band shape with
+          variability between the SDSS and Gaia epochs, about 15 years apart; the BP/RP excess grows for
+          extended or blended sources; RUWE is high for unresolved binaries.)
+      c. Press [💾 Save Table As...] and save quasar_inputs.csv, so the three runs start from the same table.
+
+ 1.5  Three runs (module defaults: 128 bins, rounds 20, patience 10)
+      Check [⚙️ Hyperparameters]: [Resolution:] 128, [Max Epochs:] 100, [Max Adaptive Rounds:] 20,
+      [Patience:] 10, [Max Samples/Round:] 25, [Initial Samples/Class:] 5, [Backend:] auto.
+
+      RUN A - the paper's 11 inputs
+        [📊 Data Management] -> [Deselect All Features], tick the 10 colours (u_minus_g ... i_minus_z) and u,
+        press [▶ Run]. Watch [📝 Output Log]; the last lines give the stop reason and
+        "Results: N training samples, M test samples".
+      RUN B - + Gaia astrometry
+        Also tick Plx, plx_snr, pm, pm_snr. Press [Start Fresh Training] (Training tab), which repeats Run
+        from scratch with the new selection.
+      RUN C - + Gaia photometry
+        Also tick bp_rp, g_rp, G_minus_r, G_minus_i, bprp_excess, ruwe. Press [Start Fresh Training].
+
+      After each run:
+        - [📊 Results] shows the accuracy on the remaining objects (each scored leave-one-out).
+        - [Confusion Matrix] (Visualizations, Basic): completeness of a class = its diagonal cell / its row sum;
+          contamination = 1 - diagonal / column sum. Put these beside the paper's Table 2.
+        - [🧰 Round Analysis Suite]: the round-by-round pages (training set, accuracy, evidence, class space).
+        - [Save Model]: keep each model (quasar_A.bin, quasar_B.bin, quasar_C.bin).
+        - [📤 Send Predictions to TOPCAT] (TOPCAT tab), or save them: every object with true and predicted
+          class and whether it was in training.
+
+      (The notebook also measures how much of each Gaia quantity the SDSS colours cannot predict, and keeps
+       only those with at least 20 % new information. In the window, use all six, or the ones the notebook chose.)
+
+ 1.6  Compare with the published catalogue (optional)
+      In the Survey Workbench, with quasar_sdss.csv open ([📂 Open table file…]), cross-match with
+      catalogue  vizier:J/MNRAS/419/80  radius 1. The paper's class column appears; compare it with spec_class
+      and with the predictions of step 1.5 in TOPCAT ([🔭 TOPCAT]).
+
+
+=====================================================================================================
+ PART 2 - BARRED GALAXIES
+=====================================================================================================
+
+ What the paper did: a CNN trained on 300x300 SDSS JPEGs of 9,346 galaxies (3,864 barred); barred precision
+ 86.41 %, recall 95.07 %, overall 94.1 %; predictions for 111,838 galaxies (VizieR J/MNRAS/477/894).
+
+ 2.1  Labelled galaxies from Nair & Abraham (2010)
+      a. Survey Workbench, [1. Query tables], [Archive:] VizieR (TAP). First look at the column names:
+
+           SELECT TOP 5 * FROM "J/ApJS/186/427/table2"
+
+         [▶ Run query]. Note the names of the bar flag, ring flag, T-type and position columns (below they are
+         called Bar, Ring, RFlag, TType, RAJ2000, DEJ2000; change them if the table uses others).
+      b. Barred (strong or intermediate bar):
+
+           SELECT TOP 1200 * FROM "J/ApJS/186/427/table2" WHERE (Bar = 2 OR Bar = 4) AND TType >= -3
+
+         [▶ Run query], then [💾 Save] as na10_barred.csv.
+      c. Unbarred discs:
+
+           SELECT TOP 1200 * FROM "J/ApJS/186/427/table2" WHERE Bar = 0 AND TType >= -3
+
+         [▶ Run query], then [💾 Save] as na10_unbarred.csv.
+
+      (The notebook uses every strong or intermediate bar flag, including combined flags; the two values here
+       are the pure cases, a slightly smaller set.)
+
+ 2.2  Cutouts in several surveys (tab [2. Images (cutouts)])
+      One class at a time, one survey at a time. The output folder decides the class, so no label column is
+      needed. For each survey S in:  SDSS,  Legacy DR10 (layer ls-dr10),  Pan-STARRS
+        a. [📂 Open table file…] na10_barred.csv.
+        b. [Survey:] S;   [size (px):] 96;   [scale (″/px, blank: survey's):] 0.5;   [RA] RAJ2000, [Dec] DEJ2000;
+           [label (class folders)] empty;   [Output folder:]  bars/S/barred
+           (for example bars/legacy_dr10/barred, bars/sdss/barred, bars/panstarrs/barred)
+        c. [⬇ Download cutouts]. The first 16 appear as thumbnails; cutouts.csv records each file's status.
+        d. Repeat with na10_unbarred.csv into bars/S/unbarred.
+      For a side-by-side look at newer, deeper surveys, also download a few dozen into spare folders with
+      [Survey:] HiPS and [HiPS:] CDS/P/HSC/DR2/wide/color-i-r-g or CDS/P/DES-DR2/ColorIRG (they cover only
+      part of the SDSS sky: some positions give "no image").
+
+      (The notebook scales each galaxy by its own Petrosian R90 so it fills the cutout; the window uses one
+       scale for all. 96 px at 0.5″/px = 48″ suits most galaxies at z < 0.1.)
+
+ 2.3  Which survey gives the best images? (main window)
+      For each survey folder bars/S:
+        a. [📊 Data Management] -> [Image Folder...] -> choose bars/S (the folder holding barred/ and unbarred/).
+        b. [Image features:] descriptors;  [Preset:] morphology.
+           (Add pretrained DINOv2 on a GPU for a stronger run: [Image features:] pretrained, [Features:] 16.)
+        c. [▶ Run]: this extracts the features and stops, so you can check the settings.
+        d. [▶ Run] again: this trains. Note the accuracy in [📊 Results] and the "Results:" line in the log.
+        e. [Save Model] as bars_S.bin.
+      The survey with the highest accuracy is "the best survey" for the rest of Part 2 (usually Legacy DR10).
+      After each image run the PDF mosaics are in visualizations/<name>/image_mosaics/: training/ (the
+      galaxies adaptive learning chose) and test/ (the rest by predicted class, wrong ones first).
+
+ 2.4  Against the paper's catalogue: where CT-DBNN differs
+      a. Survey Workbench, [Archive:] VizieR (TAP):
+
+           SELECT TOP 5 * FROM "J/MNRAS/477/894/table4"
+
+         (If that table name is refused, VizieR's page for J/MNRAS/477/894 lists the table names.) Find the
+         paper's class or probability column.
+      b. Take about 300 of each predicted class (two queries with a WHERE on that column), save them as
+         paper_barred.csv and paper_unbarred.csv. Leave out galaxies already in your labelled set: in TOPCAT,
+         a sky match against na10_barred/na10_unbarred, keeping only the unmatched rows.
+      c. Download their cutouts in the best survey into paper_bars/best/barred and paper_bars/best/unbarred
+         (step 2.2 again).
+      d. Main window: [Load Model] bars_<best>.bin, then [Predict Images...] -> paper_bars/best.
+         Because the folder has class sub-folders (the paper's labels), you get the agreement with the paper
+         and a truth table, predictions/<...>_image_predictions.csv, and PDF mosaics - one PDF per predicted
+         class, each galaxy framed green where CT-DBNN agrees with the paper and red where it disagrees, wrong
+         ones first. These PDFs are the catalogue of differences.
+      e. For a second look in another survey, download the same galaxies from SDSS into paper_bars/sdss and
+         repeat d with bars_sdss.bin.
+
+
+=====================================================================================================
+ PART 3 - RINGED GALAXIES
+=====================================================================================================
+
+ What the paper did: a CNN on 1,122 Buta (2017) rings and 10,639 NA10 non-rings; accuracy 98 %, ring precision
+ 93 %, recall 89 %; 29,420 DR18 galaxies (z 0.01-0.1, g < 16), 4,855 rings at score >= 0.90
+ (Zenodo 10.5281/zenodo.13371749, file prediction_catalogue.csv).
+
+ 3.1  Labelled galaxies
+      a. Rings, Buta (2017). [Archive:] VizieR (TAP):
+
+           SELECT TOP 5 * FROM "J/MNRAS/471/4027/table1"
+
+         check the names (or VizieR's page for J/MNRAS/471/4027), then take 1000:
+           SELECT TOP 1000 * FROM "J/MNRAS/471/4027/table1"
+         [💾 Save] as buta_rings.csv.
+      b. Non-rings, NA10 with ring type and ring flag zero (as in the paper):
+
+           SELECT TOP 1000 * FROM "J/ApJS/186/427/table2" WHERE Ring = 0 AND RFlag = 0
+
+         [💾 Save] as na10_nonrings.csv. (The notebook also removes any galaxy within 3″ of a Buta ring; do the
+          same with a TOPCAT sky match if you want the identical set.)
+
+ 3.2  Cutouts and the best survey: as steps 2.2 and 2.3, into rings/S/ring and rings/S/nonring, with
+      [Image features:] descriptors, [Preset:] morphology. Save each model as rings_S.bin. Rings are often
+      faint outer structures, so depth matters even more than for bars: the best survey may differ.
+
+ 3.3  Against the paper's ring catalogue
+      a. Download prediction_catalogue.csv from the Zenodo record in your browser.
+      b. Main window: [Data File:] prediction_catalogue.csv -> [Load Data]. On [🔭 TOPCAT & Columns] add
+           [New column:] paper_label   =   Prediction >= 0.9 ? "ring" : "nonring"
+         and [💾 Save Table As...] paper_rings.csv.
+      c. Survey Workbench: [📂 Open table file…] paper_rings.csv. Keep about 300 of each label (TOPCAT, or a
+         random subset saved from the main window).
+      d. [2. Images (cutouts)]: best survey, [RA] ra, [Dec] dec, [label (class folders)] paper_label,
+         [name / id] objid, [Output folder:] paper_rings/best. [⬇ Download cutouts].
+      e. Main window: [Load Model] rings_<best>.bin -> [Predict Images...] -> paper_rings/best. The PDF mosaics
+         (green = agrees with the paper, red = differs) are the catalogue of differences.
+
+
+=====================================================================================================
+ PART 4 - NEW BAR AND RING CANDIDATES TO z = 0.1
+=====================================================================================================
+
+ 4.1  The galaxies to search
+      a. Survey Workbench, [1. Query tables], [Archive:] SDSS DR20 (SkyServer SQL), [max rows:] 5000.
+      b. Paste new_galaxies_z010.sql (spectroscopic galaxies, z 0.01-0.1, g < 16: the ring paper's cut).
+         To go to another redshift, change 0.1 in "s.z BETWEEN 0.01 AND 0.1".
+      c. [▶ Run query], [💾 Save] as new_galaxies.csv.
+      d. Leave out the galaxies you trained on: [🔭 TOPCAT], sky match with your labelled tables, keep unmatched.
+
+ 4.2  Cutouts, twice
+      [2. Images (cutouts)]: [label (class folders)] empty, [name / id] objid, [RA] ra, [Dec] dec,
+      size and scale as before.
+        - best survey  -> [Output folder:] new/best
+        - SDSS         -> [Output folder:] new/sdss   (the second survey that confirms a candidate)
+
+ 4.3  Bar candidates (tab [3. Candidates])
+      Step 1, "1. Learn from classified objects (images, catalogue columns, or both)":
+        a. Choose "image folder (one sub-folder per class)" and give bars/<best survey>.
+        b. [Committee (all must agree):] tick morphology descriptors (and pretrained DINOv2 on a GPU).
+        c. [Preset:] morphology;  [Target purity:] 0.90;  [Calibration share:] 0.25.
+        d. [🧠 Learn and calibrate]. The Log gives each member's accuracy on the calibration share (a quarter
+           of the galaxies, never counted or trained on) and each class's threshold - or says that a class
+           cannot reach the purity.
+        e. [💾 Save…] the selector as bar_selector.pkl.
+      Step 2, "2. Select candidates in new data":
+        f. Choose "cutouts + catalogue": catalogue new/best/cutouts.csv, [file column:] file, cutout folder
+           new/best.
+        g. [🎯 Select candidates]. The Log lists candidates, uncertain and novel objects per class, the expected
+           purity in this survey, and warnings (domain shift, novel objects).
+        h. [📋 Candidates as current table] and [💾 Save] as bar_candidates_best.csv;
+           [📝 Open report] for the summary; [🔭 Candidates to TOPCAT] to look at them.
+      Step 3, "3. Vet and refine":
+        i. [🖼 Open vetting page]: accept / reject / relabel (keys a, r, u); download verdicts.csv from the
+           random-sample tab and press [📏 Measure purity (random sample)]. Quote that purity.
+        j. Vet the uncertain tab too, and [➕ Add verdicts and retrain] to improve the model; then select again.
+
+ 4.4  Confirm in a second survey
+      Repeat 4.3 with bars/sdss and new/sdss (save bar_candidates_sdss.csv). A candidate is "confirmed" when
+      it is a bar candidate in both lists: in TOPCAT, match the two tables on objid.
+
+ 4.5  Ring candidates
+      Repeat 4.3 and 4.4 with rings/<best survey>, rings/sdss and the same new/ folders
+      (ring_selector.pkl, ring_candidates_best.csv, ring_candidates_sdss.csv).
+
+ 4.6  Which candidates are new?
+      In TOPCAT, sky-match the confirmed candidates with the two papers' catalogues (J/MNRAS/477/894 for bars,
+      prediction_catalogue.csv for rings; 3″). Unmatched, or matched with the other label, are new. Galaxies
+      that are confirmed bar and ring candidates together are barred ringed candidates.
+
+ 4.7  Keep the results
+      Candidate tables (CSV / VOTable from [💾 Save…]), the vetting page's verdicts, report.md, and the
+      static gallery ([📄 Open static gallery]) are in the output folder of the Candidates tab.
+
+
+-----------------------------------------------------------------------------------------------------
+ WHAT THE WINDOW DOES DIFFERENTLY FROM THE NOTEBOOK
+-----------------------------------------------------------------------------------------------------
+ - Gaia cross-match keeps only matched objects (the notebook keeps all, with missing Gaia values).
+ - One pixel scale for all cutouts (the notebook scales each galaxy by its Petrosian R90).
+ - Bar labels use the pure strong (2) and intermediate (4) flags.
+ - The Gaia information test (how much of each Gaia quantity SDSS cannot predict) is in the notebook only.
+ - The difference catalogues are the module's PDF mosaics (green/red frames) rather than the notebook's
+   side-by-side two-survey pages.
+ - Label sets and sample sizes are chosen by hand, so numbers will differ slightly from the notebook's.
+
+ Everything else - the classifier, its adaptive protocol, the calibration share, the candidate thresholds -
+ is the same code.
