@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 
-__version__ = "2026.12.31.4"
+__version__ = "2027.01.01.1"
 
 USER_AGENT = f"CT-DBNN survey_query/{__version__} (+https://github.com/sajeethphilip)"
 
@@ -426,10 +426,12 @@ def _safe(name):
 
 def download_cutouts(df, out_dir, service="legacy", ra_col=None, dec_col=None, label_col=None, id_col=None,
                      size=64, scale=None, fmt="jpg", layer="ls-dr10", hips="CDS/P/DSS2/color",
-                     skyview_survey="DSS", workers=4, skip_existing=True, stop=None, log=print):
+                     skyview_survey="DSS", workers=4, skip_existing=True, stop=None, scale_col=None, log=print):
     """A cutout around every row of df, saved in out_dir (with label_col: out_dir/<label>/, the class-folder
     layout of adaptive_ctdbnn.py and candidate selection). Writes out_dir/cutouts.csv: the rows with a file
-    column (relative to out_dir) and a status column; returns that table. stop: a threading.Event."""
+    column (relative to out_dir) and a status column; returns that table. stop: a threading.Event.
+    scale_col: a column with each object's own pixel scale (arcsec/pixel), so that every object fills its cutout
+    (for example 4 x its Petrosian R90 / size); rows without one use scale."""
     s = IMAGE_SERVICES[service]
     if fmt not in s.formats:
         fmt = s.formats[0]
@@ -460,13 +462,17 @@ def download_cutouts(df, out_dir, service="legacy", ra_col=None, dec_col=None, l
         ra, dec = float(rows.at[i, ra_col]), float(rows.at[i, dec_col])
         if not (np.isfinite(ra) and np.isfinite(dec)):
             return i, "no position"
+        sc = scale
+        if scale_col and scale_col in rows.columns:
+            v = pd.to_numeric(rows.at[i, scale_col], errors="coerce")
+            sc = float(v) if np.isfinite(v) and v > 0 else scale
         try:
             if service == "panstarrs":
-                data = _panstarrs_jpeg(ra, dec, size, scale or s.default_scale, session)
+                data = _panstarrs_jpeg(ra, dec, size, sc or s.default_scale, session)
             elif service == "skyview":
-                data = _skyview_fits(ra, dec, size, scale or s.default_scale, skyview_survey, log)
+                data = _skyview_fits(ra, dec, size, sc or s.default_scale, skyview_survey, log)
             else:
-                data = _get(cutout_url(service, ra, dec, size, scale, fmt, layer, hips), timeout=120,
+                data = _get(cutout_url(service, ra, dec, size, sc, fmt, layer, hips), timeout=120,
                             session=session).content
             if len(data) < 200 or data[:15].lower().startswith((b"<!doctype", b"<html")):
                 return i, "no image (outside the survey?)"
