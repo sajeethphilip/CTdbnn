@@ -1,0 +1,16 @@
+{
+  "labels": [
+    {
+      "code": 1.0,
+      "label": "GALAXY"
+    },
+    {
+      "code": 2.0,
+      "label": "QSO"
+    },
+    {
+      "code": 3.0,
+      "label": "STAR"
+    }
+  ]
+}

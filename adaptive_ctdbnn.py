@@ -20,8 +20,10 @@ import numpy as np
 import pandas as pd
 from typing import List, Dict, Tuple, Any, Optional
 import json
+import re
+import shutil
 import pickle
-__version__ = "2026.12.31.4"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2027.01.01.6"   # checked by CT_DBNN_Colab_Demo.ipynb
 import threading
 import os
 import time
@@ -68,6 +70,124 @@ try:
 except ImportError:
     GUI_AVAILABLE = False
 
+if GUI_AVAILABLE:
+
+
+    # ----------------------------------------------------------------------------------------- mouse-wheel scrolling
+    _NATIVE_WHEEL = ("Text", "Listbox", "Treeview")             # scroll themselves (Tk class bindings)
+    _WHEEL_LEAVE = ("Scale", "TScale")                          # the wheel drags the slider
+    _WHEEL_PASS = ("TCombobox", "Spinbox", "TSpinbox")          # Tk's wheel would change their value: scroll the page
+
+
+    def _scrollable(view):
+        lo, hi = view()
+        return lo > 0.0 or hi < 1.0
+
+
+    def enable_wheel_scrolling(root):
+        """One mouse-wheel handler for the whole application (main window and its Toplevels): the wheel scrolls
+        the scrollable area under the pointer - a canvas-based panel or a whole tab - and Shift + wheel scrolls
+        sideways. Text boxes, lists and tables keep their own scrolling. Over a drop-down list or spin box the wheel
+        scrolls the page and does not change the value, so a setting is never changed by accident. Works with Windows/macOS <MouseWheel> and
+        X11 <Button-4>/<Button-5>."""
+        if getattr(root, "_dbnn_wheel", False):
+            return
+        root._dbnn_wheel = True
+
+        def handler(e, horizontal=False):
+            try:
+                w = root.winfo_containing(e.x_root, e.y_root)
+            except Exception:
+                w = None
+            if w is None:
+                return None
+            num = getattr(e, "num", None)
+            delta = getattr(e, "delta", 0) or 0
+            if num == 4:
+                step = -1
+            elif num == 5:
+                step = 1
+            elif delta:
+                step = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)   # Windows / macOS
+            else:
+                return None
+            while w is not None:
+                try:
+                    cls = w.winfo_class()
+                except Exception:
+                    return None
+                if cls in _WHEEL_LEAVE:
+                    return None
+                if cls in _WHEEL_PASS:
+                    w = w.master
+                    continue
+                if cls in _NATIVE_WHEEL:
+                    try:
+                        if _scrollable(w.xview if horizontal else w.yview):
+                            return None          # the widget scrolls itself
+                    except Exception:
+                        return None
+                if cls == "Canvas":
+                    view = w.xview if horizontal else w.yview
+                    try:
+                        if _scrollable(view):
+                            (w.xview_scroll if horizontal else w.yview_scroll)(step, "units")
+                            return "break"
+                    except Exception:
+                        pass
+                try:
+                    w = w.master
+                except Exception:
+                    return None
+            return None
+
+        # drop-down lists and spin boxes: the wheel scrolls the page instead of changing the value (Tk's default)
+        for cls in _WHEEL_PASS:
+            root.bind_class(cls, "<MouseWheel>", lambda e: handler(e) or "break")
+            root.bind_class(cls, "<Shift-MouseWheel>", lambda e: handler(e, True) or "break")
+            for n in (4, 5):
+                root.bind_class(cls, f"<Button-{n}>", lambda e: handler(e) or "break")
+                root.bind_class(cls, f"<Shift-Button-{n}>", lambda e: handler(e, True) or "break")
+        root.bind_all("<MouseWheel>", lambda e: handler(e), add="+")
+        root.bind_all("<Shift-MouseWheel>", lambda e: handler(e, True), add="+")
+        for n in (4, 5):
+            root.bind_all(f"<Button-{n}>", lambda e: handler(e), add="+")
+            root.bind_all(f"<Shift-Button-{n}>", lambda e: handler(e, True), add="+")
+
+
+    def make_scrollable(parent, fill_height=True):
+        """A frame inside a canvas with a vertical scrollbar that appears only when the content is taller than the
+        space. The frame follows the canvas width, and (fill_height) is stretched to the canvas height when it is
+        shorter, so panels that expand still fill a large window. Returns (outer frame, inner frame)."""
+        outer = ttk.Frame(parent)
+        canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0)
+        vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        state = {"bar": False}
+
+        def fit(_=None):
+            cw, ch = max(canvas.winfo_width(), 1), max(canvas.winfo_height(), 1)
+            rh = inner.winfo_reqheight()
+            h = max(ch, rh) if fill_height else rh
+            canvas.itemconfigure(win, width=cw, height=h)
+            canvas.configure(scrollregion=(0, 0, cw, h))
+            need = rh > ch + 1
+            if need != state["bar"]:
+                state["bar"] = need
+                if need:
+                    vsb.pack(side="right", fill="y", before=canvas)
+                else:
+                    vsb.pack_forget()
+                    canvas.yview_moveto(0)
+
+        canvas.bind("<Configure>", fit)
+        inner.bind("<Configure>", lambda e: canvas.after_idle(fit))
+        outer.canvas, outer.inner = canvas, inner
+        return outer, inner
+
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 from sklearn.cluster import KMeans
@@ -85,6 +205,21 @@ except Exception as _e:
     CTOP = None
     print(f"ℹ️ ctdbnn_topcat.py not available ({_e}); TOPCAT and FITS/VOTable support disabled")
 
+
+
+
+def open_page(path):
+    """Open an HTML page or URL in a new tab of the running browser (dbnn_browser.py; without it, Python's
+    webbrowser in a new tab)."""
+    try:
+        from dbnn_browser import open_in_browser
+        return open_in_browser(path)
+    except ImportError:
+        import os as _os
+        import webbrowser as _wb
+        p = str(path)
+        return _wb.open_new_tab(p if p.startswith(("http://", "https://", "file://"))
+                                else "file://" + _os.path.abspath(p))
 
 def read_table_any(path):
     """CSV/Excel here; FITS, VOTable, ECSV, Parquet, DAT through ctdbnn_topcat."""
@@ -111,6 +246,183 @@ CORE_DEFAULTS = {
     "resol": 128,                      # bins per feature (images: at least ceil(sqrt(pixels per image)))
     "max_epochs": 100,                 # training epochs per round
 }
+
+
+
+# ---------------------------------------------------------------------------------------------- class names
+# The model numbers the classes 1..K in sorted order of the original labels (GALAXY, QSO, STAR -> 1, 2, 3).
+# Plots and logs show the original labels: the model's label map is registered here whenever it is set.
+_CLASS_NAMES = {}
+
+
+def set_class_names(mapping):
+    _CLASS_NAMES.clear()
+    for k, v in (mapping or {}).items():
+        try:
+            _CLASS_NAMES[float(k)] = str(v)
+        except (TypeError, ValueError):
+            pass
+
+
+def class_name(code):
+    """The original label of a class code (1 -> 'GALAXY'); the code itself when no label map is known."""
+    try:
+        f = float(code)
+    except (TypeError, ValueError):
+        return str(code)
+    if f in _CLASS_NAMES:
+        return _CLASS_NAMES[f]
+    return str(int(f)) if f == int(f) else str(code)
+
+
+def class_names(codes):
+    return [class_name(c) for c in codes]
+
+
+class _FileTee:
+    """stdout that also writes into a log file (the run log)."""
+
+    def __init__(self, orig, fh):
+        self.orig, self.fh = orig, fh
+
+    def write(self, text):
+        try:
+            self.fh.write(text)
+        except Exception:
+            pass
+        return self.orig.write(text)
+
+    def flush(self):
+        try:
+            self.fh.flush()
+        except Exception:
+            pass
+        return self.orig.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.orig, name)
+
+
+def _json_default(o):
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    return str(o)
+
+
+def machine_info(backend=None):
+    """The computer a run used: time stamp, host, OS, CPU model and cores, memory, GPU(s) and the versions of
+    the numerical libraries; kept with saved models and shown by the training monitor."""
+    import platform
+    info = {'time': datetime.now().isoformat(timespec='seconds'), 'host': platform.node(),
+            'os': f"{platform.system()} {platform.release()}", 'python': platform.python_version(),
+            'cpu': platform.processor() or platform.machine(), 'cpu_cores': os.cpu_count()}
+    try:                                                      # a readable CPU model on Linux
+        with open('/proc/cpuinfo') as f:
+            for line in f:
+                if line.lower().startswith('model name'):
+                    info['cpu'] = line.split(':', 1)[1].strip()
+                    break
+    except Exception:
+        pass
+    try:
+        import psutil
+        info['cpu_cores_physical'] = psutil.cpu_count(logical=False)
+        info['memory_gb'] = round(psutil.virtual_memory().total / 2 ** 30, 1)
+    except Exception:
+        try:
+            info['memory_gb'] = round(os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 2 ** 30, 1)
+        except Exception:
+            pass
+    gpus = []
+    try:
+        import subprocess
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        gpus = [g.strip() for g in out.splitlines() if g.strip()]
+    except Exception:
+        pass
+    if not gpus:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                gpus = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+            elif getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available():
+                gpus = ['Apple MPS']
+        except Exception:
+            pass
+    info['gpu'] = gpus or ['none']
+    vers = {}
+    for mod in ('numpy', 'numba', 'torch', 'pandas', 'sklearn'):
+        try:
+            vers[mod] = __import__(mod).__version__
+        except Exception:
+            pass
+    info['versions'] = vers
+    info['ct_dbnn'] = getattr(ct_dbnn, '__version__', '?')
+    info['adaptive_ctdbnn'] = __version__
+    if backend:
+        info['backend'] = backend
+    return info
+
+
+def memory_now(model=None):
+    """Memory in MB at this moment: the process (rss_mb, and peak_rss_mb since it started), the machine
+    (sys_available_mb, sys_used_pct), the model's own arrays (model_arrays_mb) and, where PyTorch uses a GPU,
+    gpu_allocated_mb, gpu_peak_mb (since the process started), gpu_reserved_mb and gpu_free_mb."""
+    m = {}
+    try:
+        import psutil
+        m['rss_mb'] = psutil.Process().memory_info().rss / 2 ** 20
+        vm = psutil.virtual_memory()
+        m['sys_available_mb'], m['sys_used_pct'] = vm.available / 2 ** 20, vm.percent
+    except Exception:
+        try:
+            with open('/proc/self/status') as f:
+                for line in f:
+                    if line.startswith('VmRSS:'):
+                        m['rss_mb'] = int(line.split()[1]) / 1024
+            with open('/proc/meminfo') as f:
+                for line in f:
+                    if line.startswith('MemAvailable:'):
+                        m['sys_available_mb'] = int(line.split()[1]) / 1024
+        except Exception:
+            pass
+    try:
+        import resource
+        r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        m['peak_rss_mb'] = r / 2 ** 20 if sys.platform == 'darwin' else r / 1024
+    except Exception:
+        pass
+    torch = sys.modules.get('torch')                  # only if already in use: never imported for this
+    try:
+        if torch is not None and torch.cuda.is_available() and torch.cuda.is_initialized():
+            m['gpu_allocated_mb'] = torch.cuda.memory_allocated() / 2 ** 20
+            m['gpu_peak_mb'] = torch.cuda.max_memory_allocated() / 2 ** 20
+            m['gpu_reserved_mb'] = torch.cuda.memory_reserved() / 2 ** 20
+            m['gpu_free_mb'] = torch.cuda.mem_get_info()[0] / 2 ** 20
+    except Exception:
+        pass
+    if model is not None:
+        total = 0
+        for v in list(getattr(model, '__dict__', {}).values()):
+            try:
+                if isinstance(v, np.ndarray):
+                    total += v.nbytes
+                elif torch is not None and isinstance(v, torch.Tensor):
+                    total += v.element_size() * v.nelement()
+            except Exception:
+                pass
+        m['model_arrays_mb'] = total / 2 ** 20
+    return {k: round(float(v), 1) for k, v in m.items()}
+
+
+def machine_summary(info):
+    g = ", ".join(info.get('gpu') or ['none'])
+    return (f"{info.get('host', '?')} | {info.get('cpu', '?')} | {info.get('cpu_cores', '?')} cores"
+            + (f" | {info['memory_gb']} GB" if info.get('memory_gb') else "") + f" | GPU: {g}"
+            + (f" | backend {info['backend']}" if info.get('backend') else ""))
 
 
 class ModelSerializer:
@@ -176,6 +488,22 @@ class ModelSerializer:
                 adaptive_model.save_label_map(os.path.splitext(filepath)[0] + '_labels.json')
                 adaptive_model.save_label_map()
 
+            # The run's log (what the training monitor draws), beside the model
+            rl = getattr(adaptive_model, 'run_log_path', None)
+            if rl and os.path.exists(rl):
+                try:
+                    shutil.copyfile(rl, os.path.splitext(filepath)[0] + '_training.log')
+                    print(f"📝 Training log: {os.path.splitext(filepath)[0]}_training.log")
+                except Exception as e:
+                    print(f"⚠️ Training log not copied: {e}")
+
+            # The training and test objects, so the model can be rebuilt without the adaptive rounds
+            if getattr(adaptive_model, 'save_split_data', True):
+                try:
+                    adaptive_model.save_split(os.path.splitext(filepath)[0])
+                except Exception as e:
+                    print(f"⚠️ Training/test data not saved: {e}")
+
             # Save adaptive learning state separately in JSON format with dataset prefix
             # named after the model file (Galaxy_morphology.bin -> Galaxy_morphology_adaptive_state.json), so the
             # loader finds it whatever the data set was called
@@ -203,6 +531,10 @@ class ModelSerializer:
                     'n_features': int(adaptive_model.X_full.shape[1]) if adaptive_model.X_full is not None else 0,
                     'n_classes': len(np.unique(adaptive_model.y_full)) if adaptive_model.y_full is not None else 0
                 } if adaptive_model.X_full is not None else {},
+                'machine': getattr(adaptive_model, 'run_machine', None) or machine_info(),
+                'run_log': getattr(adaptive_model, 'run_log_path', None),
+                'run_started': getattr(adaptive_model, 'run_started', None),
+                'reproduced_from': getattr(adaptive_model, 'reproduced_from', None),
                 'metadata': {
                     'saved_at': datetime.now().isoformat(),
                     'version': '1.0.0',
@@ -368,6 +700,9 @@ class ModelSerializer:
                 adaptive_model.class_labels = {float(k): v for k, v in adaptive_state['class_labels'].items()}
             if not getattr(adaptive_model, 'class_labels', None):
                 ModelSerializer._restore_labels(adaptive_model, filepath)
+            if getattr(adaptive_model, 'class_labels', None):       # data loaded into this model keep its codes
+                adaptive_model.config['label_map'] = [{'code': float(c), 'label': l}
+                                                      for c, l in sorted(adaptive_model.class_labels.items())]
             pipe = adaptive_state.get('image_pipeline')
             cand = None
             if pipe:                                   # stored beside the model file
@@ -616,7 +951,7 @@ class CTDBNNVisualizer:
                                 color=class_colors[c-1],
                                 opacity=0.7
                             ),
-                            name=f'Class {c}',
+                            name=class_name(c),
                             legendgroup=f'class{c}',
                             showlegend=round_num == 0  # Only show legend in first frame
                         ))
@@ -1476,8 +1811,8 @@ class CTDBNNVisualizer:
 
             # Plot heatmap
             sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
-                       xticklabels=unique_classes,
-                       yticklabels=unique_classes,
+                       xticklabels=class_names(unique_classes),
+                       yticklabels=class_names(unique_classes),
                        cbar_kws={'label': 'Count'})
 
             plt.title('Confusion Matrix\n(Model Prediction Performance)', fontsize=14, fontweight='bold')
@@ -1593,7 +1928,7 @@ class CTDBNNVisualizer:
 
                                 # Plot with class-specific color
                                 color = colors[(class_idx - 1) % len(colors)]
-                                label = f'Class {class_idx}' if class_idx not in plotted_classes else ""
+                                label = class_name(class_idx) if class_idx not in plotted_classes else ""
 
                                 ax.quiver(0, 0, 0, real, imag, phase,
                                          color=color, alpha=0.6,
@@ -1694,7 +2029,7 @@ class CTDBNNVisualizer:
 
                 ax1.quiver(0, 0, vec.real, vec.imag,
                           color=color, alpha=0.8,
-                          label=f'Class {class_idx+1}',
+                          label=class_name(class_idx + 1),
                           angles='xy', scale_units='xy', scale=1,
                           width=0.015)
                 ax1.scatter([vec.real], [vec.imag], color=color, s=100, alpha=0.8)
@@ -2044,7 +2379,7 @@ class CTDBNNVisualizer:
             plt.title('Class Distribution\n(Data Distribution Across Classes)', fontsize=14, fontweight='bold')
             plt.xlabel('Class', fontsize=12)
             plt.ylabel('Frequency', fontsize=12)
-            plt.xticks(range(len(unique_classes)), [str(cls) for cls in unique_classes])
+            plt.xticks(range(len(unique_classes)), class_names(unique_classes))
             plt.grid(True, alpha=0.3)
 
             # Add value labels on bars
@@ -2151,7 +2486,7 @@ class CTDBNNVisualizer:
                         z = round_num / max_round * 2 - 1
 
                         positions.append((x, y, z))
-                        classes_list.append(f'Class {c}')
+                        classes_list.append(class_name(c))
                         phases_list.append(current_phase)
                         magnitudes_list.append(magnitude)
                         rounds_data.append(round_num)
@@ -2161,7 +2496,7 @@ class CTDBNNVisualizer:
 
             # Add traces for each class
             for c in range(1, n_classes + 1):
-                class_indices = [i for i, cls in enumerate(classes_list) if cls == f'Class {c}']
+                class_indices = [i for i, cls in enumerate(classes_list) if cls == class_name(c)]
                 if class_indices:
                     x_vals = [positions[i][0] for i in class_indices]
                     y_vals = [positions[i][1] for i in class_indices]
@@ -2173,7 +2508,7 @@ class CTDBNNVisualizer:
                         y=y_vals,
                         z=z_vals,
                         mode='lines+markers',
-                        name=f'Class {c}',
+                        name=class_name(c),
                         line=dict(color=class_colors[c-1], width=4),
                         marker=dict(
                             size=8,
@@ -2252,8 +2587,8 @@ class CTDBNNVisualizer:
 
             fig2 = go.Figure(data=go.Heatmap(
                 z=dot_products,
-                x=[f'Class {i}' for i in range(1, n_classes + 1)],
-                y=[f'Class {i}' for i in range(1, n_classes + 1)],
+                x=class_names(range(1, n_classes + 1)),
+                y=class_names(range(1, n_classes + 1)),
                 colorscale='RdYlGn_r',
                 zmin=0,
                 zmax=1,
@@ -2298,9 +2633,9 @@ class CTDBNNVisualizer:
                             theta=[current_phase * 180 / np.pi],
                             mode='markers+text',
                             marker=dict(size=15, color=class_colors[c-1]),
-                            text=[f'C{c}'],
+                            text=[class_name(c)],
                             textposition='top center',
-                            name=f'Class {c}',
+                            name=class_name(c),
                             showlegend=round_num == 0
                         ))
 
@@ -2690,14 +3025,14 @@ class CTDBNNVisualizer:
                                     opacity=0.8 if is_correct else 1.0,
                                     line=dict(width=1, color='black') if not is_correct else None
                                 ),
-                                name=f"Pred: {pred_class}" if show_legend else None,
+                                name=f"Pred: {class_name(pred_class)}" if show_legend else None,
                                 legendgroup=legend_group,
                                 showlegend=show_legend,
                                 text=(f"Sample: {sample_idx}<br>"
-                                      f"True: {true_class}<br>"
-                                      f"Pred: {pred_class}<br>"
+                                      f"True: {class_name(true_class)}<br>"
+                                      f"Pred: {class_name(pred_class)}<br>"
                                       f"Correct: {is_correct}<br>"
-                                      f"Class {k}: r={r:.3f}, θ={theta:.2f} rad<br>"
+                                      f"{class_name(k)}: r={r:.3f}, θ={theta:.2f} rad<br>"
                                       f"Position: ({f1},{bins[f1-1]+1},{f2},{bins[f2-1]+1})"),
                                 hoverinfo='text'
                             ))
@@ -2831,6 +3166,15 @@ class CTDBNNVisualizer:
 
 
 class AdaptiveCTDBNN:
+    @property
+    def class_labels(self):
+        return self.__dict__.get('_class_labels', {})
+
+    @class_labels.setter
+    def class_labels(self, value):
+        self.__dict__['_class_labels'] = value
+        if value:
+            set_class_names(value)
     """
     Scientifically rigorous Adaptive CT-DBNN implementation.
 
@@ -3023,6 +3367,86 @@ class AdaptiveCTDBNN:
         default = os.path.join('Models', f'{self.dataset_name}_labels.json')
         return default if self.config.get('reuse_label_map', True) and os.path.exists(default) else None
 
+    @staticmethod
+    def _label_key(v):
+        """Compare labels across JSON and data: 1, 1.0 and '1' are the same label; strings stripped."""
+        try:
+            f = float(v)
+            return repr(f)
+        except (TypeError, ValueError):
+            return str(v).strip()
+
+    def _target_registry_path(self):
+        """Models/labels_<target column>.json: the codes of this target column, shared by every table and
+        model that uses it, so spec_class gives GALAXY=1, QSO=2, STAR=3 whatever the table is called."""
+        tgt = re.sub(r'[^A-Za-z0-9._-]+', '_', str(self.target_column or 'target'))
+        return os.path.join('Models', f'labels_{tgt}.json')
+
+    def _saved_label_entries(self, labels=None):
+        """The label map to follow, with where it came from: the config's label_map_file, the map of a loaded
+        model (config 'label_map'), Models/<dataset>_labels.json, then the target column's registry (used
+        only if it shares a label with these data)."""
+        def read(path):
+            with open(path) as f:
+                return json.load(f).get('labels', [])
+        lm = self.config.get('label_map_file')
+        if lm and os.path.exists(lm):
+            return read(lm), lm
+        if self.config.get('label_map'):
+            return list(self.config['label_map']), 'the loaded model'
+        if not self.config.get('reuse_label_map', True):
+            return None, None
+        default = os.path.join('Models', f'{self.dataset_name}_labels.json')
+        if os.path.exists(default):
+            return read(default), default
+        reg = self._target_registry_path()
+        if os.path.exists(reg):
+            try:
+                entries = read(reg)
+                pre = self.model.preprocessor
+                present = {self._label_key(pre._plain(v)) for v in np.unique(pre._extract_targets(labels))} \
+                    if labels is not None else set()
+                if present & {self._label_key(e['label']) for e in entries}:
+                    return entries, reg
+                print(f"🏷️ {reg} shares no label with these data: not used")
+            except Exception as e:
+                print(f"⚠️ Could not read {reg}: {e}")
+        return None, None
+
+    def _update_target_registry(self):
+        """Keep Models/labels_<target>.json: written when missing, extended when this map adds labels to it,
+        left alone when this map disagrees with it (then the dataset's own map keeps the codes)."""
+        if not getattr(self, 'class_labels', None) or not self.config.get('reuse_label_map', True):
+            return
+        reg = self._target_registry_path()
+        mine = {self._label_key(l): (float(c), l) for c, l in self.class_labels.items()}
+        try:
+            old = []
+            if os.path.exists(reg):
+                with open(reg) as f:
+                    old = json.load(f).get('labels', [])
+            oldk = {self._label_key(e['label']): float(e['code']) for e in old}
+            if any(k in mine and mine[k][0] != c for k, c in oldk.items()):
+                print(f"⚠️ {reg} gives these labels other codes; it was not changed")
+                return
+            merged = {float(e['code']): e['label'] for e in old}
+            changed = False
+            for k, (c, l) in mine.items():
+                if k not in oldk:
+                    if c in merged:
+                        print(f"⚠️ {reg} already uses code {int(c)}; it was not changed")
+                        return
+                    merged[c] = l
+                    changed = True
+            if changed or not old:
+                os.makedirs(os.path.dirname(reg) or '.', exist_ok=True)
+                with open(reg, 'w') as f:
+                    json.dump({'labels': [{'code': c, 'label': (l.item() if hasattr(l, 'item') else l)}
+                                          for c, l in sorted(merged.items())]}, f, indent=2, default=str)
+                print(f"🏷️ Label codes of '{self.target_column}' kept in {reg}")
+        except Exception as e:
+            print(f"⚠️ Could not update {reg}: {e}")
+
     def _encode_labels(self, labels):
         """
         Encode the class labels (strings or numbers) as 1..K with a persistent label map:
@@ -3031,10 +3455,23 @@ class AdaptiveCTDBNN:
         (code -> label); the core model then works on the codes directly (identity map).
         """
         pre = self.model.preprocessor
-        lm = self._label_map_path()
-        if lm and os.path.exists(lm):
-            pre.load_label_map(lm)
-            print(f"🏷️ Reusing label map {lm}")
+        entries, source = self._saved_label_entries(labels)
+        if entries:
+            present = [pre._plain(v) for v in np.unique(pre._extract_targets(labels))]
+            known = {self._label_key(e['label']) for e in entries}
+            new = [v for v in present if self._label_key(v) not in known]
+            if new and self.config.get('extend_label_map', True):
+                top = max(float(e['code']) for e in entries)
+                added = [{'code': top + i + 1, 'label': v} for i, v in enumerate(sorted(new, key=str))]
+                entries = list(entries) + added
+                print(f"🏷️ New labels get new codes after the saved ones: "
+                      + ", ".join(f"{int(e['code'])}={e['label']}" for e in added))
+            pre.load_label_map(entries)
+            print(f"🏷️ Reusing label map {source}")
+            absent = [e['label'] for e in entries if self._label_key(e['label']) not in
+                      {self._label_key(v) for v in present}]
+            if absent:
+                print(f"🏷️ Not in these data (their codes stay reserved): {', '.join(map(str, absent))}")
         codes = pre.fit_transform_targets(labels)
         self.class_labels = {float(c): pre.target_decoder[c] for c in sorted(pre.target_decoder)}
         self.label_encoder_map = {v: k for k, v in self.class_labels.items()}
@@ -3042,12 +3479,119 @@ class AdaptiveCTDBNN:
         pre.target_encoder, pre.target_decoder, pre.labels_locked = dict(ident), dict(ident), True
         self.model.original_labels = dict(self.class_labels)
         print(f"🏷️ Classes: " + ", ".join(f"{int(c)}={l}" for c, l in self.class_labels.items()))
+        self._update_target_registry()
         return codes
 
     def decode_labels(self, codes):
         """Class codes (1..K, as the model predicts them) -> original labels."""
         m = getattr(self, 'class_labels', None) or {}
         return np.array([m.get(float(c), c) for c in np.asarray(codes, dtype=float)], dtype=object)
+
+    # ------------------------------------------------------------------ the training / test split, kept
+    def _split_table(self):
+        """The data as a table aligned with X_full: the loaded table (every original column) when its rows match,
+        else the features and the class. A column _row numbers the rows (their order in the data)."""
+        n = 0 if self.X_full is None else len(self.X_full)
+        od = getattr(self, 'original_data', None)
+        if od is not None and len(od) == n:
+            tab = od.reset_index(drop=True).copy()
+        else:
+            tab = pd.DataFrame(np.asarray(self.X_full), columns=list(self.feature_names or
+                                                                     [f"f{i}" for i in range(np.shape(self.X_full)[1])]))
+            tab[self.target_column or 'target'] = self.decode_labels(self.y_full)
+        tab.insert(0, '_row', np.arange(n))
+        return tab
+
+    def save_split(self, base):
+        """Write the final model's training objects and the remaining (test) objects beside the model:
+        <base>_train.csv and <base>_test.csv (and <base>_holdout.csv when a share was held out), with every column
+        of the data and _row, the object's place in the data. With the model's settings
+        (<base>_adaptive_state.json) they reproduce the model without the adaptive rounds: from_split()."""
+        if self.X_full is None or not len(getattr(self, 'best_training_indices', []) or []):
+            return None
+        tab = self._split_table()
+        tr = sorted(set(int(i) for i in self.best_training_indices))
+        hold = set(int(i) for i in (getattr(self, 'holdout_indices', []) or []))
+        trs = set(tr)
+        te = [i for i in range(len(tab)) if i not in trs and i not in hold]
+        paths = {'train': base + '_train.csv', 'test': base + '_test.csv'}
+        tab.iloc[tr].to_csv(paths['train'], index=False)
+        tab.iloc[te].to_csv(paths['test'], index=False)
+        if hold:
+            paths['holdout'] = base + '_holdout.csv'
+            tab.iloc[sorted(hold)].to_csv(paths['holdout'], index=False)
+        print(f"💾 Training and test data: {paths['train']} ({len(tr):,} objects), {paths['test']} ({len(te):,})"
+              + (f", {paths['holdout']} ({len(hold):,})" if hold else ""))
+        return paths
+
+    @classmethod
+    def from_split(cls, train_csv, test_csv=None, config=None, dataset_name=None):
+        """Rebuild a model from a saved split without the adaptive rounds: the likelihoods are counted from the
+        training and test objects together, as in the original run, the model is trained once on the training
+        objects with the saved settings (<base>_adaptive_state.json beside the files), and the test objects are
+        scored leave-one-out. config overrides saved settings (give none to reproduce the original exactly)."""
+        import json as _json
+        import tempfile
+        base = train_csv[:-len('_train.csv')] if train_csv.endswith('_train.csv') else os.path.splitext(train_csv)[0]
+        test_csv = test_csv or base + '_test.csv'
+        if not os.path.exists(test_csv):
+            raise FileNotFoundError(f"no test file beside the training file: {test_csv}")
+        state = {}
+        sp = base + '_adaptive_state.json'
+        if os.path.exists(sp):
+            with open(sp) as f:
+                state = _json.load(f)
+        cfg = dict(state.get('config') or {})
+        cfg.update(config or {})
+        tr, te = read_table_any(train_csv), read_table_any(test_csv)
+        tr['_split'], te['_split'] = 'train', 'test'
+        df = pd.concat([tr, te], ignore_index=True)
+        if '_row' in df.columns:
+            df = df.sort_values('_row', kind='stable').reset_index(drop=True)
+        target = state.get('target_column')
+        if not target or target not in df.columns:
+            raise ValueError(f"the target column is not known: keep {os.path.basename(sp)} beside the split files")
+        feats = state.get('selected_features') or [c for c in df.columns if c not in (target, '_row', '_split')]
+        feats = [c for c in feats if c not in ('_row', '_split')]
+        print(f"\n♻️ REPRODUCING FROM A SAVED SPLIT: {os.path.basename(train_csv)} ({len(tr):,} training objects) + "
+              f"{os.path.basename(test_csv)} ({len(te):,} test objects)")
+        if state:
+            shown = {k: cfg.get(k) for k in ('resol', 'max_epochs', 'phase_mode', 'likelihood_form', 'random_state')
+                     if k in cfg}
+            print(f"   settings from {os.path.basename(sp)}: {shown}")
+        m = cls(dataset_name=dataset_name or state.get('dataset_name') or os.path.basename(base), config=cfg)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = os.path.join(td, (dataset_name or state.get('dataset_name') or 'split') + '.csv')
+            df.drop(columns=['_split']).to_csv(tmp, index=False)
+            if not m.load_and_preprocess_data(tmp, target, feats):
+                raise RuntimeError("could not read the split files")
+        split = df['_split'].values
+        X, y = m.X_full, m.y_full
+        tr_idx = np.flatnonzero(split == 'train')
+        te_idx = np.flatnonzero(split == 'test')
+        m.model.compute_likelihoods_only(X, y, m.feature_names)
+        m.ensure_visualization_ready()
+        m._ensure_fresh_model_state()
+        m.model.epoch_observer = None
+        m.model.train(X[tr_idx], y[tr_idx])
+        m.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=True)
+        pred = m._pool_predict(X[te_idx], y[te_idx])
+        acc = float(accuracy_score(y[te_idx], pred))
+        m.best_training_indices = [int(i) for i in tr_idx]
+        m.training_indices = list(m.best_training_indices)
+        m.holdout_indices = []
+        m.best_round = int(state.get('best_round', 0) or 0)
+        m.adaptive_round = int(state.get('adaptive_round', 0) or 0)
+        m.best_accuracy = m.best_test_accuracy = acc
+        m.best_train_accuracy = float(accuracy_score(y[tr_idx], m._pool_predict(X[tr_idx], y[tr_idx])))
+        m.final_pool = (X[te_idx], y[te_idx])
+        m.stop_reason = "reproduced from a saved split"
+        m.reproduced_from = os.path.abspath(train_csv)
+        orig = state.get('best_test_accuracy')
+        print(f"   ✅ Test accuracy, remaining data (leave-one-out): {acc:.4f} on {len(te_idx):,} objects"
+              + (f"   (original run: {float(orig):.4f}{' - identical' if abs(float(orig) - acc) < 5e-5 else ''})"
+                 if orig is not None else ""))
+        return m
 
     def predict_labels(self, X):
         """Predictions as the original class labels (strings or numbers)."""
@@ -3362,7 +3906,7 @@ class AdaptiveCTDBNN:
             print(f"✅ Data loaded successfully: {self.X_full.shape[0]} samples, {self.X_full.shape[1]} features")
             print(f"🎯 Target column: {self.target_column}")
             print(f"📊 Feature names: {self.feature_names}")
-            print(f"🎯 Classes: {np.unique(self.y_full)}")
+            print(f"🎯 Classes: {', '.join(class_names(np.unique(self.y_full)))}")
 
             return True
 
@@ -3480,7 +4024,7 @@ class AdaptiveCTDBNN:
                 class_weights = weights[..., i]
                 if np.any(class_weights != 0):
                     norm = np.linalg.norm(class_weights)
-                    print(f"     Class {i}: {norm:.6f}")
+                    print(f"     {class_name(i)}: {norm:.6f}")
 
         print(f"🔴 END CRITICAL DEBUG")
 
@@ -3555,6 +4099,101 @@ class AdaptiveCTDBNN:
             return self.model.predict_counted(X_pool, y_pool)
         return self.model.predict(X_pool)
 
+    # ------------------------------------------------------------------ the run log (what the monitor draws)
+    STATS_PREFIX = "📈 STATS "
+
+    def _open_run_log(self):
+        """Every adaptive run writes its own log file, logs/<data>_<date-time>.log: everything printed (as the
+        Output Log shows it) plus one 📈 STATS line per epoch and per round, written to the file only. The
+        training monitor draws from this file, while the run goes on and afterwards; saving a model copies it
+        beside the model (<model>_training.log). config 'run_log': False turns it off."""
+        self._close_run_log()
+        if not self.config.get('run_log', True):
+            return
+        try:
+            d = self.config.get('log_dir', 'logs')
+            os.makedirs(d, exist_ok=True)
+            name = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(self.dataset_name or 'run'))
+            self.run_log_path = os.path.abspath(os.path.join(
+                d, f"{name}_{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"))
+            self._run_log_fh = open(self.run_log_path, 'w', encoding='utf-8', buffering=1)
+            self._run_log_orig = sys.stdout
+            sys.stdout = _FileTee(sys.stdout, self._run_log_fh)
+            print(f"📝 Run log: {self.run_log_path}")
+        except Exception as e:
+            print(f"⚠️ No run log: {e}")
+            self._run_log_fh = None
+
+    def _close_run_log(self):
+        fh = getattr(self, '_run_log_fh', None)
+        if fh is None:
+            return
+        try:
+            if isinstance(sys.stdout, _FileTee) and sys.stdout.fh is fh:
+                sys.stdout = self._run_log_orig
+            fh.close()
+        except Exception:
+            pass
+        self._run_log_fh = None
+
+    def _stats(self, kind, **fields):
+        fh = getattr(self, '_run_log_fh', None)
+        if fh is None:
+            return
+        try:
+            rec = {'kind': kind, 'time': datetime.now().isoformat(timespec='milliseconds'), **fields}
+            if kind in ('start', 'round_start', 'epoch', 'round_end', 'finish'):
+                rec['memory'] = memory_now(getattr(self, 'model', None))
+            fh.write(self.STATS_PREFIX + json.dumps(rec, default=_json_default) + "\n")
+        except Exception as e:
+            print(f"⚠️ Run-log statistics stopped: {e}")
+            self._run_log_fh = None
+
+    def _per_class(self, y_true, y_pred):
+        y_true, y_pred = np.asarray(y_true, float), np.asarray(y_pred, float)
+        acc, n = {}, {}
+        for c in np.unique(y_true):
+            m = y_true == c
+            n[str(int(c))] = int(m.sum())
+            acc[str(int(c))] = float(np.mean(y_pred[m] == c)) if m.any() else None
+        return acc, n
+
+    def _monitor_call(self, event, *a):
+        """Turn a training event into a 📈 STATS line of the run log (and pass it to an attached object with
+        the same methods, if any)."""
+        try:
+            if event == 'start':
+                self._stats('start', **a[0])
+            elif event == 'round_start':
+                r, ytr, yrest = a
+                _, ntr = self._per_class(ytr, ytr)
+                _, nrest = self._per_class(yrest, yrest)
+                self._stats('round_start', round=int(r), n_train=ntr, n_remaining=nrest)
+            elif event == 'epoch':
+                r, ep, pred, ytrue, acc, interf, snap = a
+                pc, _ = self._per_class(ytrue, pred)
+                self._stats('epoch', round=int(r), epoch=int(ep), accuracy=acc, interference=interf,
+                            orthogonality=snap.get('orthogonality'), evidence_R=snap.get('evidence_R'),
+                            class_accuracy=pc)
+            elif event == 'round_end':
+                r, ytr, ptr, yte, pte, tracc, teacc, fin = a
+                pctr, ntr = self._per_class(ytr, ptr)
+                pcte, nte = self._per_class(yte, pte) if len(yte) else ({}, {})
+                self._stats('round_end', round=int(r), train_accuracy=tracc, test_accuracy=teacc,
+                            class_train_accuracy=pctr, class_test_accuracy=pcte, n_train=ntr, n_test=nte,
+                            best_round=int(getattr(self, 'best_round', 0) or 0),
+                            evidence_R=fin.get('evidence_R'), orthogonality=fin.get('orthogonality'))
+            elif event == 'finish':
+                self._stats('finish', stop_reason=a[0], best_round=a[1], best_test_accuracy=a[2])
+        except Exception as e:
+            print(f"⚠️ Run-log statistics ({event}): {e}")
+        mon = getattr(self, 'monitor', None)
+        if mon is not None and hasattr(mon, event):
+            try:
+                getattr(mon, event)(*a)
+            except Exception:
+                self.monitor = None
+
     def _ensure_fresh_model_state(self):
         """
         Ensure the model is in a fresh state for the current round's training.
@@ -3580,6 +4219,13 @@ class AdaptiveCTDBNN:
         print(f"   🔧 Freeze state verified: LH={current_lh_freeze}, WT={current_wt_freeze}")
 
     def adaptive_learn(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Adaptive learning (below), with its run log closed at the end whatever happens."""
+        try:
+            return self._adaptive_learn()
+        finally:
+            self._close_run_log()
+
+    def _adaptive_learn(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
         Main adaptive learning algorithm with scientific acid test validation.
         FIXED: Proper separate accuracy estimation by freezing model and predicting on train/test data.
@@ -3594,8 +4240,15 @@ class AdaptiveCTDBNN:
 
         X, y = self.X_full, self.y_full
 
+        self._open_run_log()
+        self.run_started = datetime.now().isoformat(timespec='seconds')
+        try:
+            self.run_machine = machine_info(getattr(self.model, 'backend', None) or self.config.get('backend'))
+            print(f"🖥️ {self.run_started}  {machine_summary(self.run_machine)}")
+        except Exception:
+            self.run_machine = None
         print(f"📦 Total samples: {len(X)}")
-        print(f"🎯 Classes: {np.unique(y)}")
+        print(f"🎯 Classes: {', '.join(class_names(np.unique(y)))}")
         print(f"📊 Feature names: {self.feature_names}")
         print(f"🎯 Target column: {self.target_column}")
 
@@ -3661,6 +4314,12 @@ class AdaptiveCTDBNN:
         min_improvement = self.adaptive_config['min_improvement']
 
         self.stop_reason = None
+        self._monitor_call('start', {
+            'dataset': self.dataset_name, 'n_objects': int(len(X)), 'features': list(self.feature_names or []),
+            'classes': {float(c): str((getattr(self, 'class_labels', None) or {}).get(float(c), c)) for c in np.unique(y)},
+            'max_rounds': int(max_rounds), 'max_epochs': int(self.config.get('max_epochs', 100) or 100),
+            'bins': self.config.get('resol'), 'started': self.run_started, 'machine': self.run_machine,
+            'holdout': int(len(self.holdout_indices))})
         print(f"\n🔄 Starting adaptive learning for up to {max_rounds} rounds "
               f"(stops earlier after {patience} rounds without improvement, or when no remaining object is misclassified)...")
         self.adaptive_start_time = datetime.now()
@@ -3697,7 +4356,20 @@ class AdaptiveCTDBNN:
             # Train with current subset (the recorder, if any, sees every epoch)
             if self.recorder is not None:
                 self.recorder.begin_round(f'R{round_num}', initial_indices)
+            if getattr(self, '_run_log_fh', None) is not None or getattr(self, 'monitor', None) is not None:
+                _y_rest = y[remaining_indices]
+                self._monitor_call('round_start', round_num, np.asarray(y_train, float), np.asarray(_y_rest, float))
+                _rec, _yk = self.recorder, np.asarray(y_train, float)
+
+                def _observe(model, epoch, probs, acc, interf, _rec=_rec, _yk=_yk, _r=round_num):
+                    if _rec is not None:
+                        _rec(model, epoch, probs, acc, interf)
+                    snap = model.phase_history[-1] if getattr(model, 'phase_history', None) else {}
+                    self._monitor_call('epoch', _r, epoch, np.argmax(probs, axis=1) + 1.0, _yk, float(acc),
+                                       float(interf), snap)
+                self.model.epoch_observer = _observe
             training_time = self.model.train(X_train, y_train)
+            self.model.epoch_observer = self.recorder
             print(f"✅ Training completed in {training_time:.3f}s")
 
             # CAPTURE TENSOR STATE FOR EVOLUTION VISUALIZATION
@@ -3726,8 +4398,13 @@ class AdaptiveCTDBNN:
 
             # Test 1: Training data accuracy (using FROZEN model)
             print("🎯 Calculating training accuracy with FROZEN model...")
-            train_predictions = self.model.predict(X_train)
-            train_accuracy = accuracy_score(y_train, train_predictions)
+            # Each training object is scored leave-one-out, as the pool is: with its own count in the likelihood
+            # tables a training object usually looks right whatever the weights (with fine bins it is often
+            # alone in its cells), so that 'counted' figure is close to 1.0 and says little.
+            _train_counted_pred = self.model.predict(X_train)
+            train_accuracy_counted = accuracy_score(y_train, _train_counted_pred)
+            _train_pred = (self._pool_predict(X_train, y_train) if self._pool_scoring_loo() else _train_counted_pred)
+            train_accuracy = accuracy_score(y_train, _train_pred)
 
             # Test 2: Test data accuracy (remaining data) using FROZEN model
             X_test = X[remaining_indices]
@@ -3791,9 +4468,15 @@ class AdaptiveCTDBNN:
                       f"({h.get('phase_mode', '?')})")
 
             print(f"📊 ACCURATE ACCURACY REPORT (Round {round_num} - FROZEN MODEL):")
-            print(f"   🎯 Training accuracy:    {train_accuracy:.4f} ({n_train} samples)")
+            print(f"   🎯 Training accuracy:    {train_accuracy:.4f} ({n_train} samples, leave-one-out; "
+                  f"with their own counts included: {train_accuracy_counted:.4f})")
             print(f"   📊 Test accuracy:        {test_accuracy:.4f} ({n_test} samples)")
             print(f"   🧪 Overall accuracy:     {overall_accuracy:.4f} (weighted)")
+            self._monitor_call('round_end', round_num, np.asarray(y_train, float), np.asarray(_train_pred, float),
+                               np.asarray(y_test, float),
+                               np.asarray(test_predictions if len(X_test) else [], float),
+                               float(train_accuracy), float(test_accuracy),
+                               dict(getattr(self.model, 'phase_final', None) or {}))
 
             # Unfreeze weights for next training (keep LH frozen)
             self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=False)
@@ -3849,10 +4532,22 @@ class AdaptiveCTDBNN:
                 else:
                     n_classes = len(np.unique(y))
                     test_probs = np.ones((len(X_test), n_classes)) / n_classes
+                # unclipped log-probabilities: with many feature pairs the probabilities saturate at 0 and 1, and
+                # every misclassified object would get the same clipped divergence
+                test_logp = None
+                try:
+                    if self._pool_scoring_loo() and hasattr(self.model, 'predict_log_proba_counted'):
+                        test_logp = self.model.predict_log_proba_counted(X_test, y_test)
+                    elif hasattr(self.model, 'predict_log_proba'):
+                        test_logp = self.model.predict_log_proba(X_test)
+                    if test_logp is not None and np.shape(test_logp) != np.shape(test_probs):
+                        test_logp = None
+                except Exception:
+                    test_logp = None
 
                 samples_to_add_indices = self._select_divergent_samples(
                     X_test, y_test, test_predictions, test_probs,
-                    misclassified_indices, remaining_indices
+                    misclassified_indices, remaining_indices, log_probabilities=test_logp
                 )
 
                 if samples_to_add_indices:
@@ -3917,6 +4612,7 @@ class AdaptiveCTDBNN:
             self.best_round = self.adaptive_round
 
         print(f"🏆 Best overall accuracy: {self.best_accuracy:.4f} (round {self.best_round})")
+        self._monitor_call('finish', self.stop_reason, int(self.best_round), float(self.best_test_accuracy))
         print(f"🏆 Best training accuracy: {self.best_train_accuracy:.4f}")
         print(f"🏆 Best test accuracy: {self.best_test_accuracy:.4f}")
         print(f"📊 Final training set: {len(self.best_training_indices)} samples ({len(self.best_training_indices)/len(X)*100:.1f}% of total)")
@@ -3949,7 +4645,8 @@ class AdaptiveCTDBNN:
         print("🔒 Freezing final model for accurate evaluation...")
         self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=True)
 
-        final_train_predictions = self.model.predict(X_train_best)
+        final_train_predictions = (self._pool_predict(X_train_best, y_train_best) if self._pool_scoring_loo()
+                                   else self.model.predict(X_train_best))
         final_train_accuracy = accuracy_score(y_train_best, final_train_predictions)
 
         final_test_predictions = self._pool_predict(X_test_best, y_test_best)
@@ -4197,7 +4894,7 @@ class AdaptiveCTDBNN:
                 selected_indices = class_indices
 
             initial_indices.extend(selected_indices)
-            print(f"   Class {class_id}: Selected {len(selected_indices)} samples")
+            print(f"   {class_name(class_id)}: Selected {len(selected_indices)} samples")
 
         X_train = X[initial_indices]
         y_train = y[initial_indices]
@@ -4206,7 +4903,8 @@ class AdaptiveCTDBNN:
 
     def _select_divergent_samples(self, X_remaining: np.ndarray, y_remaining: np.ndarray,
                                     predictions: np.ndarray, probabilities: np.ndarray,
-                                    misclassified_indices: np.ndarray, remaining_indices: List[int]) -> List[int]:
+                                    misclassified_indices: np.ndarray, remaining_indices: List[int],
+                                    log_probabilities: Optional[np.ndarray] = None) -> List[int]:
         """
         Select most divergent failed candidates using KL divergence criteria.
 
@@ -4244,17 +4942,25 @@ class AdaptiveCTDBNN:
             true_dist = np.zeros(len(pred_dist))
             true_dist[true_slot - 1] = 1.0
 
-            # Add small epsilon to avoid log(0)
-            epsilon = 1e-10
-            true_dist = np.clip(true_dist, epsilon, 1.0)
-            pred_dist = np.clip(pred_dist, epsilon, 1.0)
+            if log_probabilities is not None:
+                # KL(one-hot true || predicted) = -ln P(true class), exact from the log-probabilities
+                lp = np.asarray(log_probabilities[idx_in_remaining], dtype=float).reshape(-1)
+                m = np.max(lp)
+                kl_divergence = float(m + np.log(np.sum(np.exp(lp - m))) - lp[true_slot - 1])
+                if not np.isfinite(kl_divergence):
+                    kl_divergence = 1e300
+            else:
+                # Add small epsilon to avoid log(0)
+                epsilon = 1e-10
+                true_dist = np.clip(true_dist, epsilon, 1.0)
+                pred_dist = np.clip(pred_dist, epsilon, 1.0)
 
-            # Normalize distributions
-            true_dist = true_dist / np.sum(true_dist)
-            pred_dist = pred_dist / np.sum(pred_dist)
+                # Normalize distributions
+                true_dist = true_dist / np.sum(true_dist)
+                pred_dist = pred_dist / np.sum(pred_dist)
 
-            # Calculate KL divergence
-            kl_divergence = np.sum(true_dist * np.log(true_dist / pred_dist))
+                # Calculate KL divergence
+                kl_divergence = np.sum(true_dist * np.log(true_dist / pred_dist))
 
             class_samples[true_class].append({
                 'index': original_idx,
@@ -4304,7 +5010,7 @@ class AdaptiveCTDBNN:
 
             if selected_for_class:
                 avg_kl = np.mean([s['kl_divergence'] for s in selected_for_class])
-                print(f"   ✅ Class {class_id}: Selected {len(selected_for_class)} samples (avg KL: {avg_kl:.4f})")
+                print(f"   ✅ {class_name(class_id)}: Selected {len(selected_for_class)} samples (avg KL = mean -ln P(true class): {avg_kl:.4f})")
 
         print(f"📥 Total KL-divergent samples to add: {len(samples_to_add)}")
         return samples_to_add
@@ -4312,6 +5018,8 @@ class AdaptiveCTDBNN:
     def _get_original_class_label(self, encoded_class: int) -> str:
         """Convert encoded class back to original label"""
         if hasattr(self, 'label_encoder') and hasattr(self.label_encoder, 'classes_'):
+            if getattr(self, 'class_labels', None):
+                return class_name(encoded_class)
             try:
                 return str(self.label_encoder.inverse_transform([encoded_class])[0])
             except:
@@ -4595,6 +5303,19 @@ _GUI_RUN_PAGE_ACTIONS = {'run_pipeline', 'load_image_folder', 'run_cdbnn_model',
                          'predict_images'}
 
 
+class _MonitorBridge:
+    """Opens the window's training monitor on the run log as soon as a run starts writing it."""
+
+    def __init__(self, gui):
+        self.gui = gui
+
+    def start(self, info):
+        am = getattr(self.gui, 'adaptive_model', None)
+        path = getattr(am, 'run_log_path', None)
+        if path:
+            self.gui.open_training_monitor(path)
+
+
 class AdaptiveCTDBNNGUI:
     """
     Enhanced GUI for Adaptive CT-DBNN with feature selection and hyperparameter configuration.
@@ -4645,6 +5366,9 @@ class AdaptiveCTDBNNGUI:
         self.model_choice_var = tk.StringVar(value="CT-DBNN")
         self.idbnn_dir_var = tk.StringVar(value="IDBNN")
         self.cdbnn_epochs_var = tk.StringVar(value="")          # image extractor's own training (cdbnn, VICReg)
+        self.save_split_var = tk.BooleanVar(value=True)         # training/test objects saved with the model
+        self.monitor_auto_var = tk.BooleanVar(value=True)       # open the training monitor when a run starts
+        self.training_monitor = None
         self.train_epochs_var = tk.StringVar(value="100")      # CT-DBNN training epochs per round: Data tab
                                                                # 'Epochs' and Hyperparameters 'Max Epochs' are one value
         # image feature extractor: cdbnn's autoencoder, a pretrained network (DINOv2) or VICReg self-supervision
@@ -4691,25 +5415,29 @@ class AdaptiveCTDBNNGUI:
         self.notebook = ttk.Notebook(main_frame)
         self.notebook.pack(fill=tk.BOTH, expand=True, pady=10)
 
-        # Data Management Tab
-        self.data_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.data_tab, text="📊 Data Management")
+        # Every tab scrolls (scrollbar only when its content is taller than the window; mouse wheel anywhere)
+        enable_wheel_scrolling(self.root)
 
-        # Hyperparameters Tab
+        def scroll_tab(title):
+            outer, inner = make_scrollable(self.notebook)
+            self.notebook.add(outer, text=title)
+            return inner
+
+        # Data Management Tab
+        self.data_tab = scroll_tab("📊 Data Management")
+
+        # Hyperparameters Tab (has its own scrolling canvas)
         self.hyperparams_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.hyperparams_tab, text="⚙️ Hyperparameters")
 
         # Training Tab
-        self.training_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.training_tab, text="🚀 Training & Evaluation")
+        self.training_tab = scroll_tab("🚀 Training & Evaluation")
 
         # TOPCAT and column tools
-        self.topcat_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.topcat_tab, text="🔭 TOPCAT & Columns")
+        self.topcat_tab = scroll_tab("🔭 TOPCAT & Columns")
 
         # Candidate selection in new survey data
-        self.cand_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.cand_tab, text="🔭 Surveys & Candidates")
+        self.cand_tab = scroll_tab("🔭 Surveys & Candidates")
 
         # Setup each tab
         self.setup_data_tab()
@@ -4784,7 +5512,27 @@ class AdaptiveCTDBNNGUI:
 
         # Create frame for feature list with scrollbar
         feature_list_frame = ttk.Frame(feature_frame)
-        feature_list_frame.grid(row=1, column=1, columnspan=3, sticky=tk.NSEW, padx=5, pady=5)
+        feature_list_frame.grid(row=1, column=1, columnspan=2, sticky=tk.NSEW, padx=5, pady=5)
+
+        # The ticked features, in their own list: easy to check (and untick) when the table has many columns
+        sel_frame = ttk.LabelFrame(feature_frame, text="Selected features (0)", padding=4)
+        sel_frame.grid(row=1, column=3, sticky=tk.NSEW, padx=5, pady=5)
+        self.selected_frame = sel_frame
+        sel_inner = ttk.Frame(sel_frame)
+        sel_inner.pack(fill=tk.BOTH, expand=True)
+        self.selected_listbox = tk.Listbox(sel_inner, height=10, width=28, selectmode=tk.EXTENDED,
+                                           activestyle="none", exportselection=False)
+        sel_sb = ttk.Scrollbar(sel_inner, orient="vertical", command=self.selected_listbox.yview)
+        self.selected_listbox.configure(yscrollcommand=sel_sb.set)
+        self.selected_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sel_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.selected_listbox.bind("<Double-Button-1>", lambda e: self._unselect_highlighted())
+        self.selected_listbox.bind("<Delete>", lambda e: self._unselect_highlighted())
+        ttk.Button(sel_frame, text="✖ Remove highlighted", command=self._unselect_highlighted).pack(fill=tk.X, pady=(4, 0))
+        ttk.Label(sel_frame, text="double-click or Delete also removes", foreground="gray",
+                  font=("TkDefaultFont", 8)).pack(anchor=tk.W)
+        feature_frame.columnconfigure(1, weight=3)
+        feature_frame.columnconfigure(3, weight=1)
 
         # Create canvas and scrollbar for feature list
         self.feature_canvas = tk.Canvas(feature_list_frame, height=200)
@@ -4844,8 +5592,9 @@ class AdaptiveCTDBNNGUI:
             lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
         )
 
-        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
+        _hp_win = canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set, highlightthickness=0)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(_hp_win, width=e.width))
 
         # Pack canvas and scrollbar
         canvas.pack(side="left", fill="both", expand=True)
@@ -5111,8 +5860,21 @@ class AdaptiveCTDBNNGUI:
                   command=self.save_model, width=12).pack(side=tk.LEFT, padx=2)
         ttk.Button(io_frame, text="Load Model",
                   command=self.load_model, width=12).pack(side=tk.LEFT, padx=2)
+        ttk.Button(io_frame, text="♻️ Rebuild from saved split…",
+                  command=self.rebuild_from_split).pack(side=tk.LEFT, padx=2)
         ttk.Button(io_frame, text="Exit",
                   command=self.exit_application, width=12).pack(side=tk.LEFT, padx=2)
+        ttk.Checkbutton(io_frame, text="💾 Save training and test data with the model",
+                        variable=self.save_split_var).pack(side=tk.LEFT, padx=10)
+
+        mon_frame = ttk.LabelFrame(self.training_tab, text="Training monitor (drawn from the run log)", padding="6")
+        mon_frame.pack(fill=tk.X, pady=5)
+        ttk.Button(mon_frame, text="📈 Training Monitor", command=self.open_training_monitor).pack(side=tk.LEFT, padx=2)
+        ttk.Button(mon_frame, text="📂 Plot a saved log…", command=self.open_log_in_monitor).pack(side=tk.LEFT, padx=2)
+        ttk.Checkbutton(mon_frame, text="open it when training starts",
+                        variable=self.monitor_auto_var).pack(side=tk.LEFT, padx=10)
+        ttk.Label(mon_frame, text="Every run writes logs/<data>_<date-time>.log (and <model>_training.log when saved)",
+                  foreground="gray").pack(side=tk.LEFT, padx=6)
 
         # Create a notebook for output and results
         output_notebook = ttk.Notebook(self.training_tab)
@@ -5261,9 +6023,44 @@ Data Types:
                 cb = ttk.Checkbutton(self.feature_scroll_frame, text=display_text, variable=var)
 
             cb.pack(anchor=tk.W, padx=5, pady=2)
+            var.trace_add("write", self._schedule_selected_refresh)
 
+        self._schedule_selected_refresh()
         self.log_output(f"🔧 Available columns: {len(columns)} total")
         self.log_output(f"🎯 Current target: {self.target_var.get()}")
+
+    def _refresh_selected_features(self):
+        """Fill the 'Selected features' list from the ticked check boxes (table order; the target left out)."""
+        self._sel_refresh_pending = False
+        lb = getattr(self, 'selected_listbox', None)
+        if lb is None:
+            return
+        tgt = self.target_var.get()
+        sel = [c for c, v in self.feature_vars.items() if v.get() and c != tgt]
+        try:
+            top = lb.yview()[0]
+            lb.delete(0, tk.END)
+            for c in sel:
+                lb.insert(tk.END, c)
+            lb.yview_moveto(top)
+            self.selected_frame.config(text=f"Selected features ({len(sel)} of "
+                                            f"{len([c for c in self.feature_vars if c != tgt])})")
+        except tk.TclError:
+            pass
+
+    def _schedule_selected_refresh(self, *_):
+        if not getattr(self, '_sel_refresh_pending', False):
+            self._sel_refresh_pending = True
+            self.root.after_idle(self._refresh_selected_features)
+
+    def _unselect_highlighted(self):
+        lb = self.selected_listbox
+        names = [lb.get(i) for i in lb.curselection()]
+        for n in names:
+            if n in self.feature_vars:
+                self.feature_vars[n].set(False)
+        if names:
+            self.log_output(f"➖ Unticked: {', '.join(names)}")
 
     def on_target_selected(self, event):
         """Handle target column selection."""
@@ -5274,6 +6071,7 @@ Data Types:
                     var.set(False)
                 else:
                     var.set(True)
+            self._schedule_selected_refresh()
 
     def select_all_features(self):
         """Select all features."""
@@ -5494,8 +6292,7 @@ Data Types:
 
                 if messagebox.askyesno("Animation Ready",
                                      "Tensor evolution animation created!\n\nOpen in browser now?"):
-                    import webbrowser
-                    webbrowser.open(f'file://{os.path.abspath(animation_path)}')
+                    open_page(animation_path)
             else:
                 self.log_output("❌ Failed to create evolution animation")
 
@@ -5516,8 +6313,7 @@ Data Types:
                 self.adaptive_model, level=level, fmt=fmt)
             self.log_output(f"✅ Saved: {path}")
             if messagebox.askyesno("Visualisation ready", f"Saved to:\n{path}\n\nOpen it now?"):
-                import webbrowser
-                webbrowser.open(f'file://{os.path.abspath(path)}')
+                open_page(path)
         except Exception as e:
             self.log_output(f"❌ Error creating evidence-orthogonality dashboard: {e}")
             traceback.print_exc()
@@ -5535,8 +6331,7 @@ Data Types:
                 self.adaptive_model, level=level, fmt=fmt)
             self.log_output(f"✅ Saved: {path}")
             if messagebox.askyesno("Visualisation ready", f"Saved to:\n{path}\n\nOpen it now?"):
-                import webbrowser
-                webbrowser.open(f'file://{os.path.abspath(path)}')
+                open_page(path)
         except Exception as e:
             self.log_output(f"❌ Error creating orthogonality dashboard: {e}")
             traceback.print_exc()
@@ -5566,8 +6361,7 @@ Data Types:
 
                 if messagebox.askyesno("Chart Ready",
                                      "Orthogonality evolution chart created!\n\nOpen in browser now?"):
-                    import webbrowser
-                    webbrowser.open(f'file://{os.path.abspath(chart_path)}')
+                    open_page(chart_path)
             else:
                 self.log_output("❌ Failed to create orthogonality evolution chart")
 
@@ -5600,8 +6394,7 @@ Data Types:
 
                 if messagebox.askyesno("Dashboard Ready",
                                      "Evolution dashboard created!\n\nOpen in browser now?"):
-                    import webbrowser
-                    webbrowser.open(f'file://{os.path.abspath(dashboard_path)}')
+                    open_page(dashboard_path)
             else:
                 self.log_output("❌ Failed to create evolution dashboard")
 
@@ -5645,8 +6438,7 @@ Data Types:
 
                     if messagebox.askyesno("Visualization Ready",
                                          "Spherical tensor visualization created!\n\nOpen in browser now?"):
-                        import webbrowser
-                        webbrowser.open(f'file://{os.path.abspath(spherical_path)}')
+                        open_page(spherical_path)
                 else:
                     self.log_output(f"❌ Visualization file not found at: {spherical_path}")
             else:
@@ -6007,7 +6799,7 @@ Data Types:
             total_samples = len(training_indices)
             for cls, count in zip(unique, counts):
                 percentage = (count / total_samples) * 100
-                self.results_text.insert(tk.END, f"  Class {cls}: {count} samples ({percentage:.1f}%)\n")
+                self.results_text.insert(tk.END, f"  {class_name(cls)}: {count} samples ({percentage:.1f}%)\n")
 
         # Add timestamp
         self.results_text.insert(tk.END, f"\n📅 Results generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
@@ -6030,7 +6822,8 @@ Data Types:
             self.log_output("🚀 Starting adaptive learning with KL-divergence...")
             self.log_output("🔬 Using orthogonalization in each training round")
 
-            # Start adaptive learning
+            # Start adaptive learning (the monitor follows the run log once the run opens it)
+            self.adaptive_model.monitor = _MonitorBridge(self) if self.monitor_auto_var.get() else None
             X_train, y_train, X_test, y_test = self.adaptive_model.adaptive_learn()
 
             # Create results dictionary for display
@@ -6236,11 +7029,63 @@ Data Types:
         )
 
         if file_path:
+            self.adaptive_model.save_split_data = bool(self.save_split_var.get())
             success = self.adaptive_model.save_model(file_path)
             if success:
                 self.log_output(f"✅ Model saved to: {file_path}")
             else:
                 self.log_output(f"❌ Failed to save model")
+
+    # ------------------------------------------------------------------ training monitor, saved splits
+    def _monitor_window(self):
+        import ctdbnn_monitor
+        if self.training_monitor is None or self.training_monitor.closed:
+            self.training_monitor = ctdbnn_monitor.TrainingMonitor(self.root)
+        try:
+            self.training_monitor.win.lift()
+        except Exception:
+            pass
+        return self.training_monitor
+
+    def open_training_monitor(self, path=None):
+        """The monitor on the current (or last) run's log; without one, it asks for a log file."""
+        am = getattr(self, 'adaptive_model', None)
+        path = path or (getattr(am, 'run_log_path', None) if am is not None else None)
+        try:
+            mon = self._monitor_window()
+        except Exception as e:
+            self.log_output(f"❌ Training monitor: {e}")
+            return
+        if path and os.path.exists(path):
+            if mon.path != path:
+                mon.follow(path)
+        else:
+            mon.open_log()
+
+    def open_log_in_monitor(self):
+        try:
+            self._monitor_window().open_log()
+        except Exception as e:
+            self.log_output(f"❌ Training monitor: {e}")
+
+    def rebuild_from_split(self):
+        """Rebuild a model from its saved training and test data (<model>_train.csv, _test.csv and
+        _adaptive_state.json): trained once on the same objects with the same settings, no adaptive rounds."""
+        p = filedialog.askopenfilename(title="Saved training data (<model>_train.csv)",
+                                       initialdir="Models" if os.path.isdir("Models") else ".",
+                                       filetypes=[("Training data", "*_train.csv"), ("CSV", "*.csv"), ("All", "*.*")])
+        if not p:
+            return
+        try:
+            m = AdaptiveCTDBNN.from_split(p)
+        except Exception as e:
+            self.log_output(f"❌ Rebuild from saved split: {e}")
+            messagebox.showerror("Rebuild from saved split", str(e))
+            return
+        self.adaptive_model = m
+        self.model_trained = True
+        self.log_output(f"♻️ Model rebuilt from {os.path.basename(p)}: test accuracy {m.best_test_accuracy:.4f} "
+                        f"on {len(m.final_pool[1]):,} remaining objects. Save Model keeps it.")
 
     def load_model(self):
         """Load a model."""
@@ -6957,6 +7802,9 @@ Data Types:
         self._in_pump = True
         try:
             self._drain_console()
+            mon = getattr(self, 'training_monitor', None)
+            if mon is not None and not mon.closed:
+                mon.poll_now()
             if self._busy_label:
                 self.status_var.set(f"⏳ {self._busy_label}... {int(now - self._busy_started)} s "
                                     f"(working; output below)")
@@ -7216,8 +8064,7 @@ Data Types:
                     # Ask to open in browser
                     if messagebox.askyesno("Dashboard Ready",
                                          "Interactive dashboard created!\n\nOpen in browser now?"):
-                        import webbrowser
-                        webbrowser.open(f'file://{os.path.abspath(dashboard_path)}')
+                        open_page(dashboard_path)
                 else:
                     self.log_output(f"❌ Dashboard file not found at: {dashboard_path}")
             else:
@@ -7289,6 +8136,8 @@ def run_command_line():
     round_suite = False
     to_topcat = False
     export_predictions = None
+    save_split = True
+    from_split = None
 
     def need_value(i):
         if i + 1 >= len(sys.argv):
@@ -7463,6 +8312,12 @@ def run_command_line():
         elif arg == "--topcat":
             to_topcat = True
             i += 1
+        elif arg == "--no-save-split":
+            save_split = False
+            i += 1
+        elif arg == "--from-split":
+            from_split = need_value(i)
+            i += 2
         elif arg == "--export-predictions":
             export_predictions = need_value(i)
             i += 2
@@ -7504,6 +8359,24 @@ def run_command_line():
         if not m.load_model(load_model_file):
             return
         m.predict_images(predict_images_dir, pipeline_file, mosaics=make_mosaics)
+        return
+
+    if from_split:                                    # rebuild a model from saved training/test data
+        try:
+            m = AdaptiveCTDBNN.from_split(from_split)
+        except Exception as e:
+            print(f"❌ --from-split: {e}")
+            return
+        base = from_split[:-len('_train.csv')] if from_split.endswith('_train.csv') else os.path.splitext(from_split)[0]
+        m.save_split_data = False                     # the split is already on disk
+        m.save_model(base + '_reproduced.bin')
+        if export_predictions:
+            try:
+                pt = m.predictions_table()
+                CTOP.write_table(pt, export_predictions)
+                print(f"📤 Predictions: {export_predictions}")
+            except Exception as e:
+                print(f"⚠️ Could not export predictions: {e}")
         return
 
     if file_path and os.path.isdir(file_path):        # a folder of class sub-folders is an image set
@@ -7596,6 +8469,7 @@ def run_command_line():
         adaptive_model.save_model()
         return
 
+    adaptive_model.save_split_data = save_split
     X_train, y_train, X_test, y_test = adaptive_model.adaptive_learn()
     print(f"✅ Adaptive learning completed!")
     print(f"📊 Results: {len(X_train)} training samples, {len(X_test)} test samples")
@@ -7679,6 +8553,10 @@ Options:
                              all of it, and each round is tested on the remaining data, each object scored
                              leave-one-out (its own count removed); the best round comes from that
   --fresh                    Start fresh: no label map, weights or adaptive state from earlier runs
+  --no-save-split            Do not write the training and test objects beside the saved model
+                             (default: <model>_train.csv and <model>_test.csv, every column of the data)
+  --from-split F_train.csv   Rebuild a model from saved training/test data without the adaptive rounds
+                             (settings from F_adaptive_state.json beside it); saves F_reproduced.bin
   --model M                  ct (CT-DBNN, default), convex (Convex-T DBNN, convex_dbnn.py, GPU when
                              available) or adbnn (IDBNN adbnn.py, needs --idbnn-dir)
   --model cdbnn              Images (--images DIR) -> cdbnn features -> --feature-model (adbnn, the

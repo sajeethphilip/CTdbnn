@@ -25,7 +25,7 @@ Precision: float64 by default, so results agree with the Numba path to round-off
 'float32' is faster on most GPUs (log-evidence sums are well within float32 range). Apple's MPS has no
 float64, so it uses float32 there.
 """
-__version__ = "2026.12.24.2"
+__version__ = "2027.01.01.1"
 
 import time
 import numpy as np
@@ -151,6 +151,7 @@ class TorchCTDBNN(ParallelCTDBNN):
             bins = self._find_closest_bins_batch(features_norm)
         Gtab = np.ascontiguousarray(overlap_table(self.class_vectors, self.outnodes).real)
         probs, d, c = self._torch_scores(features_norm, bins, Gtab)
+        self._mask_empty_classes(probs)
         denom = d + c
         return probs, (c / denom if denom > 0 else 0.0)
 
@@ -160,7 +161,7 @@ class TorchCTDBNN(ParallelCTDBNN):
         self._ensure_class_vectors()
         if self._use_complex_path():
             return self._complex_eval(features_norm, bins)[0]
-        return self._torch_scores(features_norm, bins, None)[0]          # magnitude-only path
+        return self._mask_empty_classes(self._torch_scores(features_norm, bins, None)[0])   # magnitude-only path
 
     # ------------------------------------------------------------------ training
     def _boost_epoch(self, features_norm, bins, true_k, probs, missing, gain, rate, learn, min_w):

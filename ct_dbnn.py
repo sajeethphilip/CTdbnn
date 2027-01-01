@@ -7,11 +7,26 @@ PREDICTION AND TRAINING RUN IN COMPLEX SPACE; CLASS ORTHOGONALITY IS LEARNED (OR
 """
 
 import numpy as np
-__version__ = "2026.12.31.2"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2027.01.01.3"   # checked by CT_DBNN_Colab_Demo.ipynb
 
 # A GUI sets this to a callable (no arguments) that keeps its window alive; long loops call it between steps.
 PROGRESS_HOOK = None
 
+
+
+
+def open_page(path):
+    """Open an HTML page or URL in a new tab of the running browser (dbnn_browser.py; without it, Python's
+    webbrowser in a new tab)."""
+    try:
+        from dbnn_browser import open_in_browser
+        return open_in_browser(path)
+    except ImportError:
+        import os as _os
+        import webbrowser as _wb
+        p = str(path)
+        return _wb.open_new_tab(p if p.startswith(("http://", "https://", "file://"))
+                                else "file://" + _os.path.abspath(p))
 
 def progress_tick():
     """Give a GUI a chance to redraw and show progress (no-op without a hook)."""
@@ -3327,6 +3342,27 @@ class ParallelCTDBNN:
             self.anti_wts, self.class_vectors, features_norm, bins, true_k, probs,
             self.innodes, self.outnodes, missing, gain, rate, learn, min_w)
 
+    def _mask_empty_classes(self, probs, logp=None):
+        """A class with no training objects (its code kept by a label map, but absent from these data) is
+        never predicted: its probability is set to 0 and the rest renormalised, in place."""
+        try:
+            counts = self.class_counts()
+        except Exception:
+            return probs
+        empty = np.asarray(counts) <= 0
+        if not empty.any() or empty.all() or probs is None or probs.shape[-1] != len(empty):
+            return probs
+        probs[:, empty] = 0.0
+        s = probs.sum(axis=1, keepdims=True)
+        keep = ~empty
+        with np.errstate(invalid='ignore', divide='ignore'):
+            probs[:] = np.where(s > 0, probs / np.where(s > 0, s, 1.0), keep / keep.sum())
+        if logp is not None and logp.shape == probs.shape:
+            logp[:, empty] = -np.inf
+            m = logp[:, keep].max(axis=1, keepdims=True)
+            logp[:, keep] -= m + np.log(np.exp(logp[:, keep] - m).sum(axis=1, keepdims=True))
+        return probs
+
     def _complex_eval(self, features_norm, bins=None):
         """Probabilities plus interference ratio = |cross-talk| / (|direct| + |cross-talk|)."""
         if bins is None:
@@ -3337,6 +3373,7 @@ class ParallelCTDBNN:
             self.global_anti_net, self.anti_wts, Gtab, features_norm, bins,
             self.innodes, self.outnodes, float(self.config['missing_value_placeholder']),
             *self._likelihood_terms(), self._last_logp)
+        self._mask_empty_classes(probs, self._last_logp)
         denom = direct.sum() + cross.sum()
         return probs, (cross.sum() / denom if denom > 0 else 0.0)
 
@@ -3604,8 +3641,9 @@ class ParallelCTDBNN:
             raise ValueError("No training history: train the model first.")
         prefix = prefix or self.model_metadata.get('data_name', 'model')
         path = os.path.join(output_dir, f'{prefix}_evidence_orthogonality.{"html" if fmt == "html" else "png"}')
-        classes = [self.encoded_to_class.get(float(k), k) for k in range(1, self.outnodes + 1)] \
-            if self.encoded_to_class else None
+        ol = getattr(self, 'original_labels', None) or {}     # the adaptive wrapper's codes -> names
+        classes = [str(ol.get(float(k), self.encoded_to_class.get(float(k), k) if self.encoded_to_class else k))
+                   for k in range(1, self.outnodes + 1)] if (ol or self.encoded_to_class) else None
         cont = self.contamination_report(eval_features, eval_targets) if eval_features is not None else None
         out = create_orthogonality_dashboard(
             self.phase_history, path, x_label='Epoch',
@@ -3810,7 +3848,9 @@ class ParallelCTDBNN:
             'evidence_R_end': self.phase_final.get('evidence_R')})
 
         print(f"✅ Training completed in {training_time:.3f}s (best epoch {best['epoch']})")
-        print(f"🎯 Training accuracy: {acc*100:.2f}%")
+        print(f"🎯 Training accuracy: {acc*100:.2f}%"
+              + (" (leave-one-out: each training object without its own counts)"
+                 if str(self.config.get('train_scoring', 'leave_one_out')) == 'leave_one_out' else ""))
         r0, r1 = self.phase_history[0].get('evidence_R'), self.phase_final.get('evidence_R')
         if r0 is not None and r1 is not None:
             print(f"📐 Evidence orthogonality (mean |corr| between feature pairs within class): "
@@ -3895,7 +3935,7 @@ class ParallelCTDBNN:
             *self._likelihood_terms()
         )
 
-        return probabilities
+        return self._mask_empty_classes(probabilities)
 
     def compute_class_probabilities(self, features_norm, sample_idx):
         """
@@ -4009,7 +4049,8 @@ class ParallelCTDBNN:
                 lp))
             logs.append(lp)
         self._last_logp = np.vstack(logs) if logs else np.zeros((0, self.outnodes))
-        return np.vstack(out) if out else np.zeros((0, self.outnodes))
+        probs = np.vstack(out) if out else np.zeros((0, self.outnodes))
+        return self._mask_empty_classes(probs, self._last_logp)
 
     def predict_log_proba(self, features):
         """Log class probabilities. Unlike predict_proba they do not round to exactly 0 and 1, so they still
@@ -4782,8 +4823,7 @@ def create_orthogonality_dashboard(snapshots, out_path, x_label='Epoch', title=N
 
 def open_in_browser(path):
     """Open a generated visualisation in the default browser."""
-    import webbrowser
-    webbrowser.open('file://' + os.path.abspath(path))
+    open_page(path)
 
 
 

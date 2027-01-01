@@ -32,11 +32,26 @@ import pandas as pd
 
 import survey_query as SQ
 
-__version__ = "2027.01.01.3"
+__version__ = "2027.01.01.4"
 
 IMAGE_MEMBERS = [("pretrained", "pretrained DINOv2"), ("vicreg", "VICReg (GPU)"),
                  ("descriptors", "morphology descriptors"), ("pixels", "pixels")]
 
+
+
+
+def open_page(path):
+    """Open an HTML page or URL in a new tab of the running browser (dbnn_browser.py; without it, Python's
+    webbrowser in a new tab)."""
+    try:
+        from dbnn_browser import open_in_browser
+        return open_in_browser(path)
+    except ImportError:
+        import os as _os
+        import webbrowser as _wb
+        p = str(path)
+        return _wb.open_new_tab(p if p.startswith(("http://", "https://", "file://"))
+                                else "file://" + _os.path.abspath(p))
 
 def _read_table(path):
     try:
@@ -830,8 +845,7 @@ class SurveyWorkbench:
         if not p:
             messagebox.showinfo("Candidates", "Select candidates first.", parent=self.win)
             return
-        import webbrowser
-        webbrowser.open("file://" + os.path.abspath(p))
+        open_page(p)
 
     def cand_topcat(self):
         if self._need() and getattr(self.selector, "result_", None) is not None:
