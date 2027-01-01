@@ -34,6 +34,7 @@ The archives must be reachable from the machine (they are public; a firewall or 
 import os
 import sys
 import io
+import re
 import time
 import threading
 import urllib.parse
@@ -42,7 +43,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 
-__version__ = "2027.01.01.1"
+__version__ = "2027.01.01.2"
+
+# SDSS release on SkyServer (cumulative; DR20, July 2026). Set DBNN_SDSS_RELEASE=dr18 (etc.) to use another.
+import os as _os
+SDSS_RELEASE = _os.environ.get("DBNN_SDSS_RELEASE", "dr20").lower()
 
 USER_AGENT = f"CT-DBNN survey_query/{__version__} (+https://github.com/sajeethphilip)"
 
@@ -83,11 +88,18 @@ def _get(url, params=None, timeout=120, retries=2, stream=False, session=None):
     for attempt in range(retries + 1):
         try:
             r = s.get(url, params=params, timeout=timeout, stream=stream)
-            if r.status_code >= 500 and attempt < retries:
-                last = RuntimeError(f"HTTP {r.status_code} from {url}")
-                time.sleep(2 * (attempt + 1))
-                continue
-            r.raise_for_status()
+            if r.status_code >= 400:
+                msg = r.text[:600]
+                try:                                     # SkyServer and others answer errors in JSON
+                    j = r.json()
+                    msg = j.get("ErrorMessage") or j.get("message") or msg
+                except Exception:
+                    pass
+                last = RuntimeError(f"HTTP {r.status_code}: " + " ".join(str(msg).split())[:500])
+                if r.status_code >= 500 and attempt < retries:
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                break
             return r
         except requests.RequestException as e:
             last = e
@@ -153,8 +165,8 @@ def _tap_cone(table, racol="ra", deccol="dec"):
 
 
 SERVICES = {s.key: s for s in [
-    TableService("sdss", "SDSS DR18 (SkyServer SQL)", "skyserver",
-                 "https://skyserver.sdss.org/dr18/SkyServerWS/SearchTools/SqlSearch", "SQL",
+    TableService("sdss", f"SDSS {SDSS_RELEASE.upper()} (SkyServer SQL)", "skyserver",
+                 f"https://skyserver.sdss.org/{SDSS_RELEASE}/SkyServerWS/SearchTools/SqlSearch", "SQL",
                  "SELECT TOP {limit} p.objID, p.ra, p.dec, p.type, p.u, p.g, p.r, p.i, p.z,\n"
                  "       p.petroR50_r, p.petroR90_r, s.class, s.subClass, s.z AS redshift, n.distance AS dist_arcmin\n"
                  "FROM dbo.fGetNearbyObjEq({ra}, {dec}, {r_arcmin}) AS n\n"
@@ -192,8 +204,41 @@ SERVICES = {s.key: s for s in [
 ]}
 
 
+def _split_union(sql):
+    """The parts of a query joined by UNION ALL at the top level (outside brackets and quotes)."""
+    parts, depth, quote, start, i, up = [], 0, False, 0, 0, sql.upper()
+    while i < len(sql):
+        c = sql[i]
+        if c == "'":
+            quote = not quote
+        elif not quote and c == "(":
+            depth += 1
+        elif not quote and c == ")":
+            depth -= 1
+        elif not quote and depth == 0 and up.startswith("UNION", i) and (i == 0 or not up[i - 1].isalnum()):
+            m = re.match(r"UNION\s+ALL\b", up[i:])
+            if m:
+                parts.append(sql[start:i])
+                i += m.end()
+                start = i
+                continue
+        i += 1
+    parts.append(sql[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
 def _skyserver_sql(url, sql, limit, log):
-    """SkyServer's SqlSearch (CSV). Its answer starts with a '#Table1' line."""
+    """SkyServer's SqlSearch (CSV). Its answer starts with a '#Table1' line. SkyServer's web service refuses
+    UNION ALL, so a query built of parts joined by UNION ALL is sent part by part and the answers joined."""
+    parts = _split_union(sql)
+    if len(parts) > 1:
+        _log(f"   SkyServer does not accept UNION ALL: running the {len(parts)} parts one by one", log)
+        out = []
+        for k, q in enumerate(parts, 1):
+            d = _skyserver_sql(url, q, limit, log)
+            _log(f"   part {k}: {len(d):,} rows", log)
+            out.append(d)
+        return pd.concat(out, ignore_index=True)
     r = _get(url, params={"cmd": sql, "format": "csv"}, timeout=300)
     text = r.text
     if text.lstrip().lower().startswith(("<!doctype", "<html")) or "error" in text[:200].lower():
@@ -381,7 +426,7 @@ def cutout_url(service, ra, dec, size=64, scale=None, fmt="jpg", layer="ls-dr10"
     s = IMAGE_SERVICES[service]
     scale = float(scale or s.default_scale)
     if service == "sdss":
-        return ("https://skyserver.sdss.org/dr18/SkyServerWS/ImgCutout/getjpeg?" +
+        return (f"https://skyserver.sdss.org/{SDSS_RELEASE}/SkyServerWS/ImgCutout/getjpeg?" +
                 urllib.parse.urlencode({"ra": ra, "dec": dec, "scale": scale, "width": size, "height": size}))
     if service == "legacy":
         q = {"ra": ra, "dec": dec, "layer": layer, "pixscale": scale, "size": size}
