@@ -43,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 
-__version__ = "2027.01.01.4"
+__version__ = "2027.01.01.5"
 
 # SDSS release on SkyServer (cumulative; DR20, July 2026). Set DBNN_SDSS_RELEASE=dr18 (etc.) to use another.
 import os as _os
@@ -286,11 +286,38 @@ def _tap(url, adql, limit, log, upload=None):
         res = svc.run_sync(adql, **kw)
     except Exception as e:
         if "time" in str(e).lower() or "limit" in str(e).lower():       # long queries: the async route
-            _log("   synchronous query refused; running it asynchronously", log)
-            res = svc.run_async(adql, **kw)
-        else:
-            raise
+            _log("   synchronous query timed out; running it as an asynchronous job", log)
+            return _tap_async(svc, adql, kw, log)
+        raise
     t = res.to_table()
+    return _to_frame(t)
+
+
+def _tap_async(svc, adql, kw, log, timeout=3600):
+    """An asynchronous TAP job; on failure the service's own error message is raised."""
+    job = svc.submit_job(adql, **kw)
+    job.run()
+    try:
+        job.wait(phases=["COMPLETED", "ERROR", "ABORTED"], timeout=timeout)
+    except Exception:
+        pass
+    phase = job.phase
+    if phase != "COMPLETED":
+        msg = ""
+        try:
+            msg = job.errorsummary.message if job.errorsummary else ""
+        except Exception:
+            pass
+        try:
+            job.delete()
+        except Exception:
+            pass
+        raise RuntimeError(f"TAP job {phase}" + (f": {msg}" if msg else "") + f" ({svc.baseurl})")
+    t = job.fetch_result().to_table()
+    try:
+        job.delete()
+    except Exception:
+        pass
     return _to_frame(t)
 
 
@@ -411,6 +438,40 @@ def crossmatch(df, catalogue="vizier:I/355/gaiadr3", radius_arcsec=2.0, ra_col=N
     return res.drop(columns="_row").reset_index(drop=True)
 
 
+def _gaia_assemble(src, m, log):
+    m.columns = [c.lower() for c in m.columns]
+    m = m.sort_values("angdist").drop_duplicates("rowid")
+    m = m.rename(columns={f"g_{a}": b for a, b in _GAIA_COLS}).rename(columns={"angdist": "angDist"})
+    m = m.sort_values("rowid")
+    out = src.iloc[m["rowid"].astype(int).values].reset_index(drop=True)
+    gcols = [b for _, b in _GAIA_COLS if b in m.columns] + ["angDist"]
+    clash = {c: f"{c}_gaia" for c in gcols if c in out.columns}
+    res = pd.concat([out, m[gcols].rename(columns=clash).reset_index(drop=True)], axis=1)
+    _log(f"   {len(res):,} of {len(src):,} rows matched", log)
+    return res
+
+
+def _gaia_by_sdss_objid(src, ids, radius_arcsec, chunk, log):
+    table, = need("astropy.table", log=log)
+    up = pd.DataFrame({"rowid": np.arange(len(src)), "objid": ids}).dropna()
+    up["objid"] = up["objid"].astype("int64")
+    cols = ", ".join(f"g.{a} AS g_{a}" for a, _ in _GAIA_COLS)
+    adql = (f"SELECT u.rowid, {cols}, x.angular_distance AS angdist\n"
+            f"FROM tap_upload.t AS u\n"
+            f"JOIN gaiadr3.sdssdr13_best_neighbour AS x ON x.original_ext_source_id = u.objid\n"
+            f"JOIN gaiadr3.gaia_source AS g ON g.source_id = x.source_id\n"
+            f"WHERE x.angular_distance <= {float(radius_arcsec)}")
+    url = SERVICES["gaia"].url
+    _log(f"🔗 Gaia DR3 (ESA archive), by SDSS objID through gaiadr3.sdssdr13_best_neighbour: {len(up):,} objects, "
+         f"pairs within {radius_arcsec}″", log)
+    parts = []
+    for a in range(0, len(up), chunk):
+        parts.append(_tap(url, adql, None, log, upload={"t": table.Table.from_pandas(up.iloc[a:a + chunk])}))
+        _log(f"   {min(a + chunk, len(up)):,} / {len(up):,} objects", log)
+    m = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["rowid", "angdist"])
+    return _gaia_assemble(src, m, log)
+
+
 # ESA gaia_source column -> the VizieR (I/355/gaiadr3) name, so results look the same by either route
 _GAIA_COLS = [("source_id", "Source"), ("ra", "RA_ICRS"), ("dec", "DE_ICRS"), ("parallax", "Plx"),
               ("parallax_error", "e_Plx"), ("pmra", "pmRA"), ("pmra_error", "e_pmRA"), ("pmdec", "pmDE"),
@@ -421,16 +482,25 @@ _GAIA_COLS = [("source_id", "Source"), ("ra", "RA_ICRS"), ("dec", "DE_ICRS"), ("
               ("classprob_dsc_combmod_star", "PSS")]
 
 
-def gaia_crossmatch(df, radius_arcsec=1.0, ra_col=None, dec_col=None, chunk=5000, log=print):
-    """Nearest Gaia DR3 source within the radius for each row, from ESA's Gaia archive (TAP with an uploaded
-    table, in chunks). Matched rows only, with the table's columns, Gaia's columns under their VizieR names
-    (Plx, e_Plx, pmRA, pmDE, Gmag, BPmag, RPmag, E(BR/RP), RUWE, ...) and angDist in arcsec."""
+def gaia_crossmatch(df, radius_arcsec=1.0, ra_col=None, dec_col=None, chunk=None, log=print):
+    """Gaia DR3 source for each row, from ESA's Gaia archive. Matched rows only, with the table's columns,
+    Gaia's columns under their VizieR names (Plx, e_Plx, pmRA, pmDE, Gmag, BPmag, RPmag, E(BR/RP), RUWE, ...)
+    and angDist in arcsec.
+    With an SDSS objID column (objid, objID, bestObjID): ESA's own Gaia-SDSS DR13 cross-match
+    (gaiadr3.sdssdr13_best_neighbour), looked up by objID - fast, and done with Gaia's full astrometry; pairs
+    farther apart than the radius are dropped. Otherwise: nearest Gaia source by position (slower: small
+    chunks)."""
     table, = need("astropy.table", log=log)
     ra_col = ra_col or find_column(df, ("ra", "raj2000", "ra_icrs", "_raj2000", "radeg"))
     dec_col = dec_col or find_column(df, ("dec", "dej2000", "de_icrs", "_dej2000", "dedeg"))
     src = df.reset_index(drop=True)
+    oid = find_column(src, ("objid", "objID", "bestobjid", "sdss_objid", "objid_sdss"))
+    ids = pd.to_numeric(src[oid], errors="coerce") if oid else None
+    if oid is not None and ids.notna().mean() > 0.9 and (ids.dropna() > 1e17).all():
+        return _gaia_by_sdss_objid(src, ids, radius_arcsec, chunk or 20000, log)
     pos = pd.DataFrame({"rowid": np.arange(len(src)), "ra": pd.to_numeric(src[ra_col], errors="coerce"),
                         "dec": pd.to_numeric(src[dec_col], errors="coerce")}).dropna()
+    chunk = chunk or 1000
     r_deg = radius_arcsec / 3600.0
     cols = ", ".join(f"g.{a} AS g_{a}" for a, _ in _GAIA_COLS)
     adql = (f"SELECT u.rowid, {cols},\n"
@@ -438,25 +508,15 @@ def gaia_crossmatch(df, radius_arcsec=1.0, ra_col=None, dec_col=None, chunk=5000
             f"FROM tap_upload.t AS u JOIN gaiadr3.gaia_source AS g\n"
             f"  ON 1 = CONTAINS(POINT('ICRS', g.ra, g.dec), CIRCLE('ICRS', u.ra, u.dec, {r_deg:.8f}))")
     url = SERVICES["gaia"].url
-    _log(f"🔗 Gaia DR3 (ESA archive): {len(pos):,} positions within {radius_arcsec}″, in chunks of {chunk:,}", log)
+    _log(f"🔗 Gaia DR3 (ESA archive), by position: {len(pos):,} positions within {radius_arcsec}″, "
+         f"in chunks of {chunk:,}", log)
     parts = []
     for a in range(0, len(pos), chunk):
         sub = table.Table.from_pandas(pos.iloc[a:a + chunk])
         parts.append(_tap(url, adql, None, log, upload={"t": sub}))
         _log(f"   {min(a + chunk, len(pos)):,} / {len(pos):,} positions", log)
     m = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["rowid", "angdist"])
-    m.columns = [c.lower() for c in m.columns]
-    m = m.sort_values("angdist").drop_duplicates("rowid")
-    m = m.rename(columns={f"g_{a}": b for a, b in _GAIA_COLS})
-    m = m.rename(columns={"angdist": "angDist"})
-    out = src.iloc[m["rowid"].astype(int).values].reset_index(drop=True)
-    gcols = [b for _, b in _GAIA_COLS if b in m.columns] + ["angDist"]
-    clash = {c: f"{c}_gaia" for c in gcols if c in out.columns}
-    res = pd.concat([out, m[gcols].rename(columns=clash).reset_index(drop=True)], axis=1)
-    order = np.argsort(m["rowid"].astype(int).values)
-    res = res.iloc[order].reset_index(drop=True)
-    _log(f"   {len(res):,} of {len(src):,} rows matched", log)
-    return res
+    return _gaia_assemble(src, m, log)
 
 
 def find_column(df, names):
