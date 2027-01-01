@@ -81,6 +81,10 @@ Where the window cannot do something the notebook does, the step says so and giv
       b. Press [🔗 Cross-match]. The current table becomes the SDSS objects that have a Gaia counterpart, with
          the Gaia columns added (Plx, e_Plx, pmRA, e_pmRA, pmDE, e_pmDE, Gmag, BPmag, RPmag, RUWE, E(BR/RP), ...).
          Check the exact names in [Table] - they are used in step 1.4.
+         If CDS (Strasbourg) cannot be reached - "Connection to cdsxmatch.cds.unistra.fr timed out" - the
+         cross-match switches by itself to ESA's Gaia archive (gea.esac.esa.int) and gives the same columns; the
+         Log says so. To go to ESA directly, type  gaia  as the catalogue. (survey_query.py 2027.01.01.4 or later.)
+         18,000 positions take a few minutes at ESA: they are sent in chunks of 5,000.
       c. Press [💾 Save] again: quasar_sdss_gaia.csv.
 
       NOTE: the window's cross-match keeps only matched objects (Gaia reaches G ~ 21), so faint objects drop

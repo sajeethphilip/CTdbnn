@@ -43,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 
-__version__ = "2027.01.01.2"
+__version__ = "2027.01.01.4"
 
 # SDSS release on SkyServer (cumulative; DR20, July 2026). Set DBNN_SDSS_RELEASE=dr18 (etc.) to use another.
 import os as _os
@@ -58,18 +58,39 @@ def _log(msg, log):
 
 
 def need(*modules, log=print):
-    """Import the given modules, installing the missing ones on the fly (dbnn_env), as the rest of CT-DBNN."""
-    import importlib, importlib.util
-    missing = sorted({m.split(".")[0] for m in modules if importlib.util.find_spec(m.split(".")[0]) is None})
+    """Import the given modules, installing the missing ones on the fly (dbnn_env), as the rest of CT-DBNN.
+    If they still cannot be imported, the error says why and gives the pip command for this Python."""
+    import importlib, importlib.util, site
+    top = lambda m: m.split(".")[0]
+    missing = sorted({top(m) for m in modules if importlib.util.find_spec(top(m)) is None})
     if missing:
+        ok, why = True, ""
         try:
             import dbnn_env
-            _log(f"🔧 Installing {', '.join(missing)} ...", log)
-            dbnn_env.install_here(missing, images=False, log=lambda m: _log(m, log))
-            importlib.invalidate_caches()
+            _log(f"🔧 Installing {', '.join(missing)} into {sys.executable} ...", log)
+            res = dbnn_env.install_here(missing, images=False, log=lambda m: _log(m, log))
+            ok = bool(res[0]) if isinstance(res, tuple) else bool(res)
+            if not ok:
+                why = "pip could not install here (see the lines above)"
         except Exception as e:
-            raise ImportError(f"{', '.join(missing)} missing and could not be installed ({e}); "
-                              f"pip install {' '.join(missing)}")
+            ok, why = False, str(e)
+        # pip falls back to a --user install when it cannot write to this Python: that folder may not have existed
+        # when Python started, so it is not on sys.path yet
+        try:
+            us = site.getusersitepackages()
+            if os.path.isdir(us) and us not in sys.path:
+                site.addsitedir(us)
+        except Exception:
+            pass
+        importlib.invalidate_caches()
+        still = [m for m in missing if importlib.util.find_spec(m) is None]
+        if still:
+            pipname = {"astroquery": "astroquery", "pyvo": "pyvo", "astropy": "astropy"}
+            cmd = f'"{sys.executable}" -m pip install ' + " ".join(pipname.get(m, m) for m in still)
+            raise ImportError(f"{', '.join(still)} is not installed in the Python running CT-DBNN ({sys.executable})"
+                              + (f": {why}" if why else "") + f". In a terminal run:  {cmd}  and restart the window "
+                              "(or run python dbnn_env.py, which sets up ~/.dbnn-venv when this Python is protected).")
+        _log(f"   installed {', '.join(missing)}", log)
     return [importlib.import_module(m) for m in modules]
 
 
@@ -352,21 +373,90 @@ def query_table(service="gaia", *, position=None, ra=None, dec=None, radius_arcm
     return df
 
 
+GAIA_CATALOGUES = ("vizier:i/355/gaiadr3", "gaia", "gaiadr3", "gaia:dr3", "esa:gaiadr3")
+
+
 def crossmatch(df, catalogue="vizier:I/355/gaiadr3", radius_arcsec=2.0, ra_col=None, dec_col=None, log=print):
     """Cross-match a table (RA/Dec columns) with a VizieR catalogue or SIMBAD through CDS X-Match; the
-    result has the table's columns, the matched catalogue's columns and angDist (arcsec), nearest only."""
-    xm, units, table = need("astroquery.xmatch", "astropy.units", "astropy.table", log=log)
+    result has the table's columns, the matched catalogue's columns and angDist (arcsec), nearest only.
+    Gaia DR3 (vizier:I/355/gaiadr3, or 'gaia') falls back to ESA's Gaia archive when CDS cannot be reached,
+    with the same column names; catalogue='esa:gaiadr3' goes to ESA directly."""
     ra_col = ra_col or find_column(df, ("ra", "raj2000", "ra_icrs", "_raj2000", "radeg"))
     dec_col = dec_col or find_column(df, ("dec", "dej2000", "de_icrs", "_dej2000", "dedeg"))
     if ra_col is None or dec_col is None:
         raise ValueError("no RA/Dec columns found: give ra_col and dec_col")
+    gaia = str(catalogue).strip().lower() in GAIA_CATALOGUES
+    if str(catalogue).strip().lower() in ("esa:gaiadr3", "gaia", "gaiadr3", "gaia:dr3"):
+        return gaia_crossmatch(df, radius_arcsec, ra_col, dec_col, log=log)
+    xm, units, table = need("astroquery.xmatch", "astropy.units", "astropy.table", log=log)
     t = table.Table.from_pandas(df.reset_index(drop=True).assign(_row=np.arange(len(df))))
     _log(f"🔗 X-Match {len(df):,} rows with {catalogue} within {radius_arcsec}″", log)
-    res = _to_frame(xm.XMatch.query(cat1=t, cat2=catalogue, max_distance=radius_arcsec * units.arcsec,
-                                    colRA1=ra_col, colDec1=dec_col))
+    try:
+        xm.XMatch.TIMEOUT = 600
+        res = _to_frame(xm.XMatch.query(cat1=t, cat2=catalogue, max_distance=radius_arcsec * units.arcsec,
+                                        colRA1=ra_col, colDec1=dec_col))
+    except Exception as e:
+        network = any(k in (type(e).__name__ + str(e)).lower() for k in
+                      ("timeout", "timed out", "connection", "max retries", "502", "503", "504", "unreachable"))
+        if gaia and network:
+            _log(f"   CDS X-Match cannot be reached ({type(e).__name__}); using ESA's Gaia archive instead", log)
+            return gaia_crossmatch(df, radius_arcsec, ra_col, dec_col, log=log)
+        if network:
+            raise RuntimeError(f"CDS X-Match (cdsxmatch.cds.unistra.fr) cannot be reached: {type(e).__name__}. "
+                               "CDS may be down, or a firewall blocks it; try again later. For Gaia DR3 use the "
+                               "catalogue 'gaia', which goes to ESA's Gaia archive.") from None
+        raise
     res = res.sort_values("angDist").drop_duplicates("_row").sort_values("_row")
     _log(f"   {len(res):,} of {len(df):,} rows matched", log)
     return res.drop(columns="_row").reset_index(drop=True)
+
+
+# ESA gaia_source column -> the VizieR (I/355/gaiadr3) name, so results look the same by either route
+_GAIA_COLS = [("source_id", "Source"), ("ra", "RA_ICRS"), ("dec", "DE_ICRS"), ("parallax", "Plx"),
+              ("parallax_error", "e_Plx"), ("pmra", "pmRA"), ("pmra_error", "e_pmRA"), ("pmdec", "pmDE"),
+              ("pmdec_error", "e_pmDE"), ("ruwe", "RUWE"), ("phot_g_mean_mag", "Gmag"),
+              ("phot_bp_mean_mag", "BPmag"), ("phot_rp_mean_mag", "RPmag"), ("bp_rp", "BP-RP"),
+              ("phot_bp_rp_excess_factor", "E(BR/RP)"), ("astrometric_excess_noise", "epsi"),
+              ("classprob_dsc_combmod_quasar", "PQSO"), ("classprob_dsc_combmod_galaxy", "PGal"),
+              ("classprob_dsc_combmod_star", "PSS")]
+
+
+def gaia_crossmatch(df, radius_arcsec=1.0, ra_col=None, dec_col=None, chunk=5000, log=print):
+    """Nearest Gaia DR3 source within the radius for each row, from ESA's Gaia archive (TAP with an uploaded
+    table, in chunks). Matched rows only, with the table's columns, Gaia's columns under their VizieR names
+    (Plx, e_Plx, pmRA, pmDE, Gmag, BPmag, RPmag, E(BR/RP), RUWE, ...) and angDist in arcsec."""
+    table, = need("astropy.table", log=log)
+    ra_col = ra_col or find_column(df, ("ra", "raj2000", "ra_icrs", "_raj2000", "radeg"))
+    dec_col = dec_col or find_column(df, ("dec", "dej2000", "de_icrs", "_dej2000", "dedeg"))
+    src = df.reset_index(drop=True)
+    pos = pd.DataFrame({"rowid": np.arange(len(src)), "ra": pd.to_numeric(src[ra_col], errors="coerce"),
+                        "dec": pd.to_numeric(src[dec_col], errors="coerce")}).dropna()
+    r_deg = radius_arcsec / 3600.0
+    cols = ", ".join(f"g.{a} AS g_{a}" for a, _ in _GAIA_COLS)
+    adql = (f"SELECT u.rowid, {cols},\n"
+            f"  3600 * DISTANCE(POINT('ICRS', u.ra, u.dec), POINT('ICRS', g.ra, g.dec)) AS angdist\n"
+            f"FROM tap_upload.t AS u JOIN gaiadr3.gaia_source AS g\n"
+            f"  ON 1 = CONTAINS(POINT('ICRS', g.ra, g.dec), CIRCLE('ICRS', u.ra, u.dec, {r_deg:.8f}))")
+    url = SERVICES["gaia"].url
+    _log(f"🔗 Gaia DR3 (ESA archive): {len(pos):,} positions within {radius_arcsec}″, in chunks of {chunk:,}", log)
+    parts = []
+    for a in range(0, len(pos), chunk):
+        sub = table.Table.from_pandas(pos.iloc[a:a + chunk])
+        parts.append(_tap(url, adql, None, log, upload={"t": sub}))
+        _log(f"   {min(a + chunk, len(pos)):,} / {len(pos):,} positions", log)
+    m = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["rowid", "angdist"])
+    m.columns = [c.lower() for c in m.columns]
+    m = m.sort_values("angdist").drop_duplicates("rowid")
+    m = m.rename(columns={f"g_{a}": b for a, b in _GAIA_COLS})
+    m = m.rename(columns={"angdist": "angDist"})
+    out = src.iloc[m["rowid"].astype(int).values].reset_index(drop=True)
+    gcols = [b for _, b in _GAIA_COLS if b in m.columns] + ["angDist"]
+    clash = {c: f"{c}_gaia" for c in gcols if c in out.columns}
+    res = pd.concat([out, m[gcols].rename(columns=clash).reset_index(drop=True)], axis=1)
+    order = np.argsort(m["rowid"].astype(int).values)
+    res = res.iloc[order].reset_index(drop=True)
+    _log(f"   {len(res):,} of {len(src):,} rows matched", log)
+    return res
 
 
 def find_column(df, names):
