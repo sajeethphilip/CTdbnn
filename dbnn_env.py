@@ -33,7 +33,7 @@ import subprocess
 import sys
 import textwrap
 
-__version__ = "2027.01.01.1"
+__version__ = "2027.01.02.1"
 
 # One consistent set. NumPy below 2.6 and numba 0.68.1 or later go together (numba 0.68.1 supports
 # NumPy 2.0-2.5); OpenCV 4.10+ needs NumPy 2. The headless OpenCV build avoids a second Qt next to tkinter.
@@ -245,7 +245,30 @@ def _torch_state():
         return "missing"
 
 
+def _has_pip():
+    return subprocess.run([sys.executable, "-c", "import pip"], capture_output=True).returncode == 0
+
+
 def _pip_here(args, log=print):
+    """pip install into this Python. Without pip (a `uv venv`, or a venv made --without-pip): pip is added with
+    ensurepip first, or uv installs instead."""
+    if not _has_pip():
+        r = subprocess.run([sys.executable, "-m", "ensurepip", "--upgrade"], capture_output=True, text=True)
+        if r.returncode != 0 or not _has_pip():
+            uv = shutil.which("uv")
+            if uv:
+                uargs = [a for a in args if a not in ("--upgrade-strategy", "only-if-needed")]
+                log("   $ uv pip install " + " ".join(uargs))
+                r = subprocess.run([uv, "pip", "install", "--python", sys.executable] + uargs,
+                                   capture_output=True, text=True)
+                if r.returncode != 0:
+                    log("   uv: " + " | ".join((r.stderr or r.stdout).strip().splitlines()[-3:])[:600])
+                return r.returncode == 0, (r.stderr or "") + (r.stdout or "")
+            msg = (f"{sys.executable} has no pip, ensurepip is not available and uv is not installed: install uv "
+                   f"(https://docs.astral.sh/uv/) or python3-venv/python3-pip")
+            log("   " + msg)
+            return False, msg
+        log(f"   pip added to {sys.executable} (ensurepip)")
     cmd = [sys.executable, "-m", "pip", "install", "--upgrade-strategy", "only-if-needed"] + args
     log("   $ pip install " + " ".join(args))
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -389,7 +412,8 @@ exec "{_venv_python(venv)}" "{here}/$prog" "$@"
     return path
 
 
-if __name__ == "__main__":
+def main():
+    """The `dbnn-env` command: check, or install what is missing."""
     import argparse
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true", help="only report on this Python and the DBNN environment")
@@ -430,3 +454,7 @@ if __name__ == "__main__":
                   + f"\n   Building the separate DBNN environment {a.venv} instead")
         install(a.venv, cpu=True if a.cpu else None, images=images)
         print(f"Launcher: {_write_launcher(a.venv)}  (e.g. ./run_dbnn.sh adaptive_ctdbnn.py)")
+
+
+if __name__ == "__main__":
+    main()

@@ -23,7 +23,7 @@ import json
 import re
 import shutil
 import pickle
-__version__ = "2027.01.01.6"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2027.01.02.4"   # checked by CT_DBNN_Colab_Demo.ipynb
 import threading
 import os
 import time
@@ -194,6 +194,11 @@ from sklearn.cluster import KMeans
 
 
 # Optional companions: animated complex-space visualisations / adaptive_dbnn suite, and TOPCAT tools
+try:
+    import ctdbnn_resources as RES             # cores, memory budget, watchdog, advice
+except ImportError:
+    RES = None
+
 try:
     import ctdbnn_visuals as CV
 except Exception as _e:                      # missing file or package: the rest works without it
@@ -624,8 +629,7 @@ class ModelSerializer:
         (rounds, training indices) is not available."""
         print(f"ℹ️ No adaptive-state file for {os.path.basename(filepath)}: loading the classifier from the "
               f"model file alone (enough for prediction; the round history is not restored)")
-        with open(filepath, 'rb') as f:
-            state = pickle.load(f)
+        state = ct_dbnn.load_model_file(filepath)
         if not isinstance(state, dict) or 'global_anti_net' not in state:
             return None, f"Not a CT-DBNN model file: {filepath}"
         meta = state.get('model_metadata') or {}
@@ -3499,7 +3503,11 @@ class AdaptiveCTDBNN:
             tab = pd.DataFrame(np.asarray(self.X_full), columns=list(self.feature_names or
                                                                      [f"f{i}" for i in range(np.shape(self.X_full)[1])]))
             tab[self.target_column or 'target'] = self.decode_labels(self.y_full)
-        tab.insert(0, '_row', np.arange(n))
+        tab = tab.drop(columns=[c for c in ('_split',) if c in tab.columns])
+        if '_row' in tab.columns:          # data rebuilt from an export: keep each object's place in the first data
+            tab.insert(0, '_row', tab.pop('_row'))
+        else:
+            tab.insert(0, '_row', np.arange(n))
         return tab
 
     def save_split(self, base):
@@ -3524,24 +3532,79 @@ class AdaptiveCTDBNN:
               + (f", {paths['holdout']} ({len(hold):,})" if hold else ""))
         return paths
 
+    def export_training_data(self, base):
+        """Export the model's training objects, remaining (test) objects and its settings, to train a model from
+        them later without the adaptive rounds (from_split): <base>_train.csv, <base>_test.csv (every column of
+        the data, _row = place in the data) and <base>_split.json (target, features, settings, label codes, the
+        accuracy it gave). Independent of saving the model."""
+        paths = self.save_split(base)
+        if not paths:
+            raise ValueError("nothing to export: train a model first (the training set is chosen by the adaptive rounds)")
+        with open(paths['test']) as f:
+            n_test = sum(1 for _ in f) - 1
+        info = {
+            'kind': 'ctdbnn_training_data',
+            'dataset_name': self.dataset_name,
+            'target_column': self.target_column,
+            'selected_features': list(self.selected_features or self.feature_names or []),
+            'config': self.config,
+            'class_labels': [{'code': float(c), 'label': (l.item() if hasattr(l, 'item') else l)}
+                             for c, l in sorted((getattr(self, 'class_labels', None) or {}).items())],
+            'n_train': int(len(set(self.best_training_indices))),
+            'n_test': int(n_test),
+            'best_round': int(getattr(self, 'best_round', 0) or 0),
+            'adaptive_round': int(getattr(self, 'adaptive_round', 0) or 0),
+            'best_test_accuracy': float(getattr(self, 'best_test_accuracy', 0.0) or 0.0),
+            'exported_at': datetime.now().isoformat(timespec='seconds'),
+            'machine': getattr(self, 'run_machine', None),
+            'files': {k: os.path.basename(v) for k, v in paths.items()},
+        }
+        paths['settings'] = base + '_split.json'
+        with open(paths['settings'], 'w') as f:
+            json.dump(info, f, indent=2, default=str)
+        print(f"📤 Training data exported: {paths['train']}, {paths['test']}, {paths['settings']}")
+        return paths
+
+    @staticmethod
+    def _split_base(train_csv):
+        return train_csv[:-len('_train.csv')] if train_csv.endswith('_train.csv') else os.path.splitext(train_csv)[0]
+
     @classmethod
-    def from_split(cls, train_csv, test_csv=None, config=None, dataset_name=None):
+    def from_split(cls, train_csv, test_csv=None, config=None, dataset_name=None, all_data=False):
         """Rebuild a model from a saved split without the adaptive rounds: the likelihoods are counted from the
         training and test objects together, as in the original run, the model is trained once on the training
         objects with the saved settings (<base>_adaptive_state.json beside the files), and the test objects are
-        scored leave-one-out. config overrides saved settings (give none to reproduce the original exactly)."""
+        scored leave-one-out. config overrides saved settings (give none to reproduce the original exactly).
+
+        Settings come from <base>_split.json (export_training_data) or, for files saved with a model, from
+        <base>_adaptive_state.json. The saved label codes are kept.
+
+        all_data=True trains once on every object of both files (no adaptive rounds, no held-back test objects):
+        the model for use on new data. Its accuracy is then leave-one-out over all objects (each scored with its
+        own counts removed) whose weights were trained on those same objects: not an independent test, and not
+        necessarily better than the adaptive model (the rounds keep the objects near the class boundaries)."""
         import json as _json
         import tempfile
-        base = train_csv[:-len('_train.csv')] if train_csv.endswith('_train.csv') else os.path.splitext(train_csv)[0]
+        base = cls._split_base(train_csv)
         test_csv = test_csv or base + '_test.csv'
         if not os.path.exists(test_csv):
             raise FileNotFoundError(f"no test file beside the training file: {test_csv}")
         state = {}
-        sp = base + '_adaptive_state.json'
-        if os.path.exists(sp):
-            with open(sp) as f:
-                state = _json.load(f)
+        sp = None
+        for cand in (base + '_split.json', base + '_adaptive_state.json'):
+            if os.path.exists(cand):
+                sp = cand
+                with open(cand) as f:
+                    state = _json.load(f)
+                break
+        sp = sp or base + '_split.json'
         cfg = dict(state.get('config') or {})
+        labels = state.get('class_labels')
+        if isinstance(labels, dict):                  # the model state's form: {"1.0": "GALAXY", ...}
+            labels = [{'code': float(c), 'label': l} for c, l in labels.items()]
+        if labels:
+            cfg['label_map'] = labels                 # the same codes as the original model
+            cfg.pop('label_map_file', None)
         cfg.update(config or {})
         tr, te = read_table_any(train_csv), read_table_any(test_csv)
         tr['_split'], te['_split'] = 'train', 'test'
@@ -3553,8 +3616,12 @@ class AdaptiveCTDBNN:
             raise ValueError(f"the target column is not known: keep {os.path.basename(sp)} beside the split files")
         feats = state.get('selected_features') or [c for c in df.columns if c not in (target, '_row', '_split')]
         feats = [c for c in feats if c not in ('_row', '_split')]
-        print(f"\n♻️ REPRODUCING FROM A SAVED SPLIT: {os.path.basename(train_csv)} ({len(tr):,} training objects) + "
-              f"{os.path.basename(test_csv)} ({len(te):,} test objects)")
+        if all_data:
+            print(f"\n📥 TRAINING ON ALL EXPORTED OBJECTS (no adaptive rounds): {os.path.basename(train_csv)} "
+                  f"({len(tr):,}) + {os.path.basename(test_csv)} ({len(te):,}) = {len(tr) + len(te):,} objects")
+        else:
+            print(f"\n♻️ REPRODUCING FROM A SAVED SPLIT: {os.path.basename(train_csv)} ({len(tr):,} training objects) + "
+                  f"{os.path.basename(test_csv)} ({len(te):,} test objects)")
         if state:
             shown = {k: cfg.get(k) for k in ('resol', 'max_epochs', 'phase_mode', 'likelihood_form', 'random_state')
                      if k in cfg}
@@ -3567,6 +3634,8 @@ class AdaptiveCTDBNN:
                 raise RuntimeError("could not read the split files")
         split = df['_split'].values
         X, y = m.X_full, m.y_full
+        if all_data:
+            return m._train_on_all(X, y, state, train_csv)
         tr_idx = np.flatnonzero(split == 'train')
         te_idx = np.flatnonzero(split == 'test')
         m.model.compute_likelihoods_only(X, y, m.feature_names)
@@ -3592,6 +3661,34 @@ class AdaptiveCTDBNN:
               + (f"   (original run: {float(orig):.4f}{' - identical' if abs(float(orig) - acc) < 5e-5 else ''})"
                  if orig is not None else ""))
         return m
+
+    def _train_on_all(self, X, y, state, source):
+        """Train once on every object (from_split(all_data=True))."""
+        self.model.compute_likelihoods_only(X, y, self.feature_names)
+        self.ensure_visualization_ready()
+        self._ensure_fresh_model_state()
+        self.model.epoch_observer = None
+        self.model.train(X, y)
+        self.model.set_freeze_state(freeze_likelihoods=True, freeze_weights=True)
+        acc = float(accuracy_score(y, self._pool_predict(X, y)))
+        allidx = [int(i) for i in range(len(y))]
+        self.best_training_indices = list(allidx)
+        self.training_indices = list(allidx)
+        self.holdout_indices = []
+        self.best_round = self.adaptive_round = 0
+        self.best_accuracy = self.best_test_accuracy = self.best_train_accuracy = acc
+        self.final_pool = (X[:0], y[:0])
+        self.stop_reason = "trained once on all exported objects"
+        self.trained_on_all = True
+        self.reproduced_from = os.path.abspath(source)
+        orig = state.get('best_test_accuracy')
+        print(f"   ✅ Trained on all {len(y):,} objects. Leave-one-out accuracy over them: {acc:.4f} "
+              f"(not an independent test: the weights were trained on these same objects"
+              + (f"; the adaptive model scored {float(orig):.4f} on objects it had not trained on)" if orig is not None else ")"))
+        print("   More objects do not always help: the adaptive rounds keep the objects near the class boundaries, and "
+              "training on all of them gives the easy majority more weight. Compare before replacing the adaptive model.")
+        print("   Save the model to keep it (Save Model, or --save-model FILE on the command line).")
+        return self
 
     def predict_labels(self, X):
         """Predictions as the original class labels (strings or numbers)."""
@@ -3745,6 +3842,11 @@ class AdaptiveCTDBNN:
         Returns:
             bool: True if successful, False otherwise
         """
+        # Called without arguments (adaptive_learn() on a model built from a config): use the config's
+        cfg = getattr(self, 'config', None) or {}
+        file_path = file_path or cfg.get('file_path') or cfg.get('data_file')
+        target_column = target_column or cfg.get('target_column')
+        selected_features = selected_features or cfg.get('selected_features') or cfg.get('feature_columns')
         try:
             print("📥 Loading and preprocessing data with scientific validation...")
 
@@ -4219,11 +4321,44 @@ class AdaptiveCTDBNN:
         print(f"   🔧 Freeze state verified: LH={current_lh_freeze}, WT={current_wt_freeze}")
 
     def adaptive_learn(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Adaptive learning (below), with its run log closed at the end whatever happens."""
+        """Adaptive learning (below), with its run log closed at the end whatever happens, and a memory
+        watchdog (ctdbnn_resources) that stops training at the end of the epoch if the machine runs short."""
+        wd = None
+        ct_dbnn.STOP_REASON[0] = "the user"
+        if RES is not None and self.config.get('memory_guard', True) is not False:
+            def _low():
+                ct_dbnn.STOP_REASON[0] = "the memory guard"
+                ct_dbnn.STOP_TRAINING.set()
+            wd = RES.MemoryWatchdog(on_low=_low, log=print).start()
+            self.memory_watchdog = wd
         try:
             return self._adaptive_learn()
         finally:
+            if wd is not None:
+                wd.stop()
+            if wd is not None and wd.peak_rss:
+                print(f"🧮 Memory: this run peaked at {RES.gb(wd.peak_rss)}; the machine's free memory fell to "
+                      f"{RES.gb(wd.min_available)}" + (" (the memory guard stopped training)" if wd.triggered else ""))
             self._close_run_log()
+
+    def _resource_check(self, X, y):
+        """Threads for this run, and its memory against what the machine can give (see ctdbnn_resources).
+        Too big for the budget: not started (config memory_guard False: only warned)."""
+        if RES is None:
+            return
+        n = RES.configure_threads(self.config.get('n_threads') or 0)
+        bins = int((getattr(self.model, 'config', None) or {}).get('resol') or self.config.get('resol') or 128)
+        K = max(len(getattr(self, 'class_labels', None) or {}), len(np.unique(y)))
+        status, e, msg = RES.check(len(X), X.shape[1], bins, K)
+        print(f"🧮 Resources: {n} threads of {RES.cores()['usable']} cores; model {RES.gb(e['model_bytes'])} "
+              f"({e['cells'] / 1e6:.0f} M cells: {X.shape[1]} features, {bins} bins, {K} classes); run {msg}")
+        self._stats('resources', threads=n, cells=int(e['cells']), estimate_mb=round(e['peak_bytes'] / 2 ** 20),
+                    budget_mb=round((RES.budget() or 0) / 2 ** 20), status=status)
+        if status == 'too_big':
+            if self.config.get('memory_guard', True) is not False:
+                raise MemoryError(f"Not started, to protect the system: this run {msg}. "
+                                  f"(Memory guard: turn it off on the Training tab, or --no-memory-guard, to try anyway.)")
+            print("⚠️ Memory guard off: starting anyway")
 
     def _adaptive_learn(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
@@ -4247,6 +4382,7 @@ class AdaptiveCTDBNN:
             print(f"🖥️ {self.run_started}  {machine_summary(self.run_machine)}")
         except Exception:
             self.run_machine = None
+        self._resource_check(X, y)
         print(f"📦 Total samples: {len(X)}")
         print(f"🎯 Classes: {', '.join(class_names(np.unique(y)))}")
         print(f"📊 Feature names: {self.feature_names}")
@@ -4585,9 +4721,9 @@ class AdaptiveCTDBNN:
 
             # Scientific stopping criteria
             if ct_dbnn.STOP_TRAINING.is_set():
-                print(f"🛑 STOPPED BY THE USER after round {round_num}: the best round so far (round "
+                print(f"🛑 STOPPED BY {ct_dbnn.STOP_REASON[0].upper()} after round {round_num}: the best round so far (round "
                       f"{self.best_round}) gives the final model")
-                self.stop_reason = "stopped by the user"
+                self.stop_reason = f"stopped by {ct_dbnn.STOP_REASON[0]}"
                 break
 
             if patience_counter >= patience:
@@ -5507,6 +5643,17 @@ class AdaptiveCTDBNNGUI:
         self.target_combo.grid(row=0, column=1, padx=5, pady=5, sticky=tk.W)
         self.target_combo.bind('<<ComboboxSelected>>', self.on_target_selected)
 
+        # Saved selections of this data file (named configurations written by Apply Selection)
+        saved_row = ttk.Frame(feature_frame)
+        saved_row.grid(row=0, column=2, columnspan=2, sticky=tk.W, padx=5, pady=5)
+        ttk.Label(saved_row, text="Saved selections:").pack(side=tk.LEFT)
+        self.saved_conf_var = tk.StringVar(value="(load data to see its saved selections)")
+        self.saved_conf_combo = ttk.Combobox(saved_row, textvariable=self.saved_conf_var, width=58, state="readonly")
+        self.saved_conf_combo.pack(side=tk.LEFT, padx=4)
+        self.saved_conf_combo.bind('<<ComboboxSelected>>', lambda e: self._apply_chosen_config())
+        ttk.Button(saved_row, text="🗑", width=3, command=self._delete_chosen_config).pack(side=tk.LEFT)
+        self._saved_confs = []
+
         # Feature selection area with scrollbar
         ttk.Label(feature_frame, text="Feature Columns:").grid(row=1, column=0, sticky=tk.NW, padx=5, pady=5)
 
@@ -5729,6 +5876,7 @@ class AdaptiveCTDBNNGUI:
         # Control frame
         control_frame = ttk.LabelFrame(self.training_tab, text="Model Control", padding="10")
         control_frame.pack(fill=tk.X, pady=5)
+        self._model_control_frame = control_frame
 
         ttk.Button(control_frame, text="▶ Run", command=self.run_pipeline, width=8).pack(side=tk.LEFT, padx=2)
         ttk.Button(control_frame, text="Initialize Model",
@@ -5860,7 +6008,9 @@ class AdaptiveCTDBNNGUI:
                   command=self.save_model, width=12).pack(side=tk.LEFT, padx=2)
         ttk.Button(io_frame, text="Load Model",
                   command=self.load_model, width=12).pack(side=tk.LEFT, padx=2)
-        ttk.Button(io_frame, text="♻️ Rebuild from saved split…",
+        ttk.Button(io_frame, text="📤 Export training data…",
+                  command=self.export_training_data).pack(side=tk.LEFT, padx=2)
+        ttk.Button(io_frame, text="📥 Train on exported data…",
                   command=self.rebuild_from_split).pack(side=tk.LEFT, padx=2)
         ttk.Button(io_frame, text="Exit",
                   command=self.exit_application, width=12).pack(side=tk.LEFT, padx=2)
@@ -5875,6 +6025,33 @@ class AdaptiveCTDBNNGUI:
                         variable=self.monitor_auto_var).pack(side=tk.LEFT, padx=10)
         ttk.Label(mon_frame, text="Every run writes logs/<data>_<date-time>.log (and <model>_training.log when saved)",
                   foreground="gray").pack(side=tk.LEFT, padx=6)
+
+        # System resources: threads, memory guard, live memory, estimate and advice for the current settings
+        res_frame = ttk.LabelFrame(self.training_tab, text="System resources", padding="6")
+        res_frame.pack(fill=tk.X, pady=5, after=self._model_control_frame)   # where runs are started
+        row = ttk.Frame(res_frame)
+        row.pack(fill=tk.X)
+        usable = RES.cores()['usable'] if RES is not None else (os.cpu_count() or 1)
+        ttk.Label(row, text="Threads:").pack(side=tk.LEFT)
+        self.threads_var = tk.StringVar(value=str(usable))
+        sp = ttk.Spinbox(row, from_=1, to=usable, width=4, textvariable=self.threads_var,
+                         command=self._apply_threads)
+        sp.pack(side=tk.LEFT, padx=(2, 10))
+        sp.bind("<Return>", lambda e: self._apply_threads())
+        sp.bind("<FocusOut>", lambda e: self._apply_threads())
+        self.memory_guard_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row, text="Memory guard (do not start a run that would not fit; stop one that runs short)",
+                        variable=self.memory_guard_var).pack(side=tk.LEFT, padx=4)
+        ttk.Button(row, text="🧮 Check settings", command=self.show_resource_advice).pack(side=tk.LEFT, padx=8)
+        self.mem_bar = ttk.Progressbar(res_frame, orient="horizontal", mode="determinate", maximum=100)
+        self.mem_bar.pack(fill=tk.X, pady=(6, 0))
+        self.mem_live_var = tk.StringVar(value="")
+        ttk.Label(res_frame, textvariable=self.mem_live_var, font=("TkDefaultFont", 9)).pack(anchor=tk.W)
+        self.res_advice_var = tk.StringVar(value="")
+        ttk.Label(res_frame, textvariable=self.res_advice_var, justify=tk.LEFT, foreground="#444444",
+                  wraplength=1100, font=("TkDefaultFont", 9)).pack(anchor=tk.W, pady=(2, 0))
+        self._apply_threads(quiet=True)
+        self.root.after(1500, self._update_memory_display)
 
         # Create a notebook for output and results
         output_notebook = ttk.Notebook(self.training_tab)
@@ -6028,6 +6205,10 @@ Data Types:
         self._schedule_selected_refresh()
         self.log_output(f"🔧 Available columns: {len(columns)} total")
         self.log_output(f"🎯 Current target: {self.target_var.get()}")
+        try:
+            self._refresh_saved_configs(apply_latest=True)
+        except Exception as e:
+            self.log_output(f"⚠️ Saved selections: {e}")
 
     def _refresh_selected_features(self):
         """Fill the 'Selected features' list from the ticked check boxes (table order; the target left out)."""
@@ -6137,8 +6318,10 @@ Data Types:
                 self.log_output(f"📊 Selected features: {len(selected_features)}")
                 self.log_output(f"🔧 Features: {', '.join(selected_features)}")
 
-                # Save configuration
+                # Save configuration: the data's default file (the last one applied) and, under a name, one of
+                # its saved selections to pick next time
                 self.save_configuration_for_file(self.current_data_file)
+                self._save_named_selection(selected_features, target_column)
             else:
                 self.log_output("❌ Failed to apply feature selection")
 
@@ -6206,13 +6389,19 @@ Data Types:
             self.log_output(f"❌ Error saving parameters: {e}")
             traceback.print_exc()
 
-    def save_configuration_for_file(self, file_path):
-        """Save configuration for specific data file."""
+    def save_configuration_for_file(self, file_path, config_file=None, config_name=None, quiet=False):
+        """Save configuration for specific data file (config_file: a named selection's file instead of the
+        data's default one)."""
         try:
             # Same path that load_configuration_for_file() reads, so settings round-trip
-            config_file = self.get_config_file_path(file_path)
+            config_file = config_file or self.get_config_file_path(file_path)
+            feats = [col for col, var in self.feature_vars.items() if var.get() and col != self.target_var.get()]
 
             config = {
+                'config_name': config_name,
+                'saved_at': datetime.now().isoformat(timespec='seconds'),
+                'data_file': os.path.basename(file_path),
+                'n_features': len(feats),
                 'dataset_name': os.path.splitext(os.path.basename(file_path))[0],
                 'target_column': self.target_var.get(),
                 'selected_features': [col for col, var in self.feature_vars.items() if var.get() and col != self.target_var.get()],
@@ -6250,7 +6439,9 @@ Data Types:
             with open(config_file, 'w') as f:
                 json.dump(config, f, indent=4)
 
-            self.log_output(f"💾 Configuration saved to: {config_file}")
+            if not quiet:
+                self.log_output(f"💾 Configuration saved to: {config_file}"
+                                + (f" (selection '{config_name}', {len(feats)} features)" if config_name else ""))
 
         except Exception as e:
             self.log_output(f"❌ Error saving configuration: {e}")
@@ -6449,14 +6640,14 @@ Data Types:
             traceback.print_exc()
             messagebox.showerror("Error", f"Visualization failed: {str(e)}")
 
-    def load_configuration_for_file(self, file_path):
+    def load_configuration_for_file(self, file_path, config_file=None):
         """Load configuration for specific data file. Epochs, rounds and patience that the user has typed (values
         other than the defaults) are kept: a saved file does not overwrite them."""
         typed = [(v, v.get()) for v, d in [(self.train_epochs_var, "100"), (self.max_rounds_var, "20"),
                                            (self.config_vars.get("adaptive_patience"), "10")]
                  if v is not None and v.get().strip() not in ("", d)]
         try:
-            self._load_configuration_for_file(file_path)
+            self._load_configuration_for_file(file_path, config_file)
         finally:
             for v, val in typed:
                 if v.get() != val:
@@ -6466,10 +6657,10 @@ Data Types:
                                 ", rounds " + self.max_rounds_var.get() + ", patience " +
                                 self.config_vars["adaptive_patience"].get())
 
-    def _load_configuration_for_file(self, file_path):
-        """Load configuration for specific data file."""
+    def _load_configuration_for_file(self, file_path, config_file=None):
+        """Load configuration for specific data file (config_file: one of its saved selections)."""
         try:
-            config_file = self.get_config_file_path(file_path)
+            config_file = config_file or self.get_config_file_path(file_path)
 
             if os.path.exists(config_file):
                 with open(config_file, 'r') as f:
@@ -6524,6 +6715,152 @@ Data Types:
         except Exception as e:
             self.log_output(f"❌ Error loading configuration: {e}")
             traceback.print_exc()
+
+    # ------------------------------------------------------------------ saved selections (named configurations)
+    # Beside the data file: <data>_actd_config.json (the last selection applied; also read by the command line)
+    # and <data>_actd_config__<name>.json, one per named selection. Each holds the target, the features, their
+    # number and every setting, so a selection is picked from the list instead of ticking features again.
+    @staticmethod
+    def _slug(name):
+        return re.sub(r'[^A-Za-z0-9._-]+', '_', name.strip()).strip('._-')[:60] or 'selection'
+
+    def _named_config_path(self, data_file, name):
+        return f"{os.path.splitext(data_file)[0]}_actd_config__{self._slug(name)}.json"
+
+    def _saved_configs(self, data_file):
+        """This data file's saved selections, newest first: dicts with path, name, features, target, saved."""
+        base = os.path.splitext(data_file)[0]
+        found, named = [], set()
+        for path in sorted(glob.glob(glob.escape(base) + "_actd_config*.json")):
+            tail = path[len(base):]
+            if not (tail == "_actd_config.json" or tail.startswith("_actd_config__")):
+                continue                    # another data file whose name starts the same way
+            try:
+                with open(path) as f:
+                    c = json.load(f)
+            except Exception:
+                continue
+            feats = c.get('selected_features') or []
+            is_default = tail == "_actd_config.json"
+            name = c.get('config_name') or ("last applied" if is_default else tail[len("_actd_config__"):-5])
+            saved = c.get('saved_at') or datetime.fromtimestamp(os.path.getmtime(path)).isoformat(timespec='minutes')
+            entry = {'path': path, 'name': name, 'features': feats, 'target': c.get('target_column', ''),
+                     'saved': saved, 'default': is_default}
+            if not is_default:
+                named.add((name, tuple(feats), entry['target']))
+            found.append(entry)
+        # the default file repeats the named selection it was saved with: list that one once
+        found = [e for e in found if not (e['default'] and (e['name'], tuple(e['features']), e['target']) in named)]
+        return sorted(found, key=lambda e: (str(e['saved']), os.path.getmtime(e['path'])), reverse=True)
+
+    @staticmethod
+    def _config_label(e):
+        when = str(e['saved']).replace('T', ' ')[:16]
+        return f"{e['name']}  —  {len(e['features'])} features, target {e['target'] or '?'}, {when}"
+
+    def _refresh_saved_configs(self, apply_latest=False, select_path=None):
+        if not getattr(self, 'current_data_file', None):
+            return
+        self._saved_confs = self._saved_configs(self.current_data_file)
+        if not self._saved_confs:
+            self.saved_conf_combo['values'] = []
+            self.saved_conf_var.set("(none yet: Apply Selection saves one)")
+            return
+        self.saved_conf_combo['values'] = [self._config_label(e) for e in self._saved_confs]
+        pick = next((e for e in self._saved_confs if e['path'] == select_path), self._saved_confs[0])
+        self.saved_conf_var.set(self._config_label(pick))
+        if apply_latest:
+            self._apply_saved_config(pick, announce=True)
+            if len(self._saved_confs) > 1:
+                self.log_output(f"   {len(self._saved_confs)} saved selections for this data: choose another under "
+                                f"'Saved selections' (Data tab)")
+
+    def _chosen_config(self):
+        label = self.saved_conf_var.get()
+        return next((e for e in self._saved_confs if self._config_label(e) == label), None)
+
+    def _apply_chosen_config(self):
+        e = self._chosen_config()
+        if e:
+            self._apply_saved_config(e, announce=True)
+
+    def _apply_saved_config(self, e, announce=False):
+        """Settings, target and ticked features from a saved selection. Apply Selection then uses them."""
+        self.load_configuration_for_file(self.current_data_file, config_file=e['path'])
+        fv = getattr(self, 'feature_vars', {}) or {}
+        if not fv:
+            return
+        tgt = e['target'] if e['target'] in fv else self.target_var.get()
+        if tgt != self.target_var.get():
+            self.target_var.set(tgt)
+        want = set(e['features'])
+        for col, var in fv.items():
+            on = col in want and col != tgt
+            if var.get() != on:
+                var.set(on)
+        missing = [f for f in e['features'] if f not in fv]
+        if announce:
+            self.log_output(f"📋 Selection '{e['name']}': {len(want) - len(missing)} features ticked, target {tgt} "
+                            f"({os.path.basename(e['path'])}). Press Apply Selection to use it.")
+        if missing:
+            self.log_output(f"⚠️ Not in this data, left out: {', '.join(missing)}")
+
+    def _delete_chosen_config(self):
+        e = self._chosen_config()
+        if not e:
+            return
+        if not messagebox.askyesno("Delete saved selection",
+                                   f"Delete the saved selection '{e['name']}' ({len(e['features'])} features)?\n\n"
+                                   f"{e['path']}"):
+            return
+        try:
+            os.remove(e['path'])
+            self.log_output(f"🗑 Deleted {os.path.basename(e['path'])}")
+        except OSError as err:
+            self.log_output(f"❌ Could not delete {e['path']}: {err}")
+        self._refresh_saved_configs()
+
+    def _suggest_selection_name(self, features, target):
+        """The name of a saved selection with exactly these features and target, else '<n>_features' (made
+        unique: 11_features_2 ...)."""
+        same = next((e for e in self._saved_configs(self.current_data_file)
+                     if not e['default'] and e['target'] == target and sorted(e['features']) == sorted(features)), None)
+        if same:
+            return same['name']
+        base = f"{len(features)}_features"
+        name, k = base, 1
+        while os.path.exists(self._named_config_path(self.current_data_file, name)):
+            k += 1
+            name = f"{base}_{k}"
+        return name
+
+    def _save_named_selection(self, features, target):
+        """Ask for a name (suggested: the same selection's name, or <n>_features) and save the selection with
+        every setting as <data>_actd_config__<name>.json. Cancel keeps only the data's default file."""
+        suggest = self._suggest_selection_name(features, target)
+        name = simpledialog.askstring(
+            "Save this selection",
+            f"Name this selection of {len(features)} features (target {target}) and its settings.\n"
+            f"Next time this data is loaded, pick it under 'Saved selections'.\nCancel: do not save it by name.",
+            initialvalue=suggest, parent=self.root)
+        if not name or not name.strip():
+            return None
+        path = self._named_config_path(self.current_data_file, name)
+        if os.path.exists(path):
+            try:
+                with open(path) as f:
+                    old = json.load(f)
+            except Exception:
+                old = {}
+            if (sorted(old.get('selected_features') or []) != sorted(features) or old.get('target_column') != target) \
+                    and not messagebox.askyesno("Replace saved selection",
+                                                f"A different selection is already saved as '{name}' "
+                                                f"({len(old.get('selected_features') or [])} features). Replace it?"):
+                return None
+        self.save_configuration_for_file(self.current_data_file, config_file=path, config_name=name.strip())
+        self.save_configuration_for_file(self.current_data_file, config_name=name.strip(), quiet=True)
+        self._refresh_saved_configs(select_path=path)
+        return path
 
     def get_config_file_path(self, data_file_path):
         """Get configuration file path for data file."""
@@ -7036,6 +7373,80 @@ Data Types:
             else:
                 self.log_output(f"❌ Failed to save model")
 
+    # ------------------------------------------------------------------ system resources
+    def _apply_threads(self, quiet=False):
+        if RES is None:
+            return
+        try:
+            n = int(self.threads_var.get())
+        except (ValueError, tk.TclError):
+            return
+        used = RES.configure_threads(n)
+        if getattr(self, 'adaptive_model', None) is not None:
+            self.adaptive_model.config['n_threads'] = used
+        if not quiet:
+            self.log_output(f"🧮 Threads: {used}")
+
+    def _run_dimensions(self):
+        """(objects, features, bins, classes) of the loaded data and current settings, or None."""
+        df = getattr(self, 'original_data', None)
+        if df is None:
+            am = getattr(self, 'adaptive_model', None)
+            df = getattr(am, 'original_data', None) if am is not None else None
+        if df is None:
+            return None
+        tgt = self.target_var.get()
+        feats = [c for c, v in getattr(self, 'feature_vars', {}).items() if v.get() and c != tgt]
+        try:
+            bins = int(self.config_vars["ctdbnn_resol"].get())
+        except Exception:
+            bins = 128
+        try:
+            K = int(df[tgt].nunique()) if tgt in df.columns else 2
+        except Exception:
+            K = 2
+        return len(df), len(feats), bins, K
+
+    def show_resource_advice(self):
+        if RES is None:
+            self.log_output("⚠️ ctdbnn_resources.py is not installed beside this module")
+            return
+        dims = self._run_dimensions()
+        text = RES.report(*dims) if dims and dims[1] else RES.report()
+        self.log_output("🧮 System resources\n" + text)
+        tips = [l for l in text.splitlines() if l.startswith("•")]
+        self.res_advice_var.set("\n".join(tips) if tips else "No advice: the settings fit.")
+
+    def _update_memory_display(self):
+        """Every 2 s: this program's memory, the machine's, and the estimate for the current settings."""
+        if RES is None:
+            return
+        try:
+            m = RES.memory()
+            tot, av, rss = m['total'] or 1, m['available'] or 0, m['rss'] or 0
+            used_pct = 100.0 * (tot - av) / tot
+            self.mem_bar['value'] = used_pct
+            est = ""
+            dims = self._run_dimensions()
+            if dims and dims[1]:
+                status, e, _ = RES.check(*dims, m=m)
+                est = (f"   |   these settings need ~{RES.gb(e['peak_bytes'])} "
+                       f"({'fits' if status == 'ok' else 'tight' if status == 'tight' else 'too big'})")
+            wd = getattr(getattr(self, 'adaptive_model', None), 'memory_watchdog', None)
+            self.mem_live_var.set(
+                f"Machine: {RES.gb(tot - av)} used of {RES.gb(tot)} ({used_pct:.0f} %), {RES.gb(av)} free   |   "
+                f"CT-DBNN: {RES.gb(rss)}" + (f" (peak {RES.gb(wd.peak_rss)})" if wd and wd.peak_rss else "")
+                + f"   |   budget {RES.gb(RES.budget(m))}, reserve {RES.gb(RES.reserve_bytes(tot))}{est}"
+                + f"   |   threads {RES.threads_in_use() or '?'}")
+            if getattr(self, 'adaptive_model', None) is not None:
+                self.adaptive_model.config['memory_guard'] = bool(self.memory_guard_var.get())
+        except Exception:
+            pass
+        try:
+            self.root.after(2000, self._update_memory_display)
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------ training monitor, saved splits
     def _monitor_window(self):
         import ctdbnn_monitor
@@ -7068,24 +7479,62 @@ Data Types:
         except Exception as e:
             self.log_output(f"❌ Training monitor: {e}")
 
+    def export_training_data(self):
+        """Write the trained model's training objects, test objects and settings (<name>_train.csv, _test.csv,
+        _split.json), to train a model from them later without the adaptive rounds."""
+        am = getattr(self, 'adaptive_model', None)
+        if am is None or not getattr(am, 'best_training_indices', None):
+            messagebox.showwarning("Export training data", "Train a model first (or load one with its data).")
+            return
+        p = filedialog.asksaveasfilename(title="Export training data as… (<name>_train.csv, _test.csv, _split.json)",
+                                         initialdir="Models" if os.path.isdir("Models") else ".",
+                                         initialfile=f"{am.dataset_name}_export", defaultextension="",
+                                         filetypes=[("Base name", "*")])
+        if not p:
+            return
+        base = AdaptiveCTDBNN._split_base(p if p.endswith('_train.csv') else os.path.splitext(p)[0])
+        try:
+            paths = am.export_training_data(base)
+        except Exception as e:
+            self.log_output(f"❌ Export training data: {e}")
+            messagebox.showerror("Export training data", str(e))
+            return
+        self.log_output(f"📤 Exported {os.path.basename(paths['train'])}, {os.path.basename(paths['test'])} and "
+                        f"{os.path.basename(paths['settings'])}")
+
     def rebuild_from_split(self):
-        """Rebuild a model from its saved training and test data (<model>_train.csv, _test.csv and
-        _adaptive_state.json): trained once on the same objects with the same settings, no adaptive rounds."""
-        p = filedialog.askopenfilename(title="Saved training data (<model>_train.csv)",
+        """Train a model from exported (or saved) training data without the adaptive rounds: on the training
+        objects only (reproduces the original model and its test score), or on all objects (training + test)."""
+        p = filedialog.askopenfilename(title="Exported training data (<name>_train.csv)",
                                        initialdir="Models" if os.path.isdir("Models") else ".",
                                        filetypes=[("Training data", "*_train.csv"), ("CSV", "*.csv"), ("All", "*.*")])
         if not p:
             return
+        choice = messagebox.askyesnocancel(
+            "Train on exported data",
+            "Train on ALL objects, training and test together?\n\n"
+            "Yes: every object of both files trains the model (no adaptive rounds, nothing held back): "
+            "the model to use on new data.\n\n"
+            "No: the training objects only, tested on the test objects: reproduces the original model "
+            "and its test accuracy.")
+        if choice is None:
+            return
         try:
-            m = AdaptiveCTDBNN.from_split(p)
+            m = AdaptiveCTDBNN.from_split(p, all_data=bool(choice))
         except Exception as e:
-            self.log_output(f"❌ Rebuild from saved split: {e}")
-            messagebox.showerror("Rebuild from saved split", str(e))
+            self.log_output(f"❌ Train on exported data: {e}")
+            messagebox.showerror("Train on exported data", str(e))
             return
         self.adaptive_model = m
         self.model_trained = True
-        self.log_output(f"♻️ Model rebuilt from {os.path.basename(p)}: test accuracy {m.best_test_accuracy:.4f} "
-                        f"on {len(m.final_pool[1]):,} remaining objects. Save Model keeps it.")
+        if choice:
+            self.log_output(f"📥 Model trained on all {len(m.y_full):,} objects of {os.path.basename(p)} and its test file "
+                            f"(leave-one-out accuracy {m.best_test_accuracy:.4f}; not an independent test, compare it with the adaptive model's).")
+        else:
+            self.log_output(f"♻️ Model rebuilt from {os.path.basename(p)}: test accuracy {m.best_test_accuracy:.4f} "
+                            f"on {len(m.final_pool[1]):,} remaining objects.")
+        if messagebox.askyesno("Save the model", "Save this model now?"):
+            self.save_model()
 
     def load_model(self):
         """Load a model."""
@@ -7140,6 +7589,7 @@ Data Types:
         if self._busy_label is None:
             self.log_output("⏹ Nothing is running")
             return
+        ct_dbnn.STOP_REASON[0] = "the user"
         ct_dbnn.STOP_TRAINING.set()
         self.log_output(f"⏹ Stop requested ({self._busy_label}): training ends at the end of this epoch")
         try:
@@ -7830,6 +8280,7 @@ Data Types:
             return fn(*args, **kwargs)           # called from inside the running action
         self._busy_label, self._busy_started = label, time.time()
         ct_dbnn.STOP_TRAINING.clear()              # a new action starts: an earlier Stop no longer applies
+        ct_dbnn.STOP_REASON[0] = "the user"
         ct_dbnn.EPOCH_CALLBACK = lambda e: self._pump()
         try:
             self.root.config(cursor="watch")
@@ -8138,6 +8589,11 @@ def run_command_line():
     export_predictions = None
     save_split = True
     from_split = None
+    n_threads = None                # --threads N
+    memory_guard = True             # --no-memory-guard
+    all_data = False                # --all-data: with --from-split, train on training + test objects
+    save_model_path = None          # --save-model FILE: where --from-split saves its model
+    export_split = None             # --export-split BASE: after training, export the training data
 
     def need_value(i):
         if i + 1 >= len(sys.argv):
@@ -8312,11 +8768,28 @@ def run_command_line():
         elif arg == "--topcat":
             to_topcat = True
             i += 1
+        elif arg == "--threads":
+            n_threads = int(need_value(i))
+            i += 2
+            continue
+        elif arg == "--no-memory-guard":
+            memory_guard = False
+            i += 1
+            continue
         elif arg == "--no-save-split":
             save_split = False
             i += 1
         elif arg == "--from-split":
             from_split = need_value(i)
+            i += 2
+        elif arg == "--all-data":
+            all_data = True
+            i += 1
+        elif arg == "--save-model":
+            save_model_path = need_value(i)
+            i += 2
+        elif arg == "--export-split":
+            export_split = need_value(i)
             i += 2
         elif arg == "--export-predictions":
             export_predictions = need_value(i)
@@ -8363,13 +8836,13 @@ def run_command_line():
 
     if from_split:                                    # rebuild a model from saved training/test data
         try:
-            m = AdaptiveCTDBNN.from_split(from_split)
+            m = AdaptiveCTDBNN.from_split(from_split, all_data=all_data)
         except Exception as e:
             print(f"❌ --from-split: {e}")
             return
-        base = from_split[:-len('_train.csv')] if from_split.endswith('_train.csv') else os.path.splitext(from_split)[0]
+        base = AdaptiveCTDBNN._split_base(from_split)
         m.save_split_data = False                     # the split is already on disk
-        m.save_model(base + '_reproduced.bin')
+        m.save_model(save_model_path or (base + ('_all_data.bin' if all_data else '_reproduced.bin')))
         if export_predictions:
             try:
                 pt = m.predictions_table()
@@ -8470,7 +8943,15 @@ def run_command_line():
         return
 
     adaptive_model.save_split_data = save_split
+    adaptive_model.config['memory_guard'] = memory_guard
+    if n_threads:
+        adaptive_model.config['n_threads'] = n_threads
     X_train, y_train, X_test, y_test = adaptive_model.adaptive_learn()
+    if export_split:
+        try:
+            adaptive_model.export_training_data(AdaptiveCTDBNN._split_base(export_split))
+        except Exception as e:
+            print(f"❌ --export-split: {e}")
     print(f"✅ Adaptive learning completed!")
     print(f"📊 Results: {len(X_train)} training samples, {len(X_test)} test samples")
     print(f"🏆 Best accuracy: {adaptive_model.best_accuracy:.4f}")
@@ -8555,8 +9036,16 @@ Options:
   --fresh                    Start fresh: no label map, weights or adaptive state from earlier runs
   --no-save-split            Do not write the training and test objects beside the saved model
                              (default: <model>_train.csv and <model>_test.csv, every column of the data)
-  --from-split F_train.csv   Rebuild a model from saved training/test data without the adaptive rounds
-                             (settings from F_adaptive_state.json beside it); saves F_reproduced.bin
+  --from-split F_train.csv   Train a model from exported or saved training data without the adaptive rounds
+                             (settings and label codes from F_split.json or F_adaptive_state.json beside
+                             it): on the training objects, tested on F_test.csv; saves F_reproduced.bin
+  --all-data                 With --from-split: train on every object of F_train.csv and F_test.csv
+                             (nothing held back); saves F_all_data.bin
+  --save-model FILE          With --from-split: save the model here instead
+  --export-split BASE        After training: export BASE_train.csv, BASE_test.csv and BASE_split.json
+  --threads N                Use N cores (default: all this process may use)
+  --no-memory-guard          Start even if the run may not fit in memory, and do not stop it when the machine
+                             runs short (the guard keeps a reserve for the system; see ctdbnn_resources.py)
   --model M                  ct (CT-DBNN, default), convex (Convex-T DBNN, convex_dbnn.py, GPU when
                              available) or adbnn (IDBNN adbnn.py, needs --idbnn-dir)
   --model cdbnn              Images (--images DIR) -> cdbnn features -> --feature-model (adbnn, the
@@ -8655,7 +9144,8 @@ Available UCI datasets:""")
             print(f"  - {dataset}")
 
 
-if __name__ == "__main__":
+def cli():
+    """The `adaptive-ctdbnn` command: the banner, then main() (no arguments: the window)."""
     print("""
     ╔═════════════════════════════════════════════════════════════╗
     ║              🧠    CT-DBNN CLASSIFIER                       ║
@@ -8669,3 +9159,7 @@ if __name__ == "__main__":
     ╚═════════════════════════════════════════════════════════════╝
     """)
     main()
+
+
+if __name__ == "__main__":
+    cli()

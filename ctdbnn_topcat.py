@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "2026.12.24.2"
+__version__ = "2027.01.02.1"
 
 # ============================================================================================= tables
 TABLE_TYPES = [("Tables", "*.csv *.tsv *.txt *.dat *.fits *.fit *.fits.gz *.fts *.vot *.xml *.ecsv *.parquet "
@@ -67,10 +67,13 @@ def read_table(path, hdu=None):
     if e in (".tsv", ".tab"):
         return pd.read_csv(path, sep="\t")
     if e in (".xlsx", ".xls"):
+        _need("openpyxl")
         return pd.read_excel(path)
     if e == ".parquet":
+        _need("pyarrow")
         return pd.read_parquet(path)
     if e in (".fits", ".fit", ".fts"):
+        _need("astropy")
         from astropy.io import fits
         from astropy.table import Table
         if hdu is None:
@@ -85,9 +88,11 @@ def read_table(path, hdu=None):
                     return pd.DataFrame(data, columns=[f"feature_{i}" for i in range(data.shape[1])])
         return _astropy_to_pandas(Table.read(path, hdu=hdu))
     if e in (".vot", ".xml", ".votable"):
+        _need("astropy")
         from astropy.table import Table
         return _astropy_to_pandas(Table.read(path, format="votable", use_names_over_ids=True))
     if e == ".ecsv":
+        _need("astropy")
         from astropy.table import Table
         return _astropy_to_pandas(Table.read(path, format="ascii.ecsv"))
     if e in (".dat", ".txt"):
@@ -98,11 +103,26 @@ def read_table(path, hdu=None):
     return pd.read_csv(path)
 
 
+def _need(*modules):
+    """Install a format's package on first use if this Python lacks it (survey_query.need: pip, ensurepip or
+    uv into this environment), then import it."""
+    import importlib.util
+    missing = [m for m in modules if importlib.util.find_spec(m) is None]
+    if not missing:
+        return
+    try:
+        from survey_query import need
+        need(*missing)
+    except ImportError:
+        raise ImportError(f"{', '.join(missing)} is needed for this file type: pip install {' '.join(missing)}")
+
+
 def write_table(df, path, meta=None):
     """Write a table by its extension (FITS, VOTable, ECSV, CSV, Parquet)."""
     e = _ext(path)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     if e in (".fits", ".fit", ".fts", ".vot", ".xml", ".ecsv"):
+        _need("astropy")
         from astropy.table import Table
         d = df.copy()
         for c in d.columns:                       # object columns -> str (FITS/VOTable need one type)

@@ -1,0 +1,81 @@
+# Written by publish_pypi.py: run `python publish_pypi.py init` to change it, not by hand.
+# Module versions in this release:
+# adaptive_ctdbnn        2027.01.02.4
+# ct_dbnn                2027.01.02.2
+# ct_dbnn_torch          2027.01.01.1
+# convex_dbnn            2026.12.24.2
+# ctdbnn_monitor         2027.01.01.4
+# ctdbnn_topcat          2027.01.02.1
+# ctdbnn_visuals         2026.12.25.5
+# dbnn_browser           2027.01.01.2
+# dbnn_env               2027.01.02.1
+# dbnn_models            2026.12.25.3
+# image_features         2026.12.25.4
+# prediction_mosaic      2026.12.25.5
+# candidate_selection    2027.01.02.1
+# survey_query           2027.01.01.7
+# survey_workbench       2027.01.01.5
+# ctdbnn_desktop         2027.01.02.1
+# ctdbnn_resources       2027.01.02.1
+# run_adbnn
+# abraham_repro          2027.01.02.1
+# theory_tools           2026.12.24.4
+# tutorial_tools         2026.12.31.3
+
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ctdbnn"
+version = "2027.1.3.1"
+description = "CT-DBNN: Complex Tensor Difference Boosting Bayesian Neural Network, with adaptive training, a Tk window, a training monitor and survey (SDSS/Gaia) tools"
+readme = "README_PYPI.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Ninan Sajeeth Philip", email = "nsp@airis4d.com"}]
+keywords = ["DBNN", "CT-DBNN", "Bayesian neural network", "difference boosting", "classification",
+            "astronomy", "SDSS", "Gaia", "machine learning"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Astronomy",
+]
+dependencies = ["numpy>=1.24", "pandas>=1.5", "scikit-learn>=1.2", "numba>=0.58", "scipy>=1.9", "matplotlib>=3.6", "seaborn>=0.12", "plotly>=5.0", "psutil>=5.9", "pillow>=9.0", "requests>=2.25", "astropy>=6.0", "astroquery>=0.4.7", "pyvo>=1.5", "pyarrow>=14", "openpyxl>=3.1", "h5py>=3.8", "palmerpenguins", "ucimlrepo"]
+
+[project.optional-dependencies]
+survey = []
+torch = ["torch>=2.0"]
+images = ["torch>=2.0", "torchvision>=0.15", "opencv-python-headless>=4.8", "scikit-image>=0.21"]
+tutorials = ["torch>=2.0", "medmnist", "ipython"]
+all = ["ipython", "medmnist", "opencv-python-headless>=4.8", "scikit-image>=0.21", "torch>=2.0", "torchvision>=0.15"]
+
+[project.urls]
+Homepage = "https://github.com/sajeethphilip/CTdbnn"
+Source = "https://github.com/sajeethphilip/CTdbnn"
+Issues = "https://github.com/sajeethphilip/CTdbnn/issues"
+
+[project.scripts]
+adaptive-ctdbnn = "adaptive_ctdbnn:cli"
+ct-dbnn = "ct_dbnn:main"
+convex-dbnn = "convex_dbnn:main"
+ctdbnn-monitor = "ctdbnn_monitor:main"
+survey-workbench = "survey_workbench:main"
+survey-query = "survey_query:main"
+ctdbnn-images = "image_features:main"
+ctdbnn-candidates = "candidate_selection:main"
+ctdbnn-mosaic = "prediction_mosaic:main"
+dbnn-models = "dbnn_models:main"
+dbnn-env = "dbnn_env:main"
+dbnn-open = "dbnn_browser:main"
+ctdbnn-desktop = "ctdbnn_desktop:main"
+ctdbnn-resources = "ctdbnn_resources:main"
+
+[project.gui-scripts]
+ctdbnn-gui = "ctdbnn_desktop:gui"
+
+[tool.setuptools]
+py-modules = ["adaptive_ctdbnn", "ct_dbnn", "ct_dbnn_torch", "convex_dbnn", "ctdbnn_monitor", "ctdbnn_topcat", "ctdbnn_visuals", "dbnn_browser", "dbnn_env", "dbnn_models", "image_features", "prediction_mosaic", "candidate_selection", "survey_query", "survey_workbench", "ctdbnn_desktop", "ctdbnn_resources", "run_adbnn", "abraham_repro", "theory_tools", "tutorial_tools"]

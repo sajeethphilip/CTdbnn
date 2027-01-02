@@ -7,13 +7,41 @@ PREDICTION AND TRAINING RUN IN COMPLEX SPACE; CLASS ORTHOGONALITY IS LEARNED (OR
 """
 
 import numpy as np
-__version__ = "2027.01.01.3"   # checked by CT_DBNN_Colab_Demo.ipynb
+__version__ = "2027.01.02.2"   # checked by CT_DBNN_Colab_Demo.ipynb
 
 # A GUI sets this to a callable (no arguments) that keeps its window alive; long loops call it between steps.
 PROGRESS_HOOK = None
 
 
 
+
+
+# ---------------------------------------------------------------------------------------------- model files
+# A model file is a gzip-compressed pickle: the likelihood and weight tensors (n x bins x n x bins x classes)
+# are nearly all zeros, so a 600 MB tensor set takes a few MB. Files written before 2027.01.02 are plain
+# pickles; open_model_file() reads both (it looks at the first two bytes).
+def open_model_file(path, mode='rb'):
+    import gzip
+    if 'w' in mode:
+        return gzip.open(path, 'wb', compresslevel=1)
+    with open(path, 'rb') as f:
+        magic = f.read(2)
+    return gzip.open(path, 'rb') if magic == b'\x1f\x8b' else open(path, 'rb')
+
+
+def save_model_file(obj, path):
+    """Write a compressed model file through a temporary file, so an interrupted save leaves the old file."""
+    import pickle as _pickle
+    tmp = str(path) + '.part'
+    with open_model_file(tmp, 'wb') as f:
+        _pickle.dump(obj, f, protocol=_pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, path)
+
+
+def load_model_file(path):
+    import pickle as _pickle
+    with open_model_file(path, 'rb') as f:
+        return _pickle.load(f)
 
 def open_page(path):
     """Open an HTML page or URL in a new tab of the running browser (dbnn_browser.py; without it, Python's
@@ -80,6 +108,8 @@ from numba import jit, prange
 # Set by a Stop button (adaptive_ctdbnn.py): training ends at the end of the current epoch, keeping its best
 # epoch. Cleared by whoever starts the next run.
 STOP_TRAINING = threading.Event()
+STOP_REASON = ["the user"]      # who asked: "the user" (⏹ Stop) or "the memory guard"
+PARALLEL_MIN_SAMPLES = 5000      # training sets this large use every core in the epoch kernels
 EPOCH_CALLBACK = None      # called after every epoch (a GUI uses it to stay responsive, so Stop is seen)
 
 # GPU work goes through PyTorch (ct_dbnn_torch.py, backend 'torch' or 'auto'); CuPy is not needed.
@@ -861,8 +891,7 @@ class EnhancedGUI:
             'target_column_name': self.target_column_name
         }
 
-        with open(filepath, 'wb') as f:
-            pickle.dump(model_state, f)
+        save_model_file(model_state, filepath)
 
         # Also save hyperparameters separately for easy access
         hp_filepath = filepath.replace('.pkl', '_hp.json')
@@ -2129,7 +2158,7 @@ def overlap_table(class_vectors, K):
     return np.einsum('ilja,ilka->iljk', np.conj(V), V)
 
 
-@jit(nopython=True, parallel=True, nogil=True)
+@jit(nopython=True, parallel=True, nogil=True, cache=True)
 def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
                           n_features, K, missing_value, lik_mode, class_norm, logprior, logp_out):
     """
@@ -2200,7 +2229,7 @@ def _complex_scores_numba(global_anti_net, mag, Gtab, features_norm, bins,
     return probabilities, direct, cross
 
 
-@jit(nopython=True, parallel=True, nogil=True)
+@jit(nopython=True, parallel=True, nogil=True, cache=True)
 def _complex_scores_loo_numba(global_anti_net, mag, Gtab, features_norm, bins, true_k,
                               n_features, K, missing_value, lik_mode, class_norm, class_counts, floor, logp_out):
     """
@@ -2276,8 +2305,8 @@ def _complex_scores_loo_numba(global_anti_net, mag, Gtab, features_norm, bins, t
     return probabilities
 
 
-@jit(nopython=True, nogil=True)
-def _count_pairs_numba(anti_net, features_norm, bins, true_k, n_features, missing_value):
+@jit(nopython=True, nogil=True, cache=True)
+def _count_pairs_numba_serial(anti_net, features_norm, bins, true_k, n_features, missing_value):
     """
     Likelihood counts: for every sample with at least one observed feature and a known class slot k,
     and every ordered pair (i, l) of its observed features (i = l included), add 1 to
@@ -2312,8 +2341,8 @@ def _count_pairs_numba(anti_net, features_norm, bins, true_k, n_features, missin
     return valid
 
 
-@jit(nopython=True, nogil=True)
-def _boost_and_orthogonalise_numba(mag, class_vectors, features_norm, bins, true_k, probs,
+@jit(nopython=True, nogil=True, cache=True)
+def _boost_and_orthogonalise_numba_serial(mag, class_vectors, features_norm, bins, true_k, probs,
                                    n_features, K, missing_value, gain, phase_rate,
                                    learn_phase, min_w):
     """
@@ -2375,6 +2404,111 @@ def _boost_and_orthogonalise_numba(mag, class_vectors, features_norm, bins, true
                     for n in range(K):
                         ut[n] = class_vectors[fi, fl, t, n] - step * a.conjugate() * class_vectors[fi, fl, k, n]
                         uk[n] = class_vectors[fi, fl, k, n] - step * a * class_vectors[fi, fl, t, n]
+                        nt += ut[n].real * ut[n].real + ut[n].imag * ut[n].imag
+                        nk += uk[n].real * uk[n].real + uk[n].imag * uk[n].imag
+                    nt = math.sqrt(nt)
+                    nk = math.sqrt(nk)
+                    for n in range(K):
+                        class_vectors[fi, fl, t, n] = ut[n] / nt
+                        class_vectors[fi, fl, k, n] = uk[n] / nk
+    return n_boost
+
+
+# ---------------------------------------------------------------------------------------------- all cores
+# The two kernels above go through the samples one after another, on one core. Every sample writes only to
+# the cells of its own feature pairs (i, l), and in the boosting epoch its weight and step come from the
+# probabilities fixed at the start of the epoch. So each core can take the rows of one feature i and go through
+# the samples in the same order: every cell receives the same updates in the same order as before, and the
+# results are bit-identical, on as many cores as Numba has (numba.set_num_threads).
+
+@jit(nopython=True, parallel=True, nogil=True, cache=True)
+def _count_pairs_numba(anti_net, features_norm, bins, true_k, n_features, missing_value):
+    """Likelihood counts, in parallel over the first feature of each pair (see above). Returns the number of
+    samples with at least one observed feature."""
+    n_samples = features_norm.shape[0]
+    valid = 0
+    for s in range(n_samples):
+        for i in range(n_features):
+            if features_norm[s, i] != missing_value:
+                valid += 1
+                break
+    for i in prange(n_features):
+        fi = i + 1
+        for s in range(n_samples):
+            k = true_k[s]
+            if k < 1 or features_norm[s, i] == missing_value:
+                continue
+            bi = bins[s, i] + 1
+            for l in range(n_features):
+                if features_norm[s, l] == missing_value:
+                    continue
+                fl = l + 1
+                bl = bins[s, l] + 1
+                anti_net[fi, bi, fl, bl, k] += 1.0
+                anti_net[fi, bi, fl, bl, 0] += 1.0
+    return valid
+
+
+@jit(nopython=True, parallel=True, nogil=True, cache=True)
+def _boost_and_orthogonalise_numba(mag, class_vectors, features_norm, bins, true_k, probs,
+                                   n_features, K, missing_value, gain, phase_rate,
+                                   learn_phase, min_w):
+    """One boosting epoch (as _boost_and_orthogonalise_numba_serial), in parallel over feature pairs (i, l):
+    each pair's cells and class vectors belong to it alone, so the results are bit-identical."""
+    n_samples = features_norm.shape[0]
+    delta = np.zeros(n_samples)
+    step = np.zeros(n_samples)
+    mis = np.zeros(n_samples, dtype=np.bool_)
+    n_boost = 0
+    for s in range(n_samples):
+        t = true_k[s]
+        if t < 1:
+            continue
+        q = 1
+        pq = probs[s, 0]
+        for k in range(2, K + 1):
+            if probs[s, k - 1] > pq:
+                pq = probs[s, k - 1]
+                q = k
+        pt = probs[s, t - 1]
+        if q != t:
+            mis[s] = True
+            delta[s] = gain * (1.0 - pt / pq) if pq > 0 else gain
+            n_boost += 1
+        w = 1.0 - pt
+        if w < min_w:
+            w = min_w
+        step[s] = phase_rate * w
+    for p in prange(n_features * n_features):           # one feature pair (i, l) per task: 121 for 11 features
+        i = p // n_features
+        l = p % n_features
+        ut = np.zeros(K, dtype=np.complex128)
+        uk = np.zeros(K, dtype=np.complex128)
+        fi = i + 1
+        fl = l + 1
+        for s in range(n_samples):
+            t = true_k[s]
+            if t < 1 or features_norm[s, i] == missing_value or features_norm[s, l] == missing_value:
+                continue
+            bi = bins[s, i] + 1
+            bl = bins[s, l] + 1
+            st = step[s]
+            if True:
+                if mis[s]:
+                    mag[fi, bi, fl, bl, t] += delta[s]
+                if not learn_phase:
+                    continue
+                for k in range(1, K + 1):
+                    if k == t:
+                        continue
+                    a = 0j
+                    for n in range(K):
+                        a += class_vectors[fi, fl, t, n].conjugate() * class_vectors[fi, fl, k, n]
+                    nt = 0.0
+                    nk = 0.0
+                    for n in range(K):
+                        ut[n] = class_vectors[fi, fl, t, n] - st * a.conjugate() * class_vectors[fi, fl, k, n]
+                        uk[n] = class_vectors[fi, fl, k, n] - st * a * class_vectors[fi, fl, t, n]
                         nt += ut[n].real * ut[n].real + ut[n].imag * ut[n].imag
                         nk += uk[n].real * uk[n].real + uk[n].imag * uk[n].imag
                     nt = math.sqrt(nt)
@@ -3180,7 +3314,8 @@ class ParallelCTDBNN:
         all_bins = self._find_closest_bins_batch(features_norm)
         true_k = self._encode_targets_to_k(targets_encoded)
         t_count = time.time()
-        valid_samples = _count_pairs_numba(target_net, np.ascontiguousarray(features_norm, dtype=np.float64),
+        valid_samples = (_count_pairs_numba if len(features_norm) >= PARALLEL_MIN_SAMPLES
+                         else _count_pairs_numba_serial)(target_net, np.ascontiguousarray(features_norm, dtype=np.float64),
                                            np.ascontiguousarray(all_bins), true_k.astype(np.int64),
                                            n_features, float(self.config['missing_value_placeholder']))
         print(f"🔢 Counted {valid_samples} samples in {time.time() - t_count:.2f}s")
@@ -3338,7 +3473,11 @@ class ParallelCTDBNN:
         """One training epoch: DBNN boost of the weights (and, with learned class vectors, their rotation),
         in place on self.anti_wts / self.class_vectors. Returns the number of boosted samples.
         ct_dbnn_torch.TorchCTDBNN overrides this with a GPU version."""
-        return _boost_and_orthogonalise_numba(
+        # all cores for large training sets; one core below PARALLEL_MIN_SAMPLES, where starting the threads
+        # costs more than it saves (both kernels give bit-identical results)
+        kernel = _boost_and_orthogonalise_numba if len(features_norm) >= PARALLEL_MIN_SAMPLES \
+            else _boost_and_orthogonalise_numba_serial
+        return kernel(
             self.anti_wts, self.class_vectors, features_norm, bins, true_k, probs,
             self.innodes, self.outnodes, missing, gain, rate, learn, min_w)
 
@@ -3823,7 +3962,7 @@ class ParallelCTDBNN:
                 except Exception:
                     pass
             if STOP_TRAINING.is_set():
-                print(f"   ⏹ Stopped by the user at the end of epoch {epoch} (keeping its best epoch, {best['epoch']})")
+                print(f"   ⏹ Stopped by {STOP_REASON[0]} at the end of epoch {epoch} (keeping its best epoch, {best['epoch']})")
                 self.stopped_by_user = True
                 break
 
@@ -4247,8 +4386,7 @@ class ParallelCTDBNN:
             'target_column_name': self.target_column_name
         }
 
-        with open(filepath, 'wb') as f:
-            pickle.dump(model_state, f)
+        save_model_file(model_state, filepath)
 
         # Also save hyperparameters separately for easy access
         hp_filepath = filepath.replace('.pkl', '_hp.json').replace('.bin', '_hp.json')
@@ -4267,8 +4405,7 @@ class ParallelCTDBNN:
 
     def load_model(self, filepath):
         """Load complete model state including ALL state variables"""
-        with open(filepath, 'rb') as f:
-            model_state = pickle.load(f)
+        model_state = load_model_file(filepath)
 
         # Restore all attributes
         for key, value in model_state.items():
